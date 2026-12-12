@@ -1,5 +1,5 @@
 //! Serial typesetting over `babeldoc-ir`. Geometry trials use private numeric caches.
-use crate::shared::layout_helper::decode_status_text;
+use crate::shared::layout_helper::{decode_status_text, reference_entry_label};
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
 use crate::{StageContext, StageError};
@@ -22,7 +22,26 @@ use std::{
     sync::Arc,
 };
 
+mod typography;
+use typography::{Alignment, ParagraphPlan, Role, RoleStyle, page_plans};
+
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
+const REFERENCE_SCALES: [f64; 4] = [1.0, 0.95, 0.90, 0.85];
+
+#[derive(Clone, Copy)]
+struct ReferenceColumn {
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+}
+
+#[derive(Clone, Copy)]
+enum LineIndent {
+    None,
+    FirstLine,
+    Hanging { body_start: usize, width: f64 },
+}
 
 fn need<T>(v: Option<T>, s: &str) -> Result<T, StageError> {
     v.ok_or_else(|| StageError::failed(s))
@@ -55,6 +74,8 @@ enum LocalCharSource {
 #[derive(Clone)]
 struct LocalCharacter {
     source: LocalCharSource,
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     r#box: BoundingBox,
     visual_bbox: Option<BoundingBox>,
     pdf_style: LocalStyle,
@@ -134,6 +155,8 @@ fn read_sf_character(
     };
     LocalCharacter {
         source,
+        link_anchor_id: *c.link_anchor_id(),
+        horizontal_aspect: *c.horizontal_aspect(),
         r#box: *c.bounding_box(),
         visual_bbox,
         pdf_style: local_style,
@@ -217,6 +240,7 @@ const LINE_BREAK_PATTERN: &str = r"^[a-zA-Z0-9\x{00c0}-\x{00ff}\x{0100}-\x{017f}
 #[derive(Clone)]
 struct TypesettingUnit {
     pub character: Option<LocalCharacter>,
+    link_anchor_id: Option<i64>,
     pub formula: Option<LocalFormula>,
     pub unicode: Option<String>,
     pub font: Option<Arc<FontFace>>,
@@ -236,12 +260,14 @@ struct TypesettingUnit {
     is_space_cache: Option<bool>,
     is_hung_punctuation_cache: Option<bool>,
     cannot_end_cache: Option<bool>,
+    keep_together_end: Option<usize>,
     can_passthrough_cache: Option<bool>,
 }
 
 impl TypesettingUnit {
     pub fn from_character(character: LocalCharacter, scope: RenderScope, debug_info: bool) -> Self {
-        Self::empty(
+        let link_anchor_id = character.link_anchor_id;
+        let mut unit = Self::empty(
             Some(character),
             None,
             None,
@@ -250,7 +276,9 @@ impl TypesettingUnit {
             None,
             scope,
             debug_info,
-        )
+        );
+        unit.link_anchor_id = link_anchor_id;
+        unit
     }
 
     pub fn from_formula(formula: LocalFormula, scope: RenderScope) -> Self {
@@ -290,6 +318,7 @@ impl TypesettingUnit {
     ) -> Self {
         Self {
             character,
+            link_anchor_id: None,
             formula,
             unicode,
             font,
@@ -309,6 +338,7 @@ impl TypesettingUnit {
             is_space_cache: None,
             is_hung_punctuation_cache: None,
             cannot_end_cache: None,
+            keep_together_end: None,
             can_passthrough_cache: None,
         }
     }
@@ -612,6 +642,8 @@ impl TypesettingUnit {
             })?;
             let new = LocalCharacter {
                 source: ch.source.clone(),
+                link_anchor_id: ch.link_anchor_id,
+                horizontal_aspect: ch.horizontal_aspect,
                 r#box: BoundingBox {
                     x,
                     y,
@@ -692,6 +724,8 @@ impl TypesettingUnit {
                 };
                 chars.push(LocalCharacter {
                     source: new_source,
+                    link_anchor_id: ch.link_anchor_id,
+                    horizontal_aspect: ch.horizontal_aspect,
                     r#box: relocated_box,
                     visual_bbox: Some(visual_box),
                     pdf_style: LocalStyle {
@@ -755,6 +789,7 @@ impl TypesettingUnit {
             u.x = Some(x);
             u.y = Some(y);
             u.scale = Some(scale);
+            u.link_anchor_id = self.link_anchor_id;
             u.try_resue_cache(self);
             Ok(u)
         }
@@ -799,7 +834,9 @@ impl TypesettingUnit {
             font_key: Some(font.id().to_owned()),
             font_size: Some(size),
         });
-        let ch = TypesettingCharacter::new(
+        let mut ch = TypesettingCharacter::new(
+            self.link_anchor_id,
+            None,
             style_id,
             BoundingBox {
                 x,
@@ -819,6 +856,7 @@ impl TypesettingUnit {
                 scope: self.scope.clone(),
             },
         );
+        ch.set_link_anchor_id(self.link_anchor_id);
         Ok((vec![ch], vec![], vec![]))
     }
 }
@@ -865,7 +903,9 @@ fn materialize_local_char(c: &LocalCharacter, styles: &mut StylePool) -> Typeset
             }
         }
     };
-    TypesettingCharacter::new(
+    let mut character = TypesettingCharacter::new(
+        c.link_anchor_id,
+        c.horizontal_aspect,
         style_id,
         c.r#box,
         // Match 0.7.1 relocated `PdfCharacter::default()` (`sub_render_order: None -> LAST`).
@@ -875,7 +915,10 @@ fn materialize_local_char(c: &LocalCharacter, styles: &mut StylePool) -> Typeset
         c.scale,
         c.is_debug_overlay,
         payload,
-    )
+    );
+    character.set_link_anchor_id(c.link_anchor_id);
+    character.set_horizontal_aspect(c.horizontal_aspect);
+    character
 }
 
 fn bounds<'a>(
@@ -900,6 +943,36 @@ fn bounds<'a>(
     } else {
         Ok(b)
     }
+}
+
+fn is_reference(p: &TypesettingParagraph) -> bool {
+    matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. }
+        if reference_entry_label(Some(raw_layout_label)).is_some())
+}
+
+fn reference_marker_end(units: &[TypesettingUnit]) -> Option<usize> {
+    static NUMBER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\s*(?:\[\s*[0-9]{1,4}\s*\]|\(\s*[0-9]{1,4}\s*\)|[0-9]{1,4}[.)])\s*$").unwrap()
+    });
+    let mut prefix = String::new();
+    for (index, unit) in units.iter().enumerate() {
+        if let Some(formula) = &unit.formula {
+            for character in &formula.pdf_character {
+                prefix.push_str(character.char_unicode.as_deref()?);
+            }
+        } else {
+            prefix.push_str(unit.try_get_unicode()?);
+        }
+        if NUMBER.is_match(&prefix) {
+            let mut end = index + 1;
+            while units.get(end).is_some_and(TypesettingUnit::calc_is_space) { end += 1; }
+            return Some(end);
+        }
+        if !prefix.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '[' | '(')) {
+            break;
+        }
+    }
+    None
 }
 
 fn same_box(left: &BoundingBox, right: &BoundingBox) -> bool {
@@ -1002,6 +1075,8 @@ pub struct Typesetting {
     is_cjk: bool,
     report_progress: bool,
     font_source_styles: HashMap<String, SourceFontStyle>,
+    typography: HashMap<Role, RoleStyle>,
+    page_offset: u64,
 }
 
 struct PreparedParagraphUnits {
@@ -1026,7 +1101,23 @@ impl Typesetting {
                 .any(|s| l.contains(s)),
             report_progress,
             font_source_styles,
+            typography: HashMap::new(),
+            page_offset: 0,
         }
+    }
+
+    pub fn with_typography(mut self, value: Option<&serde_json::Value>) -> Result<Self, StageError> {
+        self.typography = typography::styles(value)?;
+        Ok(self)
+    }
+
+    pub fn with_page_offset(mut self, page_offset: u64) -> Self {
+        self.page_offset = page_offset;
+        self
+    }
+
+    fn style_for(&self, role: Option<Role>) -> RoleStyle {
+        role.and_then(|r| self.typography.get(&r)).copied().unwrap_or_default()
     }
 
     fn font_map(&self, page: &TypesettingIrPage, pool: &FontPool) -> FontTable {
@@ -1069,6 +1160,8 @@ impl Typesetting {
         styles: &StylePool,
         fonts: &FontTable,
         debug_info: bool,
+        role: Option<Role>,
+        link_anchor_id: Option<i64>,
     ) -> Result<Vec<TypesettingUnit>, StageError> {
         let style = styles.get(style_id);
         let Some(font_key) = style.font_key.clone() else {
@@ -1119,15 +1212,21 @@ impl Typesetting {
         };
         let mut out = Vec::new();
         for ch in unicode.chars().filter(|c| *c != '\n') {
-            if let Some(font) = self.mapper.map(sf, ch) {
-                out.push(TypesettingUnit::from_unicode(
+            let font = match self.style_for(role).family_for(ch) {
+                Some(family) => self.mapper.map_with_family(sf, ch, family),
+                None => self.mapper.map(sf, ch),
+            };
+            if let Some(font) = font {
+                let mut unit = TypesettingUnit::from_unicode(
                     ch.to_string(),
                     font,
                     size,
                     cached.clone(),
                     scope.clone(),
                     debug_info,
-                ));
+                );
+                unit.link_anchor_id = link_anchor_id;
+                out.push(unit);
             } else {
                 babeldoc_ir::known_wrong!(
                     id = "H12",
@@ -1146,6 +1245,7 @@ impl Typesetting {
         formulas: &FormulaPool,
         styles: &StylePool,
         fonts: &FontTable,
+        plan: ParagraphPlan,
     ) -> Result<PreparedParagraphUnits, StageError> {
         let is_debug_overlay = matches!(p.origin(), ParagraphOrigin::ContentFilterHint { .. });
         let is_non_retryable = match p.origin() {
@@ -1182,6 +1282,8 @@ impl Typesetting {
                         styles,
                         fonts,
                         is_debug_overlay,
+                        plan.role,
+                        *value.link_anchor_id(),
                     )?);
                 }
                 AddDebugInformationParagraphContent::Formula { id } => {
@@ -1195,6 +1297,7 @@ impl Typesetting {
                 }
             }
         }
+        if plan.role.is_some() { mark_short_spans(&mut out); }
         let fallback_source_content = match p.translation_outcome() {
             ParagraphTranslationOutcome::Translated { .. } => p.source_content().clone(),
             ParagraphTranslationOutcome::Passthrough { .. } => Vec::new(),
@@ -1213,8 +1316,10 @@ impl Typesetting {
         b: &BoundingBox,
         scale: f64,
         line_skip: f64,
-        first_line_indent: bool,
+        indent: LineIndent,
         english: bool,
+        alignment: Alignment,
+        wrap: bool,
     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
         let mut sizes = Vec::new();
         for u in units.iter() {
@@ -1250,20 +1355,28 @@ impl Typesetting {
             mode(&sizes).unwrap_or_else(|_| sizes.iter().sum::<f64>() / sizes.len() as f64) * scale
         };
         let (bx, by, right, top) = (b.x, b.y, b.x2, b.y2);
+        let mut line_left = bx;
+        let continuation_left = match indent {
+            LineIndent::Hanging { width, .. } => bx + width * scale,
+            _ => bx,
+        };
         let mut x = bx;
         let mut y = top - avg;
         let mut line_height: f64 = 0.;
         let mut line_heights = sizes;
         line_heights.clear();
         let mut out: Vec<TypesettingUnit> = Vec::new();
-        let mut fit = true;
-        if first_line_indent {
+        let mut positions = Vec::new();
+        let mut fit = scale <= 1. || y >= by - 0.1;
+        if matches!(indent, LineIndent::FirstLine) {
             x += space * 4.;
         }
         for i in 0..units.len() {
+            let at_body_start = matches!(indent, LineIndent::Hanging { body_start, .. } if i == body_start);
+            if at_body_start { x = x.max(continuation_left); }
             let w = units[i].width()? * scale;
             let h = units[i].height()? * scale;
-            if x == bx && units[i].is_space() {
+            if x == line_left && units[i].is_space() {
                 continue;
             }
             if let Some(prev) = out.last_mut() {
@@ -1279,7 +1392,8 @@ impl Typesetting {
                 if cjk
                     && same
                     && !blacklist
-                    && x > bx
+                    && x > line_left
+                    && !at_body_start
                     && units[i].try_get_unicode() != Some(" ")
                     && prev.try_get_unicode() != Some(" ")
                     && !matches!(
@@ -1290,23 +1404,32 @@ impl Typesetting {
                     x += space * 0.5;
                 }
             }
-            let before = if english {
-                width_before(&mut units[i..], scale)?
-            } else {
-                0.
-            };
-            babeldoc_ir::known_wrong!(
-                id = "F4-wrap",
-                stage = "Typesetting",
-                summary = "Line-wrap guard checks `x + w + before > right`, double-counting the current unit width `w` already included in `width_before`",
-                stage2_note = "Fix `x + before > right` wrap double-count in M4",
-            );
+            let before = if let Some(end) = units[i].keep_together_end {
+                if i > 0 && units[i - 1].keep_together_end == Some(end) { 0. } else {
+                    let mut width = 0.;
+                    let mut previous = None;
+                    for u in &mut units[i..end] {
+                        let cjk = u.is_cjk_char();
+                        if let Some(was_cjk) = previous && was_cjk != cjk && !u.is_space() { width += space * 0.5; }
+                        previous = if u.is_space() { None } else { Some(cjk) };
+                        width += u.width()? * scale;
+                    }
+                    if width <= right - continuation_left { width } else { 0. }
+                }
+            } else if english {
+                let width = width_before(&mut units[i..], scale)?;
+                if width <= right - continuation_left { width } else { 0. }
+            } else { 0. };
             if !units[i].is_hung_punctuation()
                 && (x + w > right
-                    || (english && x + w + before > right)
+                    || (english && x + before > right)
                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
             {
-                x = bx;
+                if !wrap {
+                    return Ok((Vec::new(), false));
+                }
+                line_left = continuation_left;
+                x = line_left;
                 if line_heights.is_empty() {
                     return Ok((vec![], false));
                 }
@@ -1339,7 +1462,18 @@ impl Typesetting {
             if !units[i].is_space() {
                 line_heights.push(h);
             }
+            if alignment != Alignment::Left { positions.push((out.len(), i, previous_x, y, x)); }
             out.push(relocated);
+        }
+        for line in positions.chunk_by(|a, b| a.3 == b.3) {
+            let end = line.iter().rev().find(|(_, i, ..)| !units[*i].is_space()).map(|r| r.4);
+            if let Some(end) = end {
+                let spare = (right - end).max(0.);
+                let shift = if alignment == Alignment::Center { spare / 2. } else { spare };
+                for &(out_idx, i, x, y, _) in line {
+                    out[out_idx] = units[i].relocate(x + shift, y, scale, units[i].debug_info)?;
+                }
+            }
         }
         Ok((out, fit))
     }
@@ -1376,11 +1510,16 @@ impl Typesetting {
                 boxes.push(*c.bounding_box());
             }
         }
+        for layout in page.layouts() {
+            if matches!(layout.class_name().as_str(), "figure" | "table" | "isolate_formula") {
+                boxes.push(*layout.bounding_box());
+            }
+        }
         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
         for candidate in boxes {
             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
             if bottom {
-                if y2 < cy && x < cx2 && x2 > cx {
+                if y2 <= cy && x < cx2 && x2 > cx {
                     limit = limit.max(y2);
                 }
             } else if x > cx && y < cy2 && y2 > cy {
@@ -1404,6 +1543,7 @@ impl Typesetting {
         apply: bool,
         expanded_box: &mut bool,
         ever_failed_render: &mut bool,
+        plan: ParagraphPlan,
     ) -> Result<(f64, Vec<TypesettingCharacter>, bool), StageError> {
         let Some(mut b) = initial_box else {
             return Ok((initial, Vec::new(), false));
@@ -1411,9 +1551,16 @@ impl Typesetting {
         let mut scale = initial;
         let skip = if self.is_cjk { 1.5 } else { 1.3 };
         let mut expand = 0;
+        let preferred = plan.preferred_scale.unwrap_or(1.);
+        let expansion_threshold = if preferred > 1. { preferred }
+            else if matches!(plan.role, Some(Role::Title | Role::Heading | Role::Caption | Role::Footnote)) { 0.9 * preferred }
+            else { 0.95 * preferred };
         while scale >= 0.1 {
             if let Ok((placed, fit)) =
-                self.layout(units, &b, scale, skip, first_line_indent, english)
+                self.layout(units, &b, scale,
+                    if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip },
+                    if plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
+                    if apply { plan.alignment } else { Alignment::Left }, !plan.single_line)
             {
                 if fit {
                     let mut failed = false;
@@ -1460,8 +1607,9 @@ impl Typesetting {
             if is_non_retryable {
                 return Ok((scale, Vec::new(), false));
             }
-            scale -= if scale > 0.6 { 0.05 } else { 0.1 };
-            if scale < 0.7 {
+            if scale == 0.1 { break; }
+            scale = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(0.1);
+            if scale < expansion_threshold && !plan.single_line {
                 let mut expanded = false;
                 if expand == 0 {
                     let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
@@ -1473,7 +1621,8 @@ impl Typesetting {
                     expand = 1;
                 } else if expand == 1 {
                     let x = self.conflict(&b, page, exclude_para_idx, false) - 5.;
-                    if x > b.x2 {
+                    let x = plan.column_right.map_or(x, |right| right.min(x));
+                    if plan.alignment == Alignment::Left && x > b.x2 {
                         b.x2 = x;
                         *expanded_box = true;
                         expanded = true;
@@ -1484,7 +1633,7 @@ impl Typesetting {
                     continue;
                 }
                 if expand < 2 {
-                    scale = 1.;
+                    scale = initial;
                 }
             }
         }
@@ -1504,6 +1653,7 @@ impl Typesetting {
                 apply,
                 expanded_box,
                 ever_failed_render,
+                plan,
             )
         } else {
             Ok((0.1, Vec::new(), false))
@@ -1525,6 +1675,7 @@ impl Typesetting {
         index: usize,
         prepared: &mut PreparedParagraphUnits,
         ocr_visible_gs: GraphicStateId,
+        plan: ParagraphPlan,
     ) -> Result<(), StageError> {
         let is_passthrough = matches!(
             page.paragraphs()[index].translation_outcome(),
@@ -1536,7 +1687,10 @@ impl Typesetting {
             return Ok(());
         }
 
-        let initial = page.paragraphs()[index].optimal_scale().unwrap_or(1.);
+        let initial = page.paragraphs()[index]
+            .optimal_scale()
+            .or(plan.preferred_scale)
+            .unwrap_or(1.);
         if !has_translated_unicode_unit(&prepared.units) {
             Self::restore_source_content(page, index, prepared);
             page.paragraphs_mut()[index].set_typesetting_outcome(
@@ -1577,6 +1731,7 @@ impl Typesetting {
             true,
             &mut expanded_box,
             &mut ever_failed_render,
+            plan,
         )?;
 
         if fitted {
@@ -1650,6 +1805,8 @@ impl Typesetting {
             page.styles(),
             fonts,
             true,
+            None,
+            None,
         )?;
         if units.is_empty() {
             return Ok(());
@@ -1668,6 +1825,7 @@ impl Typesetting {
             true,
             &mut expanded_box,
             &mut ever_failed_render,
+            ParagraphPlan::default(),
         )?;
         if fitted {
             page.debug_labels_mut()[label_idx].set_rendered_characters(rendered_chars);
@@ -1675,16 +1833,324 @@ impl Typesetting {
         Ok(())
     }
 
+    fn render_references(
+        &self,
+        page: &mut TypesettingIrPage,
+        prepared: &mut [PreparedParagraphUnits],
+        font_size: Option<f64>,
+        scale_limit: f64,
+        apply: bool,
+    ) -> Result<f64, StageError> {
+        let mut entries = Vec::new();
+        let mut obstacles = Vec::new();
+        for (index, paragraph) in page.paragraphs().iter().enumerate() {
+            let Some(bounds) = paragraph.bounding_box() else {
+                continue;
+            };
+            if let Some((entry, fragment)) = reference_entry_label(
+                match paragraph.origin() {
+                    ParagraphOrigin::DocumentText {
+                        raw_layout_label, ..
+                    } => Some(raw_layout_label),
+                    _ => None,
+                },
+            ) {
+                entries.push((entry, fragment, index, *bounds));
+            } else {
+                obstacles.push(*bounds);
+            }
+        }
+        if entries.is_empty() {
+            return Ok(scale_limit);
+        }
+
+        for label in page.debug_labels() {
+            obstacles.push(*label.bounding_box());
+        }
+        for character in page.ungrouped_characters() {
+            let invisible = matches!(
+                character.payload(),
+                TypesettingCharacterPayload::SourceGlyph {
+                    render_mode: babeldoc_ir::SourceRenderMode::Invisible,
+                    ..
+                }
+            );
+            if !invisible {
+                obstacles.push(*character.bounding_box());
+            }
+        }
+        for curve in page.curves() {
+            obstacles.push(*curve.bounding_box());
+        }
+        for form in page.forms() {
+            obstacles.push(*form.bounding_box());
+        }
+        for layout in page.layouts() {
+            if matches!(
+                layout.class_name().as_str(),
+                "figure" | "table" | "isolate_formula"
+            ) {
+                obstacles.push(*layout.bounding_box());
+            }
+        }
+
+        let crop = *page.cropbox();
+        let margin_bottom = crop.y + (crop.y2 - crop.y) * 0.05;
+        let margin_right = crop.x2 - (crop.x2 - crop.x) * 0.05;
+        entries.sort_by(|a, b| a.3.x.total_cmp(&b.3.x));
+
+        let mut columns = Vec::<ReferenceColumn>::new();
+        let mut column_by_index = HashMap::new();
+        for &(_, _, index, bounds) in &entries {
+            let column = columns.iter().position(|column| {
+                bounds.x - column.left < 30.0
+                    || (column.right - bounds.x) > (bounds.x2 - bounds.x) * 0.5
+            });
+            let column = match column {
+                Some(index) => {
+                    let column = &mut columns[index];
+                    column.right = column.right.max(bounds.x2);
+                    column.bottom = column.bottom.min(bounds.y);
+                    column.top = column.top.max(bounds.y2);
+                    index
+                }
+                None => {
+                    columns.push(ReferenceColumn {
+                        left: bounds.x,
+                        bottom: bounds.y,
+                        right: bounds.x2,
+                        top: bounds.y2,
+                    });
+                    columns.len() - 1
+                }
+            };
+            column_by_index.insert(index, column);
+        }
+
+        for index in 0..columns.len() {
+            let next_left = columns.get(index + 1).map(|next| next.left);
+            let column = &mut columns[index];
+            let right = obstacles
+                .iter()
+                .filter(|bounds| {
+                    bounds.x > column.right + 2.0
+                        && bounds.y2 > column.bottom
+                        && bounds.y < column.top
+                })
+                .map(|bounds| bounds.x - 4.0)
+                .fold(next_left.map_or(margin_right, |left| left - 4.0), f64::min);
+            column.right = column.right.max(right);
+            let below = obstacles
+                .iter()
+                .filter(|bounds| {
+                    bounds.y2 <= column.bottom + 1.0
+                        && bounds.x2 > column.left
+                        && bounds.x < column.right
+                })
+                .map(|bounds| bounds.y2 + 2.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            column.bottom = margin_bottom.min(column.bottom).max(below);
+        }
+        entries.sort_by_key(|entry| (entry.0, entry.1));
+
+        let mut sizes = entries
+            .iter()
+            .filter_map(|entry| {
+                page.paragraphs()[entry.2]
+                    .style()
+                    .and_then(|style| page.styles().get(style).font_size)
+                    .filter(|size| size.is_finite() && *size > 0.0)
+            })
+            .collect::<Vec<_>>();
+        sizes.sort_by(f64::total_cmp);
+        let default_font_size = font_size.or_else(|| sizes.get(sizes.len() / 2).copied());
+        let line_skip = if self.is_cjk { 1.30 } else { 1.24 };
+
+        let reference_indices = entries
+            .iter()
+            .map(|entry| entry.2)
+            .collect::<HashSet<_>>();
+        for index in &reference_indices {
+            let units = &mut prepared[*index].units;
+            if let Some(size) = default_font_size {
+                for unit in units.iter_mut() {
+                    if unit.unicode.is_some() {
+                        unit.font_size = Some(size);
+                    } else if let Some(source_size) = unit
+                        .character
+                        .as_ref()
+                        .and_then(|character| character.pdf_style.font_size)
+                        .filter(|&source_size| source_size > 0.0 && source_size != size)
+                    {
+                        *unit =
+                            unit.relocate(0.0, 0.0, size / source_size, unit.debug_info)?;
+                    }
+                }
+            }
+        }
+
+        // A number may be several glyphs or a single protected formula (e.g. a linked [10]).
+        // Measure those actual units so the first author and every wrapped line share one tab stop.
+        let mut body_starts = HashMap::new();
+        let mut marker_width = 0.0_f64;
+        let mut numbered_column = vec![false; columns.len()];
+        for &(_, fragment, index, _) in &entries {
+            let units = &mut prepared[index].units;
+            if fragment == 0 && let Some(end) = reference_marker_end(units) {
+                let mut width = 0.;
+                for unit in &mut units[..end] { width += unit.width()?; }
+                marker_width = marker_width.max(width);
+                body_starts.insert(index, end);
+                numbered_column[column_by_index[&index]] = true;
+            }
+        }
+        let hanging_width = marker_width + default_font_size.unwrap_or(0.) * 0.35;
+
+        let scales = if apply {
+            vec![scale_limit]
+        } else {
+            REFERENCE_SCALES
+                .into_iter()
+                .filter(|&scale| scale <= scale_limit)
+                .collect()
+        };
+        for scale in scales {
+            let mut tops = columns.iter().map(|column| column.top).collect::<Vec<_>>();
+            let mut current_column = 0;
+            let mut placements = Vec::with_capacity(entries.len());
+            for &(_, fragment, index, source) in &entries {
+                let original_column = column_by_index[&index];
+                current_column = current_column.max(original_column);
+                let units = &mut prepared[index].units;
+                let mut placement = None;
+                while let Some(column) = columns.get(current_column) {
+                    let in_original_column = current_column == original_column;
+                    let top = if in_original_column {
+                        tops[current_column].min(source.y2)
+                    } else {
+                        tops[current_column]
+                    };
+                    let body_start = body_starts.get(&index).copied().or_else(|| {
+                        (fragment > 0 && marker_width > 0.).then_some(0)
+                    });
+                    let (left, indent) = match body_start {
+                        Some(body_start) => {
+                            // A column containing only a continued fragment already starts at the body margin.
+                            let left = if numbered_column[current_column] { column.left }
+                                else { column.left - hanging_width * scale };
+                            (left, LineIndent::Hanging { body_start, width: hanging_width })
+                        }
+                        None => (column.left + (source.x - columns[original_column].left), LineIndent::None),
+                    };
+                    let bounds = BoundingBox {
+                        x: left,
+                        y: column.bottom,
+                        x2: column.right + 1.0,
+                        y2: top,
+                    };
+                    if top > column.bottom && !units.is_empty() {
+                        let (placed, fits) = self.layout(
+                            units,
+                            &bounds,
+                            scale,
+                            line_skip,
+                            indent,
+                            true,
+                            Alignment::Left,
+                            true,
+                        )?;
+                        let (mut placed, fits) = if fits {
+                            (placed, true)
+                        } else {
+                            self.layout(
+                                units,
+                                &bounds,
+                                scale,
+                                line_skip,
+                                indent,
+                                false,
+                                Alignment::Left,
+                                true,
+                            )?
+                        };
+                        if fits && !placed.is_empty() {
+                            let mut bottom = top;
+                            for unit in &mut placed {
+                                bottom = bottom.min(unit.box_value()?.y);
+                            }
+                            if bottom >= column.bottom {
+                                let mut placed_bounds = bounds;
+                                placed_bounds.y = bottom;
+                                placement = Some((index, placed_bounds, placed));
+                                tops[current_column] = bottom - 2.0;
+                                break;
+                            }
+                        }
+                    }
+                    current_column += 1;
+                }
+                if let Some(placement) = placement {
+                    placements.push(placement);
+                } else if current_column >= columns.len() {
+                    break;
+                }
+            }
+
+            if placements.len() != entries.len() {
+                continue;
+            }
+            if !apply {
+                return Ok(scale);
+            }
+
+            for (index, mut bounds, placed) in placements {
+                let mut content = Vec::new();
+                let mut bottom = bounds.y2;
+                for mut unit in placed {
+                    bottom = bottom.min(unit.box_value()?.y);
+                    let (characters, curves, forms) = unit.render(page.styles_mut())?;
+                    content.extend(characters.into_iter().map(|value| {
+                        TypesettingParagraphContent::RenderedCharacter { value }
+                    }));
+                    page.curves_mut()
+                        .extend(curves.into_iter().map(into_typesetting_curve));
+                    page.forms_mut()
+                        .extend(forms.into_iter().map(into_typesetting_form));
+                }
+                bounds.y = bottom;
+                page.paragraphs_mut()[index].set_bounding_box(Some(bounds));
+                page.paragraphs_mut()[index].set_optimal_scale(Some(scale));
+                page.paragraphs_mut()[index].set_content(content);
+                page.paragraphs_mut()[index].set_typesetting_outcome(
+                    ParagraphTypesettingOutcome::Fitted {
+                        scale,
+                        expanded_box: false,
+                    },
+                );
+            }
+            return Ok(scale);
+        }
+        Err(StageError::failed(format!(
+            "Translated bibliography does not fit the columns at 85% font size on page {}",
+            page.page_number().0 + 1,
+        )))
+    }
+
     fn preprocess(
         &self,
         pages: &mut [TypesettingIrPage],
         prepared_pages: &mut [Vec<PreparedParagraphUnits>],
         font_pool: &FontPool,
+        plans: &[Vec<ParagraphPlan>],
         ctx: &mut StageContext<'_>,
     ) -> Result<Vec<FontTable>, StageError> {
         let mut weighted_scales = HashMap::<u64, (f64, usize)>::new();
         let mut nan_min = None;
         let mut has_weighted_scale = false;
+        let mut normalization_candidates = pages
+            .iter()
+            .map(|page| vec![false; page.paragraphs().len()])
+            .collect::<Vec<_>>();
         let total = pages.len() as u64 * 2;
         let mut font_tables = Vec::with_capacity(pages.len());
 
@@ -1694,6 +2160,8 @@ impl Typesetting {
             }
             let fonts = self.font_map(page, font_pool);
             for index in 0..page.paragraphs().len() {
+                if is_reference(&page.paragraphs()[index]) { continue; }
+                let plan = plans[page_idx][index];
                 let prepared = &mut prepared_pages[page_idx][index];
                 let is_passthrough = matches!(
                     page.paragraphs()[index].translation_outcome(),
@@ -1710,8 +2178,8 @@ impl Typesetting {
                             .map(|u| u.formula.as_ref().map_or(1, |f| f.pdf_character.len()))
                             .sum::<usize>()
                     };
-                    let (scale, count) = if is_passthrough || !has_translated_units {
-                        (1., raw_count)
+                    let (scale, count, fitted) = if is_passthrough || !has_translated_units {
+                        (1., raw_count, false)
                     } else {
                         let initial_box = *page.paragraphs()[index].bounding_box();
                         let first_line_indent = *page.paragraphs()[index].first_line_indent();
@@ -1724,27 +2192,44 @@ impl Typesetting {
                             first_line_indent,
                             prepared.is_non_retryable,
                             &mut prepared.units,
-                            1.,
+                            plan.preferred_scale.unwrap_or(1.),
                             true,
                             false,
                             &mut dummy_expanded,
                             &mut dummy_failed,
+                            plan,
                         )?;
-                        (scale, if fitted { raw_count } else { 0 })
+                        (scale, if fitted { raw_count } else { 0 }, fitted)
                     };
                     page.paragraphs_mut()[index].set_optimal_scale(Some(scale));
-                    Ok::<_, StageError>(count)
+                    Ok::<_, StageError>((count, fitted))
                 })();
-                let count = match result {
-                    Ok(n) => n,
+                let (count, fitted) = match result {
+                    Ok(result) => result,
                     Err(e) => {
                         warn!(target: LOG_TARGET, "预处理段落时出错：{e}");
                         page.paragraphs_mut()[index].set_optimal_scale(Some(1.));
-                        0
+                        (0, false)
                     }
                 };
+                let meaningful_characters = prepared
+                    .units
+                    .iter()
+                    .filter_map(|unit| unit.unicode.as_deref())
+                    .flat_map(str::chars)
+                    .filter(|character| character.is_alphanumeric())
+                    .count();
+                let normalize_scale = body_scale_is_comparable(
+                    plan.role,
+                    has_translated_units,
+                    fitted,
+                    is_passthrough,
+                    self.style_for(plan.role).scale,
+                    meaningful_characters,
+                );
+                normalization_candidates[page_idx][index] = normalize_scale;
                 if let Some(scale) = *page.paragraphs()[index].optimal_scale() {
-                    if count > 0 {
+                    if count > 0 && normalize_scale {
                         has_weighted_scale = true;
                         record_scale(scale, count, &mut weighted_scales, &mut nan_min);
                     }
@@ -1769,6 +2254,8 @@ impl Typesetting {
                         page.styles(),
                         &fonts,
                         true,
+                        None,
+                        None,
                     )?;
                     let count = units.len();
                     let scale = if units.is_empty() {
@@ -1788,6 +2275,7 @@ impl Typesetting {
                             false,
                             &mut dummy_expanded,
                             &mut dummy_failed,
+                            ParagraphPlan::default(),
                         )?
                         .0
                     };
@@ -1802,22 +2290,12 @@ impl Typesetting {
                         0
                     }
                 };
-                if let Some(scale) = *page.debug_labels()[label_idx].optimal_scale() {
-                    if count > 0 {
-                        has_weighted_scale = true;
-                        record_scale(scale, count, &mut weighted_scales, &mut nan_min);
-                    }
-                }
+                let _ = count;
             }
             font_tables.push(fonts);
         }
 
-        if !has_weighted_scale {
-            error!(
-                target: LOG_TARGET,
-                "document_scales is empty, there seems no paragraph in this PDF"
-            );
-        } else {
+        if has_weighted_scale {
             let max_count = weighted_scales.values().map(|(_, count)| *count).max();
             let limit = max_count
                 .and_then(|max| {
@@ -1829,23 +2307,20 @@ impl Typesetting {
                 })
                 .or(nan_min)
                 .expect("a non-empty weighted scale distribution has a mode");
-            for page in pages.iter_mut() {
-                for p in page.paragraphs_mut() {
+            for (page_idx, page) in pages.iter_mut().enumerate() {
+                for (index, p) in page.paragraphs_mut().iter_mut().enumerate() {
                     if let Some(scale) = *p.optimal_scale() {
-                        let clamped = clamp_scale_to_mode(scale, limit);
+                        let clamped = clamp_comparable_body_scale(
+                            scale,
+                            limit.max(0.85),
+                            normalization_candidates[page_idx][index],
+                        );
                         if clamped.to_bits() != scale.to_bits() {
                             p.set_optimal_scale(Some(clamped));
                         }
                     }
                 }
-                for l in page.debug_labels_mut() {
-                    if let Some(scale) = *l.optimal_scale() {
-                        let clamped = clamp_scale_to_mode(scale, limit);
-                        if clamped.to_bits() != scale.to_bits() {
-                            l.set_optimal_scale(Some(clamped));
-                        }
-                    }
-                }
+
             }
         }
         Ok(font_tables)
@@ -1857,6 +2332,7 @@ impl Typesetting {
         prepared_paragraphs: &mut [PreparedParagraphUnits],
         fonts: &FontTable,
         ocr_visible_gs: GraphicStateId,
+        plans: &[ParagraphPlan],
     ) -> Result<(), StageError> {
         let paragraph_len = page.paragraphs().len();
         let label_len = page.debug_labels().len();
@@ -1872,6 +2348,7 @@ impl Typesetting {
         }
 
         for &(is_label_i, i, _) in &indexed {
+            if !is_label_i && is_reference(&page.paragraphs()[i]) { continue; }
             let upper_box = if is_label_i {
                 *page.debug_labels()[i].bounding_box()
             } else {
@@ -1929,11 +2406,13 @@ impl Typesetting {
         }
 
         for index in 0..paragraph_len {
+            if is_reference(&page.paragraphs()[index]) { continue; }
             self.render_paragraph(
                 page,
                 index,
                 &mut prepared_paragraphs[index],
                 ocr_visible_gs,
+                plans[index],
             )?;
         }
         for label_idx in 0..label_len {
@@ -2054,14 +2533,18 @@ impl Typesetting {
         for mut adi_page in raw_pages {
             let mut ts_page = adi_to_typesetting_page(&mut adi_page);
             let fonts = self.font_map(&ts_page.page, document.fonts());
+            let preview_paragraphs = ts_page.source_paragraphs.iter().cloned().map(into_typesetting_paragraph).collect();
+            ts_page.page.set_paragraphs(preview_paragraphs);
+            let page_plan = page_plans(&ts_page.page, self.page_offset, &self.typography);
             let mut page_prepared = Vec::with_capacity(ts_page.source_paragraphs.len());
             let mut ts_paragraphs = Vec::with_capacity(ts_page.source_paragraphs.len());
-            for adi_p in std::mem::take(&mut ts_page.source_paragraphs) {
+            for (index, adi_p) in std::mem::take(&mut ts_page.source_paragraphs).into_iter().enumerate() {
                 let prepared = self.prepare_paragraph_units(
                     &adi_p,
                     ts_page.page.formulas(),
                     ts_page.page.styles(),
                     &fonts,
+                    page_plan[index],
                 )?;
                 page_prepared.push(prepared);
                 ts_paragraphs.push(into_typesetting_paragraph(adi_p));
@@ -2071,8 +2554,42 @@ impl Typesetting {
             prepared_pages.push(page_prepared);
         }
 
-        let font_tables =
-            self.preprocess(&mut ts_pages, &mut prepared_pages, document.fonts(), ctx)?;
+        let plans = ts_pages
+            .iter()
+            .map(|page| page_plans(page, self.page_offset, &self.typography))
+            .collect::<Vec<_>>();
+        let font_tables = self.preprocess(&mut ts_pages, &mut prepared_pages, document.fonts(), &plans, ctx)?;
+        let reference_sizes = ts_pages
+            .iter()
+            .flat_map(|page| {
+                page.paragraphs().iter().filter_map(move |paragraph| {
+                    is_reference(paragraph)
+                        .then(|| {
+                            paragraph
+                                .style()
+                                .and_then(|style| page.styles().get(style).font_size)
+                        })
+                        .flatten()
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                })
+            })
+            .collect::<Vec<_>>();
+        let reference_size = mode(&reference_sizes).ok();
+        let mut reference_scale = 1.0;
+        let mut reference_pages = HashSet::new();
+        for (page_idx, page) in ts_pages.iter_mut().enumerate() {
+            if page.paragraphs().iter().any(is_reference) {
+                ctx.check_cancelled()?;
+                reference_pages.insert(page_idx);
+                reference_scale = self.render_references(
+                    page,
+                    &mut prepared_pages[page_idx],
+                    reference_size,
+                    reference_scale,
+                    false,
+                )?;
+            }
+        }
         let total = ts_pages.len() as u64 * 2;
         for (page_idx, page) in ts_pages.iter_mut().enumerate() {
             ctx.check_cancelled()?;
@@ -2081,10 +2598,21 @@ impl Typesetting {
                 &mut prepared_pages[page_idx],
                 &font_tables[page_idx],
                 ocr_visible_gs,
+                &plans[page_idx],
             )?;
             if self.report_progress {
                 ctx.report_progress(1, Some(total))?;
             }
+        }
+        for page_idx in reference_pages {
+            ctx.check_cancelled()?;
+            self.render_references(
+                &mut ts_pages[page_idx],
+                &mut prepared_pages[page_idx],
+                reference_size,
+                reference_scale,
+                true,
+            )?;
         }
         Ok(document.into_typesetting(ts_pages))
     }
@@ -2236,6 +2764,8 @@ fn to_sf_from_add_debug_char(
         }
     };
     StylesAndFormulasCharacter::new(
+        *ch.link_anchor_id(),
+        *ch.horizontal_aspect(),
         *ch.style(),
         *ch.bounding_box(),
         ch.render_order().clone(),
@@ -2272,8 +2802,189 @@ fn record_scale(
     }
 }
 
-fn clamp_scale_to_mode(scale: f64, limit: f64) -> f64 {
-    if scale > limit { limit } else { scale }
+fn body_scale_is_comparable(
+    role: Option<Role>,
+    has_translated_prose: bool,
+    fitted: bool,
+    is_passthrough: bool,
+    explicit_scale: Option<f64>,
+    meaningful_characters: usize,
+) -> bool {
+    role == Some(Role::Body)
+        && has_translated_prose
+        && fitted
+        && !is_passthrough
+        && explicit_scale.is_none()
+        && meaningful_characters >= 16
+}
+
+fn clamp_comparable_body_scale(scale: f64, limit: f64, comparable: bool) -> f64 {
+    if comparable && scale > limit { limit } else { scale }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
+
+    #[test]
+    fn numbered_references_share_marker_and_hanging_body_positions_in_each_column() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphLayoutRole, ParagraphOcrState, TranslationPath};
+
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()],
+            script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let crop = BoundingBox { x: 0., y: 0., x2: 150., y2: 250. };
+        let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop,
+            PageOcrSignals { bg_ge50: false, mask_only_ge50: false }, vec![], vec![],
+            StylePool::default(), FormulaPool::default(), vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let text = "中文".repeat(20);
+        let mut prepared = Vec::new();
+        // Real journals often right-align source numbers so [9] and [10] begin at different x.
+        for (ordinal, fragment, marker, left, top) in [(9, 0, "[9] ", 24., 240.), (10, 0, "[10] ", 20., 170.),
+            (10, 1, "", 32., 100.)] {
+            let label = format!("reference_entry:{ordinal}:{fragment}");
+            let bounds = BoundingBox { x: left, y: top - 20., x2: 140., y2: top };
+            let content = format!("{marker}{text}");
+            let units = content.chars().map(|c| TypesettingUnit::from_unicode(c.to_string(), face.clone(), 10.,
+                LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                RenderScope::PageMainStream, false)).collect();
+            page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(prepared.len() as u32),
+                ParagraphOrigin::DocumentText { debug_id: DebugId(label.clone()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label }, Some(bounds), Some(bounds),
+                None, vec![], RenderScope::PageMainStream, Some(content), None, false, false, None,
+                ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
+                    path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
+                ParagraphTypesettingOutcome::PassthroughPreserved));
+            prepared.push(PreparedParagraphUnits { units, fallback_source_content: vec![],
+                missing_style_skipped: false, is_non_retryable: false });
+        }
+        typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
+        let mut marker_starts = Vec::new();
+        let mut body_starts = Vec::new();
+        for paragraph in page.paragraphs() {
+            let mut previous_y = None;
+            let mut in_label = true;
+            let mut lines = 0;
+            for content in paragraph.content() {
+                let TypesettingParagraphContent::RenderedCharacter { value } = content else { panic!() };
+                let TypesettingCharacterPayload::RenderedGlyph { char_unicode, .. } = value.payload() else { panic!() };
+                let b = value.bounding_box();
+                if char_unicode == "[" { marker_starts.push(b.x); }
+                if (in_label || previous_y != Some(b.y)) && (char_unicode == "中" || char_unicode == "文") {
+                    body_starts.push(b.x);
+                    in_label = false;
+                }
+                if previous_y != Some(b.y) { lines += 1; }
+                previous_y = Some(b.y);
+            }
+            assert!(lines >= 2, "fixture must wrap");
+        }
+        assert_eq!(marker_starts, [20., 20.]);
+        assert!(body_starts[0] > 20.);
+        assert!(body_starts.iter().all(|x| *x == body_starts[0]), "{body_starts:?}");
+    }
+
+    #[test]
+    fn only_comparable_successful_body_prose_is_clamped_to_the_document_mode() {
+        assert!(body_scale_is_comparable(
+            Some(Role::Body),
+            true,
+            true,
+            false,
+            None,
+            24,
+        ));
+        assert_eq!(clamp_comparable_body_scale(1.0, 0.85, true), 0.85);
+        assert_eq!(clamp_comparable_body_scale(0.8, 0.85, true), 0.8);
+    }
+
+    #[test]
+    fn failed_short_numeric_passthrough_and_overridden_paragraphs_keep_their_scale() {
+        for (role, has_translated_prose, fitted, is_passthrough, explicit_scale, characters) in [
+            (Some(Role::Body), true, false, false, None, 24),
+            (Some(Role::Body), true, true, false, None, 8),
+            (Some(Role::Body), false, true, false, None, 0),
+            (Some(Role::Body), true, true, true, None, 24),
+            (Some(Role::Body), true, true, false, Some(1.1), 24),
+            (Some(Role::Caption), true, true, false, None, 24),
+            (None, true, true, false, None, 24),
+        ] {
+            assert!(!body_scale_is_comparable(
+                role,
+                has_translated_prose,
+                fitted,
+                is_passthrough,
+                explicit_scale,
+                characters,
+            ));
+            assert_eq!(clamp_comparable_body_scale(1.0, 0.85, false), 1.0);
+        }
+    }
+
+}
+
+fn mark_short_spans(units: &mut [TypesettingUnit]) {
+    use std::sync::LazyLock;
+    static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+        let prefixes = "[qryzafpnµμumcdhkMGTPEZYRQ]?";
+        let unit = format!("(?:{prefixes}(?:Hz|Pa|mol|rad|bit|eV|W|V|A|Ω|J|N|K|g|m|s|F|H|T|C|L)|dBm?|°[CF]|%|‰)");
+        let power = "[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]*";
+        Regex::new(&format!(
+            r"[+−-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+−-]?[0-9]+)?[\p{{Zs}}\t]*{unit}{power}(?:[/·]{unit}{power})*"
+        )).expect("number with a measurement unit")
+    });
+    static FIGURE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[图圖表][\p{Zs}\t]*[A-Za-z]?[0-9]+(?:\.[0-9]+)*(?:[\p{Zs}\t]*(?:\([A-Za-z]\)|（[A-Za-z]）)|[A-Za-z])?")
+            .expect("figure or table number with an optional panel")
+    });
+    if !units.iter().any(|u| u.try_get_unicode().is_some_and(|s|
+        s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '图' | '圖' | '表'))
+    )) {
+        return;
+    }
+    let mut text = String::new();
+    let mut offsets = Vec::with_capacity(units.len() + 1);
+    for unit in units.iter() {
+        offsets.push(text.len());
+        if let Some(value) = unit.try_get_unicode().filter(|s| !s.is_empty()) {
+            text.push_str(value);
+        } else if let Some(formula) = &unit.formula {
+            // A panel number may already be a protected source formula. It stays a
+            // single unit. An accepted span must start and end on unit boundaries.
+            for ch in &formula.pdf_character {
+                text.push_str(ch.char_unicode.as_deref().filter(|s| !s.is_empty()).unwrap_or("\0"));
+            }
+            if formula.pdf_character.is_empty() { text.push('\0'); }
+        } else {
+            text.push('\0');
+        }
+    }
+    offsets.push(text.len());
+    let mut mark = |found: regex::Match<'_>| {
+        if let (Ok(start), Ok(end)) = (offsets.binary_search(&found.start()), offsets.binary_search(&found.end())) {
+            for unit in &mut units[start..end] {
+                unit.keep_together_end = Some(end);
+            }
+        }
+    };
+    for found in QUANTITY.find_iter(&text) {
+        let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if text[..found.start()].ends_with(identifier) || text[found.end()..].starts_with(identifier) {
+            continue;
+        }
+        mark(found);
+    }
+    for found in FIGURE_TABLE.find_iter(&text) {
+        if !text[found.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            mark(found);
+        }
+    }
 }
 
 fn width_before(units: &mut [TypesettingUnit], scale: f64) -> Result<f64, StageError> {

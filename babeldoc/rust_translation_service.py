@@ -86,15 +86,31 @@ class RustTranslatorService:
             total_tokens, translation_tokens, cache_hit_tokens, cache_calls
         )
 
-    def translate(self, text: str, rate_limit_params: dict[str, Any] | None = None):
+    def translate(
+        self,
+        text: str,
+        rate_limit_params: dict[str, Any] | None = None,
+        *,
+        ignore_cache: bool = False,
+    ):
+        if ignore_cache:
+            return self.translator.translate(
+                text, ignore_cache=True, rate_limit_params=rate_limit_params
+            )
         return self.translator.translate(text, rate_limit_params=rate_limit_params)
 
     def llm_translate(
-        self, prompt: str, rate_limit_params: dict[str, Any] | None = None
+        self,
+        prompt: str,
+        rate_limit_params: dict[str, Any] | None = None,
+        *,
+        ignore_cache: bool = False,
     ):
-        return self.translator.llm_translate(
-            prompt, rate_limit_params=rate_limit_params
-        )
+        if ignore_cache:
+            return self.translator.llm_translate(
+                prompt, ignore_cache=True, rate_limit_params=rate_limit_params
+            )
+        return self.translator.llm_translate(prompt, rate_limit_params=rate_limit_params)
 
     def regex_compile(self, pattern: str, flags: int = 0) -> int:
         key = (pattern, flags)

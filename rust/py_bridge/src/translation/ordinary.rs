@@ -14,6 +14,8 @@ use babeldoc_ir::{
     TranslationStyledUnicodeText, UnicodeDecodeStatus, XobjId, graphic_states_equivalent,
     push_graphic_ops,
 };
+use babeldoc_pipeline_stages::shared::layout_helper::reference_entry_label;
+use babeldoc_pipeline_stages::translation::reference;
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, PlaceholderRegex, build_content_filter_hint_paragraph,
     build_passthrough_outcome, build_skipped_translation_outcome, build_translated_outcome,
@@ -70,13 +72,6 @@ impl stage::PlaceholderRegex for RegexService<'_> {
         self.service
             .call_method1("regex_compile", (pattern, flags))?
             .extract()
-    }
-
-    fn matches(&mut self, pattern: u64, text: &str) -> PyResult<bool> {
-        Ok(!self
-            .service
-            .call_method1("regex_match", (pattern, text))?
-            .is_none())
     }
 
     fn find_all(&mut self, pattern: u64, text: &str) -> PyResult<Vec<stage::RegexMatch>> {
@@ -336,7 +331,8 @@ pub(crate) fn build_input(
     }
     let originals =
         stage::original_placeholder_tokens(regex, patterns, &unicode).map_err(access)?;
-    if composition_len == 1 {
+    let is_reference=match paragraph.origin() {ParagraphOrigin::DocumentText{raw_layout_label,..}=>reference_entry_label(Some(raw_layout_label)).is_some(),_=>false};
+    if composition_len == 1 && !is_reference && !matches!(&content[0], StylesAndFormulasParagraphContent::StyledSourceText{value} if *value.literal_reference() || value.characters().iter().any(|ch|ch.link_anchor_id().is_some_and(|id|id>0))) {
         match &content[0] {
             StylesAndFormulasParagraphContent::StyledSourceText { .. } => {
                 return Ok(Some(stage::TranslateInput {
@@ -354,7 +350,7 @@ pub(crate) fn build_input(
 
     let mut parts = Vec::new();
     let mut placeholders = Vec::new();
-    let mut next_id = 1i64;
+    let mut next_id = (paragraph.id().0 as i64) * 1000 + (page.page_number().0 as i64) * 1_000_000 + 1;
     for (index, composition) in content.iter().enumerate() {
         match composition {
             StylesAndFormulasParagraphContent::Formula { id } => {
@@ -382,6 +378,13 @@ pub(crate) fn build_input(
             }
             StylesAndFormulasParagraphContent::StyledSourceText { value } => {
                 let source_text = raw_character_text(value.characters());
+                if *value.literal_reference() {
+                    let placeholder=stage::formula_placeholder(regex,&unicode,next_id,index,
+                        |id| placeholder_result(service,"get_formular_placeholder",&id.to_string()),source_text,true)?;
+                    next_id=placeholder.id+1;parts.push(InputTextPart::Text(placeholder.token.clone()));
+                    placeholders.push(stage::InputPlaceholder::Formula(placeholder));continue;
+                }
+                let linked=value.characters().iter().any(|ch|ch.link_anchor_id().is_some_and(|id|id>0));
                 let composition_style = *value.style();
                 let paragraph_style = *paragraph.style();
                 if allow_rich {
@@ -427,7 +430,7 @@ pub(crate) fn build_input(
                     mapper,
                     font_styles,
                 )?;
-                if allow_rich && !equivalent {
+                if linked || (allow_rich && !equivalent) {
                     let _ = placeholder_result(
                         service,
                         "get_rich_text_left_placeholder",
@@ -486,8 +489,9 @@ pub(crate) fn build_input(
             );
         }
     }
-    let translated =
-        stage::prepare_translated_text(&[compose_input_text(&parts)], placeholders, originals);
+    let text=compose_input_text(&parts);
+    let text=if is_reference {reference::join_spaced_reference_links_owned(text)} else {text};
+    let translated=stage::prepare_translated_text(&[text],placeholders,originals);
     Ok(Some(translated))
 }
 
@@ -610,17 +614,14 @@ pub(crate) fn build_translated_paragraph_content(
     for part in parsed {
         let composition = match part {
             stage::ParsedPart::Text(value) => TranslationParagraphContent::TranslatedText {
-                value: TranslationStyledUnicodeText::new(paragraph_style, value),
+                value: TranslationStyledUnicodeText::new(None, paragraph_style, value),
             },
             stage::ParsedPart::Formula { composition_index } => {
-                let Some(StylesAndFormulasParagraphContent::Formula { id }) =
-                    source_content.get(composition_index)
-                else {
-                    return Err(PyRuntimeError::new_err(
-                        "formula placeholder source disappeared",
-                    ));
-                };
-                TranslationParagraphContent::Formula { id: *id }
+                let source=source_content.get(composition_index).ok_or_else(||PyRuntimeError::new_err("formula placeholder source disappeared"))?;
+                match source {
+                    StylesAndFormulasParagraphContent::Formula{id}=>TranslationParagraphContent::Formula{id:*id},
+                    StylesAndFormulasParagraphContent::StyledSourceText{value}=>TranslationParagraphContent::StyledSourceText{value:value.clone().into_translation(value.characters().iter().cloned().map(sf_char_to_tr_char).collect())},
+                }
             }
             stage::ParsedPart::Rich {
                 composition_index,
@@ -636,7 +637,7 @@ pub(crate) fn build_translated_paragraph_content(
                 };
                 if !matches_source {
                     TranslationParagraphContent::TranslatedText {
-                        value: TranslationStyledUnicodeText::new(Some(*rich.style()), value),
+                        value: TranslationStyledUnicodeText::new(rich.characters().first().and_then(|ch|*ch.link_anchor_id()).filter(|id|*id>0), Some(*rich.style()), value),
                     }
                 } else {
                     let chars = rich.characters().iter().cloned().map(sf_char_to_tr_char).collect();
@@ -671,12 +672,9 @@ pub(crate) fn parse_and_build_llm_output(
     hallucination_ids: &[u64],
 ) -> PyResult<BuiltParagraphOutput> {
     let text = stage::normalize_response_punctuation(output);
-    let mut regex = RegexService {
-        service: regex_service.clone(),
-    };
-    let mut removed = Vec::new();
-    let (parsed, full_match) =
-        stage::parse_output(&mut regex, input, &text, hallucination_ids, &mut removed)?;
+    let _ = (regex_service, hallucination_ids);
+    let parsed=stage::parse_output(input,&text).ok_or_else(|| PyRuntimeError::new_err("Invalid translation structure: formula, citation or formatting markers differ from source"))?;
+    let full_match=true;let removed=Vec::new();
     let content = build_translated_paragraph_content(source_content, paragraph_style, parsed)?;
     Ok(BuiltParagraphOutput {
         content,
@@ -805,6 +803,7 @@ pub(crate) fn rebuild_cross_page_inputs(
             let Some(index) = job_indices.get(&(*page_index, *paragraph_index)) else {
                 continue;
             };
+            if jobs[*index].is_reference() || reference_entry_label(jobs[*index].layout_label.as_deref()).is_some() {continue;}
             let xobj_id = scope_xobj_id(paragraph.scope());
             let font_styles = merged.for_xobject(xobj_id);
             let unicode = paragraph.unicode().clone();
@@ -882,6 +881,163 @@ pub(crate) struct Job {
     pub(crate) missing_font_style: Option<FontStyleLookupError>,
     pub(crate) fallback_missing_font_style: Option<FontStyleLookupError>,
     pub(crate) ineligible_reason: Option<IneligibleReason>,
+    reference: Option<Arc<Vec<ReferenceFragment>>>,
+}
+
+impl Job {
+    pub(crate) fn is_reference(&self) -> bool {
+        self.reference.is_some()
+    }
+}
+
+#[derive(Clone)]
+struct ReferenceFragment {
+    page: usize,
+    paragraph: usize,
+    input: stage::TranslateInput,
+    protected: Vec<(String, String)>,
+}
+
+fn combine_reference_jobs(jobs: &mut [Job]) -> PyResult<()> {
+    let mut entries = std::collections::BTreeMap::<u64, Vec<(u64, usize)>>::new();
+    for (index, job) in jobs.iter().enumerate() {
+        if let Some((entry, fragment)) = reference_entry_label(job.layout_label.as_deref()) {
+            entries.entry(entry).or_default().push((fragment, index));
+        }
+    }
+    for (entry, mut fragments) in entries {
+        fragments.sort_unstable();
+        let mut source = String::new();
+        let mut anchors = Vec::new();
+        let mut parts = Vec::with_capacity(fragments.len());
+        for &(_, index) in &fragments {
+            let job = &jobs[index];
+            let input = job.input.as_ref().ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "Bibliography entry {entry} on page {} has no translatable text",
+                    job.page + 1
+                ))
+            })?;
+            if !source.is_empty() {
+                source.push(' ');
+            }
+            let start = source.len();
+            source.push_str(&input.text);
+            for placeholder in &input.placeholders {
+                let tokens = match placeholder {
+                    stage::InputPlaceholder::Formula(item) => [Some(item.token.as_str()), None],
+                    stage::InputPlaceholder::Rich(item) => {
+                        [Some(item.left.as_str()), Some(item.right.as_str())]
+                    }
+                };
+                for token in tokens.into_iter().flatten() {
+                    anchors.extend(input.text.match_indices(token).map(|(offset, _)| {
+                        let from = start + offset;
+                        (from, from + token.len())
+                    }));
+                }
+            }
+            parts.push((input, start..source.len()));
+        }
+        anchors.sort_unstable();
+        let mut metadata_source = source.clone();
+        for &(start, end) in &anchors {
+            metadata_source.replace_range(start..end, &" ".repeat(end - start));
+        }
+        let ranges = reference::reference_metadata_ranges(&metadata_source);
+        let mut text = String::new();
+        let mut placeholders = Vec::new();
+        let mut original_tokens = Vec::new();
+        let mut reference = Vec::with_capacity(parts.len());
+        let mut metadata_id = 0;
+        for (ordinal, ((input, span), &(_, index))) in
+            parts.into_iter().zip(&fragments).enumerate()
+        {
+            let mut protected = Vec::new();
+            let mut position = span.start;
+            text.push_str(&format!("<ref-part-{ordinal}>"));
+            let mut plain_fields = Vec::new();
+            for range in &ranges {
+                let mut start = range.start.max(span.start);
+                let end = range.end.min(span.end);
+                if start >= end {
+                    continue;
+                }
+                // Preserve each text range around native glyph anchors without
+                // hiding any of those anchors from the response validator.
+                for &(anchor_start, anchor_end) in &anchors {
+                    if anchor_start >= end {
+                        break;
+                    }
+                    if anchor_end > start {
+                        if anchor_start > start {
+                            plain_fields.push(start..anchor_start);
+                        }
+                        start = anchor_end;
+                    }
+                }
+                if start < end {
+                    plain_fields.push(start..end);
+                }
+            }
+            for field in plain_fields {
+                let value = &source[field.clone()];
+                if value.trim().is_empty() {
+                    continue;
+                }
+                text.push_str(&source[position..field.start]);
+                let token = format!("<ref-{metadata_id}/>");
+                metadata_id += 1;
+                text.push_str(&token);
+                protected.push((token, value.to_owned()));
+                position = field.end;
+            }
+            text.push_str(&source[position..span.end]);
+            text.push_str(&format!("</ref-part-{ordinal}>"));
+            placeholders.extend(input.placeholders.iter().cloned());
+            original_tokens.extend(input.original_tokens.iter().cloned());
+            reference.push(ReferenceFragment {
+                page: jobs[index].page,
+                paragraph: jobs[index].paragraph,
+                input: input.clone(),
+                protected,
+            });
+        }
+        let lead = &mut jobs[fragments[0].1];
+        let input = stage::TranslateInput {
+            text,
+            placeholders,
+            original_tokens,
+        };
+        lead.token_count = babeldoc_pipeline_stages::translation::token_count::count_tokens(&input.text);
+        lead.tracker_unicode = source.clone();
+        lead.text = source;
+        lead.input = Some(input.clone());
+        lead.fallback_input = Some(input);
+        lead.reference = Some(Arc::new(reference));
+        // These physical paragraphs will be written by the single owner job.
+        for &(_, index) in &fragments[1..] {
+            let job = &mut jobs[index];
+            job.eligible = false;
+            job.unicode_present = false;
+            job.fallback_input = None;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn expanded_job_output(job: &Job, input: &stage::TranslateInput, output: &str) -> PyResult<Vec<(usize,usize,stage::TranslateInput,String)>> {
+    let Some(fragments)=&job.reference else {return Ok(vec![(job.page,job.paragraph,input.clone(),output.to_owned())]);};
+    let parts=reference::reference_parts(output).filter(|parts|parts.len()==fragments.len())
+        .ok_or_else(||translation_structure_error(job.page,job.paragraph))?;
+    fragments.iter().zip(parts).map(|(fragment,text)| {
+        let mut text=text.to_owned();for (token,value) in &fragment.protected {text=text.replacen(token,value,1);}
+        if stage::parse_output(&fragment.input,&stage::normalize_response_punctuation(&text)).is_none() {return Err(translation_structure_error(fragment.page,fragment.paragraph));}
+        Ok((fragment.page,fragment.paragraph,fragment.input.clone(),text))
+    }).collect()
+}
+pub(crate) fn translation_structure_error(page:usize,paragraph:usize)->PyErr {
+    PyRuntimeError::new_err(format!("Invalid translation structure on page {} (paragraph {}): formula, citation or formatting markers differ from the source",page+1,paragraph+1))
 }
 
 fn rebuild_job_inputs(
@@ -1179,6 +1335,7 @@ pub(crate) fn collect(
                     missing_font_style: None,
                     fallback_missing_font_style: None,
                     ineligible_reason: None,
+                    reference: None,
                 });
                 continue;
             }
@@ -1299,6 +1456,7 @@ pub(crate) fn collect(
                     missing_font_style: deferred_missing_font_style,
                     fallback_missing_font_style,
                     ineligible_reason,
+                    reference: None,
                 });
             } else {
                 jobs.push(Job {
@@ -1325,10 +1483,12 @@ pub(crate) fn collect(
                     missing_font_style: None,
                     fallback_missing_font_style: None,
                     ineligible_reason: Some(IneligibleReason::EmptyComposition),
+                    reference: None,
                 });
             }
         }
     }
+    combine_reference_jobs(&mut jobs)?;
     Ok((jobs, page_lengths, count))
 }
 
@@ -1580,8 +1740,8 @@ pub fn process(
                 Ok((translated, tracking))
             }
             Err(error) => {
-                let _ = progress.end(None);
-                Err(error)
+                let report=ProgressError::from(error);let _=progress.end(Some(report.clone()));
+                Err(report.into_python())
             }
         }
     })?;
@@ -1591,15 +1751,16 @@ pub fn process(
         Response(PyResult<String>),
     }
     let mut response_by_id: HashMap<(usize, usize), AppliedOutcome> = HashMap::new();
+    let mut effective_input_by_id=HashMap::new();
     for (job, response, content_filter) in translated {
-        response_by_id.insert(
-            (job.page, job.paragraph),
-            if content_filter {
-                AppliedOutcome::ContentFilter
-            } else {
-                AppliedOutcome::Response(response)
-            },
-        );
+        if content_filter {response_by_id.insert((job.page,job.paragraph),AppliedOutcome::ContentFilter);}
+        else {match response {
+            Ok(text)=>{for(page,paragraph,input,text) in expanded_job_output(&job,job.input.as_ref().expect("eligible input"),&text)? {
+                effective_input_by_id.insert((page,paragraph),input);
+                response_by_id.insert((page,paragraph),AppliedOutcome::Response(Ok(text)));
+            }},
+            Err(error)=>{return Err(error);}
+        }}
     }
 
     let mut tracking = tracking;
@@ -1665,7 +1826,7 @@ pub fn process(
                 }
                 Some(AppliedOutcome::Response(Ok(raw_text))) => {
                     let text = stage::normalize_response_punctuation(&raw_text);
-                    if let Some(input) = job.and_then(|j| j.input.as_ref()) {
+                    if let Some(input) = effective_input_by_id.get(&key).or_else(||job.and_then(|j|j.input.as_ref())) {
                         let translation_unchanged = response_matches_input(&text, &input.text);
                         let built = parse_and_build_llm_output(
                             src_para.content(),
@@ -1856,6 +2017,36 @@ pub fn process(
 }
 
 
+pub(crate) fn translation_request_args(
+    py: Python<'_>,
+    input: &str,
+    token_count: usize,
+    json_mode: bool,
+    ignore_cache: bool,
+) -> PyResult<(Py<PyTuple>, Py<PyDict>)> {
+    let args = PyTuple::new(py, [input])?.unbind();
+    let params = PyDict::new(py);
+    params.set_item("paragraph_token_count", token_count)?;
+    if json_mode {
+        params.set_item("request_json_mode", true)?;
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("rate_limit_params", params)?;
+    if ignore_cache {
+        kwargs.set_item("ignore_cache", true)?;
+    }
+    Ok((args, kwargs.unbind()))
+}
+
+fn response_text(value: &Py<PyAny>) -> PyResult<String> {
+    Python::attach(|py| {
+        value
+            .bind(py)
+            .extract::<String>()
+            .map_err(|_| PyTypeError::new_err("translation response must be a string"))
+    })
+}
+
 fn spawn_request(
     tasks: &mut tokio::task::JoinSet<PyResult<Option<(Job, PyResult<String>, bool)>>>,
     pool: Arc<TranslatorPoolPair>,
@@ -1869,45 +2060,49 @@ fn spawn_request(
     let (admitted_tx, admitted_rx) = oneshot::channel();
     tasks.spawn(async move {
         let method = if llm { "llm_translate" } else { "translate" };
-        let (args, kwargs) = Python::attach(|py| -> PyResult<_> {
-            let args = PyTuple::new(py, [input.clone()])?.unbind();
-            let params = PyDict::new(py);
-            params.set_item("paragraph_token_count", job.token_count)?;
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("rate_limit_params", params)?;
-            Ok((args, kwargs.unbind()))
+        let (args, kwargs) = Python::attach(|py| {
+            translation_request_args(py, &input, job.token_count, false, false)
         })?;
         let priority = 1_048_576 - job.token_count as i64;
+        let request_id = format!("translate:{}:{}", job.page, job.paragraph);
         let request_flag = flag.clone();
         let response = pool
-            .request(
-                method,
-                format!("translate:{}:{}", job.page, job.paragraph),
-                args,
-                Some(kwargs),
-                priority,
-                move || {
-                    let _ = admitted_tx.send(());
-                    let allowed = !request_flag.is_cancelled();
-                    if allowed {
-                        recorded.store(true, Ordering::Release);
-                    }
-                    allowed
-                },
-            )
+            .request(method, request_id.clone(), args, Some(kwargs), priority, move || {
+                let _ = admitted_tx.send(());
+                let allowed = !request_flag.is_cancelled();
+                if allowed {
+                    recorded.store(true, Ordering::Release);
+                }
+                allowed
+            })
             .await;
         match response {
             Ok(Some(value)) => {
+                let source = job.input.as_ref().expect("eligible job has a translate input");
+                let mut output = response_text(&value)?;
+                if stage::parse_output(source, &stage::normalize_response_punctuation(&output)).is_none() {
+                    let (args, kwargs) = Python::attach(|py| {
+                        translation_request_args(py, &input, job.token_count, false, true)
+                    })?;
+                    match pool
+                        .request(method, request_id, args, Some(kwargs), priority, move || !flag.is_cancelled())
+                        .await
+                    {
+                        Ok(Some(value)) => output = response_text(&value)?,
+                        Ok(None) => return Ok(None),
+                        Err(crate::callbacks::CallbackError::Python(error)) => return Err(error),
+                        Err(crate::callbacks::CallbackError::Bridge(message)) => {
+                            return Err(crate::callbacks::BridgeError::new_err(message));
+                        }
+                    }
+                    if stage::parse_output(source, &stage::normalize_response_punctuation(&output)).is_none() {
+                        return Err(translation_structure_error(job.page, job.paragraph));
+                    }
+                }
                 progress
                     .report(1, None)
                     .map_err(|error| error.into_python())?;
-                let result = Python::attach(|py| {
-                    value
-                        .bind(py)
-                        .extract::<String>()
-                        .map_err(|_| PyTypeError::new_err("translation response must be a string"))
-                });
-                Ok(Some((job, result, false)))
+                Ok(Some((job, Ok(output), false)))
             }
             Ok(None) => Ok(None),
             Err(crate::callbacks::CallbackError::Python(error)) => {
@@ -1920,7 +2115,8 @@ fn spawn_request(
                         .getattr("ContentFilterError")?;
                     Ok(error.is_instance(py, &class))
                 })?;
-                Ok(Some((job, Err(error), is_content_filter)))
+                if !is_content_filter {return Err(error);}
+                Ok(Some((job, Err(error), true)))
             }
             Err(crate::callbacks::CallbackError::Bridge(message)) => {
                 Err(crate::callbacks::BridgeError::new_err(message))

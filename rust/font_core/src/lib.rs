@@ -176,6 +176,15 @@ impl FontFace {
                     .or_insert(code);
             }
         }
+        // A shared glyph should copy as ordinary space or visible hyphen.
+        for (visible, alias) in [(0x0020, 0x00a0), (0x002d, 0x00ad)] {
+            if let Some(gid) = self.cmap.get(&visible)
+                && self.cmap.get(&alias) == Some(gid)
+                && unicode.get(gid) == Some(&alias)
+            {
+                unicode.insert(*gid, visible);
+            }
+        }
         Ok(PdfEmbedding {
             data: &self.data,
             postscript_name,
@@ -646,9 +655,16 @@ impl FontMapper {
     }
 
     pub fn map(&self, source: SourceFontStyle, ch: char) -> Option<Arc<FontFace>> {
+        self.map_with_family(source, ch, self.primary)
+    }
+
+    /// A per-run family override shares the document's already verified font assets.
+    pub fn map_with_family(
+        &self, source: SourceFontStyle, ch: char, primary: PrimaryFontFamily,
+    ) -> Option<Arc<FontFace>> {
         let (bold, mut italic, _monospaced, mut serif) =
             (source.bold, source.italic, source.monospaced, source.serif);
-        match self.primary {
+        match primary {
             PrimaryFontFamily::Serif => serif = true,
             PrimaryFontFamily::SansSerif => serif = false,
             PrimaryFontFamily::Script => {
@@ -679,6 +695,7 @@ impl FontMapper {
         }
         self.fallback
             .iter()
+            .chain(&self.all_fonts)
             .find(|font| font.has_glyph(cp) != 0)
             .cloned()
     }

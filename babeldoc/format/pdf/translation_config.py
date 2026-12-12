@@ -1,4 +1,5 @@
 import enum
+import json
 import logging
 import shutil
 import tempfile
@@ -23,6 +24,30 @@ class WatermarkOutputMode(enum.Enum):
     Watermarked = "watermarked"
     NoWatermark = "no_watermark"
     Both = "both"
+
+
+def parse_typography(value: str | dict | None) -> dict:
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        value = json.loads(value)
+    roles = {"title", "heading", "body", "caption", "footnote"}
+    families = ("auto", "serif", "sans-serif", "script")
+    if not isinstance(value, dict) or value.keys() - roles:
+        raise ValueError("typography must be an object keyed by title, heading, body, caption or footnote")
+    result = {}
+    for role, style in value.items():
+        if not isinstance(style, dict) or style.keys() - {"scale", "family", "latin_family"}:
+            raise ValueError(f"Invalid typography settings for {role}")
+        scale = style.get("scale", 1)
+        if type(scale) not in (float, int) or not 0.75 <= scale <= 1.5:
+            raise ValueError(f"Typography scale for {role} must be between 0.75 and 1.5")
+        for key in ("family", "latin_family"):
+            if key in style and style[key] not in families:
+                raise ValueError(f"Unknown {key} for {role}. Choose one of {', '.join(families)}")
+        if style:
+            result[role] = dict(style)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,7 +285,10 @@ class TranslationConfig:
         ocr_mode: Literal["auto", "on", "off"] | None = None,
         remove_occluded_text: bool = True,
         adaptive_ocr_mask: bool = True,
+        typography: dict | str | None = None,
+        translate_table_text: bool = True,
     ):
+        self.typography = parse_typography(typography)
         if type(disable_parser_resource_limits) is not bool:
             raise TypeError("disable_parser_resource_limits must be a bool")
         if type(remove_occluded_text) is not bool:
@@ -403,6 +431,7 @@ class TranslationConfig:
                 "RapidOCR table-text detection has been retired."
             )
         self.table_model = None
+        self.translate_table_text = translate_table_text
         self.show_char_box = show_char_box
         self.custom_system_prompt = custom_system_prompt
         self.add_formula_placehold_hint = add_formula_placehold_hint

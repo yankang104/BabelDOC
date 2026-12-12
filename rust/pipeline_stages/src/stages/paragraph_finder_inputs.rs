@@ -24,6 +24,8 @@ impl DebugIdSource for RandomDebugIdSource {
 
 #[derive(Clone, Debug, Default)]
 pub struct ParagraphFinderConfig {
+    pub page_offset: u64,
+    pub preserve_table_text: bool,
     pub formula_matcher:
         Option<std::sync::Arc<dyn crate::shared::formula_helper::FormulaPatternMatcher>>,
     pub debug: bool,

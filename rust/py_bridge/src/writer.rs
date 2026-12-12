@@ -16,6 +16,8 @@ use std::time::Duration;
 
 #[derive(Deserialize)]
 pub struct WriteConfig {
+    #[serde(skip)]
+    pub track_links: bool,
     pub source: String,
     pub translated: String,
     pub debug_original: String,
@@ -179,8 +181,9 @@ fn drawing(
     flag: &CancelFlag,
     progress: &ProgressRun,
     monitor: &Py<PyAny>,
-) -> PyResult<()> {
+) -> PyResult<Vec<core::LinkBox>> {
     let page_count = ir.pages().len();
+    let mut link_boxes = Vec::new();
     let page_font_widths = if cfg.debug {
         std::collections::HashMap::new()
     } else {
@@ -196,6 +199,7 @@ fn drawing(
             for page in ir.pages() {
                 flag.checkpoint()?;
                 let mut opts = core::BuildOptions {
+                    track_links: cfg.track_links,
                     check_font_exists: checked,
                     debug: cfg.debug,
                     ocr_workaround: cfg.ocr_workaround,
@@ -218,11 +222,13 @@ fn drawing(
                     &mut tracker,
                 )
                 .map_err(core_error)?;
+                link_boxes.extend(output.link_boxes);
                 p.report(1, None).map_err(ProgressError::into_python)?;
             }
             Ok(())
         },
-    )
+    )?;
+    Ok(link_boxes)
 }
 fn debug_pdf<F: FileLayer>(
     ir: &mut WriterIrDocument,
@@ -277,7 +283,7 @@ fn attempt<F: FileLayer>(
 ) -> PyResult<Py<PyAny>> {
     let mut pdf = core::PdfDocument::load(&cfg.source).map_err(core_error)?;
     let install_result = fonts(ir, &mut pdf, assets, cfg.debug, progress, monitor)?;
-    drawing(
+    let link_boxes = drawing(
         ir,
         &mut pdf,
         cfg,
@@ -290,6 +296,9 @@ fn attempt<F: FileLayer>(
     flag.checkpoint()?;
     pdf.save(&cfg.translated).map_err(core_error)?;
     file.call("write", "open_translated", (cfg.translated.clone(),))?;
+    if cfg.track_links {
+        file.call("write", "record_link_boxes", (link_boxes,))?;
+    }
     flag.checkpoint()?;
     let has_bg_ocr = ir.pages().iter().any(|page| {
         page.paragraphs()

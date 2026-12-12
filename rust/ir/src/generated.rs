@@ -3669,6 +3669,8 @@ pub enum WriterCharacterPayload {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ParserCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -3681,6 +3683,8 @@ pub struct ParserCharacter {
 impl ParserCharacter {
     // [INVISIBLE in Parser] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -3691,6 +3695,8 @@ impl ParserCharacter {
         payload: ParserCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -3700,6 +3706,24 @@ impl ParserCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
+    }
+    pub fn horizontal_aspect_mut(&mut self) -> &mut Option<f64> {
+        &mut self.horizontal_aspect
+    }
+    pub fn set_horizontal_aspect(&mut self, value: Option<f64>) {
+        self.horizontal_aspect = value;
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -3778,6 +3802,8 @@ impl ParserCharacter {
         payload: ScanDetectionCharacterPayload,
     ) -> ScanDetectionCharacter {
         ScanDetectionCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -3793,6 +3819,8 @@ impl ParserCharacter {
         payload: LayoutParserCharacterPayload,
     ) -> LayoutParserCharacter {
         LayoutParserCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -3805,6 +3833,8 @@ impl ParserCharacter {
     }
     pub fn into_writer(self, payload: WriterCharacterPayload) -> WriterCharacter {
         WriterCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -3818,6 +3848,8 @@ impl ParserCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ScanDetectionCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -3828,6 +3860,8 @@ pub struct ScanDetectionCharacter {
     payload: ScanDetectionCharacterPayload,
 }
 impl ScanDetectionCharacter {
+    // [READ-ONLY in ScanDetection] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Parser, ParagraphFinder, StylesAndFormulas, Translation, Typesetting (dsl: Character.link_anchor_id)
+    // [READ-ONLY in ScanDetection] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in ScanDetection] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in ScanDetection] no set_advance / advance_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.advance)
     // [READ-ONLY in ScanDetection] no set_vertical / vertical_mut — write: allowed in Parser, Typesetting (dsl: Character.vertical)
@@ -3836,6 +3870,8 @@ impl ScanDetectionCharacter {
     // [INVISIBLE in ScanDetection] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in ScanDetection] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -3846,6 +3882,8 @@ impl ScanDetectionCharacter {
         payload: ScanDetectionCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -3855,6 +3893,12 @@ impl ScanDetectionCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -3897,6 +3941,8 @@ impl ScanDetectionCharacter {
         payload: LayoutParserCharacterPayload,
     ) -> LayoutParserCharacter {
         LayoutParserCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -3910,6 +3956,8 @@ impl ScanDetectionCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct LayoutParserCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -3920,6 +3968,8 @@ pub struct LayoutParserCharacter {
     payload: LayoutParserCharacterPayload,
 }
 impl LayoutParserCharacter {
+    // [READ-ONLY in LayoutParser] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Parser, ParagraphFinder, StylesAndFormulas, Translation, Typesetting (dsl: Character.link_anchor_id)
+    // [READ-ONLY in LayoutParser] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in LayoutParser] no set_style / style_mut — write: allowed in Parser, ScanDetection, ParagraphFinder, Typesetting (dsl: Character.style)
     // [READ-ONLY in LayoutParser] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in LayoutParser] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
@@ -3930,6 +3980,8 @@ impl LayoutParserCharacter {
     // [INVISIBLE in LayoutParser] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in LayoutParser] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -3940,6 +3992,8 @@ impl LayoutParserCharacter {
         payload: LayoutParserCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -3949,6 +4003,12 @@ impl LayoutParserCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -3980,6 +4040,8 @@ impl LayoutParserCharacter {
         payload: ParagraphFinderCharacterPayload,
     ) -> ParagraphFinderCharacter {
         ParagraphFinderCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -3994,6 +4056,8 @@ impl LayoutParserCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ParagraphFinderCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4005,10 +4069,13 @@ pub struct ParagraphFinderCharacter {
     payload: ParagraphFinderCharacterPayload,
 }
 impl ParagraphFinderCharacter {
+    // [READ-ONLY in ParagraphFinder] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in ParagraphFinder] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
     // [READ-ONLY in ParagraphFinder] no set_vertical / vertical_mut — write: allowed in Parser, Typesetting (dsl: Character.vertical)
     // [READ-ONLY in ParagraphFinder] no set_is_debug_overlay / is_debug_overlay_mut — write: allowed in Parser, Typesetting (dsl: Character.is_debug_overlay)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4020,6 +4087,8 @@ impl ParagraphFinderCharacter {
         payload: ParagraphFinderCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4030,6 +4099,18 @@ impl ParagraphFinderCharacter {
             formula_layout_id,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -4099,6 +4180,8 @@ impl ParagraphFinderCharacter {
         payload: StylesAndFormulasCharacterPayload,
     ) -> StylesAndFormulasCharacter {
         StylesAndFormulasCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4113,6 +4196,8 @@ impl ParagraphFinderCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct StylesAndFormulasCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4124,6 +4209,7 @@ pub struct StylesAndFormulasCharacter {
     payload: StylesAndFormulasCharacterPayload,
 }
 impl StylesAndFormulasCharacter {
+    // [READ-ONLY in StylesAndFormulas] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in StylesAndFormulas] no set_style / style_mut — write: allowed in Parser, ScanDetection, ParagraphFinder, Typesetting (dsl: Character.style)
     // [READ-ONLY in StylesAndFormulas] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in StylesAndFormulas] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
@@ -4134,6 +4220,8 @@ impl StylesAndFormulasCharacter {
     // [READ-ONLY in StylesAndFormulas] no set_formula_layout_id / formula_layout_id_mut — write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in StylesAndFormulas] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4145,6 +4233,8 @@ impl StylesAndFormulasCharacter {
         payload: StylesAndFormulasCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4155,6 +4245,18 @@ impl StylesAndFormulasCharacter {
             formula_layout_id,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -4188,6 +4290,8 @@ impl StylesAndFormulasCharacter {
         payload: TranslationCharacterPayload,
     ) -> TranslationCharacter {
         TranslationCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4203,6 +4307,8 @@ impl StylesAndFormulasCharacter {
         payload: AddDebugInformationCharacterPayload,
     ) -> AddDebugInformationCharacter {
         AddDebugInformationCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4218,6 +4324,8 @@ impl StylesAndFormulasCharacter {
         payload: TypesettingCharacterPayload,
     ) -> TypesettingCharacter {
         TypesettingCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4231,6 +4339,8 @@ impl StylesAndFormulasCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranslationCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4241,6 +4351,7 @@ pub struct TranslationCharacter {
     payload: TranslationCharacterPayload,
 }
 impl TranslationCharacter {
+    // [READ-ONLY in Translation] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in Translation] no set_style / style_mut — write: allowed in Parser, ScanDetection, ParagraphFinder, Typesetting (dsl: Character.style)
     // [READ-ONLY in Translation] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in Translation] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
@@ -4251,6 +4362,8 @@ impl TranslationCharacter {
     // [INVISIBLE in Translation] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in Translation] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4261,6 +4374,8 @@ impl TranslationCharacter {
         payload: TranslationCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4270,6 +4385,18 @@ impl TranslationCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -4300,6 +4427,8 @@ impl TranslationCharacter {
         payload: AddDebugInformationCharacterPayload,
     ) -> AddDebugInformationCharacter {
         AddDebugInformationCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4315,6 +4444,8 @@ impl TranslationCharacter {
         payload: TypesettingCharacterPayload,
     ) -> TypesettingCharacter {
         TypesettingCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4328,6 +4459,8 @@ impl TranslationCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AddDebugInformationCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4338,6 +4471,8 @@ pub struct AddDebugInformationCharacter {
     payload: AddDebugInformationCharacterPayload,
 }
 impl AddDebugInformationCharacter {
+    // [READ-ONLY in AddDebugInformation] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Parser, ParagraphFinder, StylesAndFormulas, Translation, Typesetting (dsl: Character.link_anchor_id)
+    // [READ-ONLY in AddDebugInformation] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in AddDebugInformation] no set_style / style_mut — write: allowed in Parser, ScanDetection, ParagraphFinder, Typesetting (dsl: Character.style)
     // [READ-ONLY in AddDebugInformation] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in AddDebugInformation] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
@@ -4348,6 +4483,8 @@ impl AddDebugInformationCharacter {
     // [INVISIBLE in AddDebugInformation] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in AddDebugInformation] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4358,6 +4495,8 @@ impl AddDebugInformationCharacter {
         payload: AddDebugInformationCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4367,6 +4506,12 @@ impl AddDebugInformationCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -4397,6 +4542,8 @@ impl AddDebugInformationCharacter {
         payload: TypesettingCharacterPayload,
     ) -> TypesettingCharacter {
         TypesettingCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4410,6 +4557,8 @@ impl AddDebugInformationCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TypesettingCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4422,6 +4571,8 @@ pub struct TypesettingCharacter {
 impl TypesettingCharacter {
     // [INVISIBLE in Typesetting] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4432,6 +4583,8 @@ impl TypesettingCharacter {
         payload: TypesettingCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4441,6 +4594,24 @@ impl TypesettingCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
+    }
+    pub fn horizontal_aspect_mut(&mut self) -> &mut Option<f64> {
+        &mut self.horizontal_aspect
+    }
+    pub fn set_horizontal_aspect(&mut self, value: Option<f64>) {
+        self.horizontal_aspect = value;
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -4516,6 +4687,8 @@ impl TypesettingCharacter {
     }
     pub fn into_writer(self, payload: WriterCharacterPayload) -> WriterCharacter {
         WriterCharacter {
+            link_anchor_id: self.link_anchor_id,
+            horizontal_aspect: self.horizontal_aspect,
             style: self.style,
             bounding_box: self.bounding_box,
             render_order: self.render_order,
@@ -4529,6 +4702,8 @@ impl TypesettingCharacter {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct WriterCharacter {
+    link_anchor_id: Option<i64>,
+    horizontal_aspect: Option<f64>,
     style: StyleId,
     bounding_box: BoundingBox,
     render_order: RenderOrder,
@@ -4539,6 +4714,8 @@ pub struct WriterCharacter {
     payload: WriterCharacterPayload,
 }
 impl WriterCharacter {
+    // [READ-ONLY in Writer] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Parser, ParagraphFinder, StylesAndFormulas, Translation, Typesetting (dsl: Character.link_anchor_id)
+    // [READ-ONLY in Writer] no set_horizontal_aspect / horizontal_aspect_mut — write: allowed in Parser, Typesetting (dsl: Character.horizontal_aspect)
     // [READ-ONLY in Writer] no set_style / style_mut — write: allowed in Parser, ScanDetection, ParagraphFinder, Typesetting (dsl: Character.style)
     // [READ-ONLY in Writer] no set_bounding_box / bounding_box_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.bounding_box)
     // [READ-ONLY in Writer] no set_render_order / render_order_mut — write: allowed in Parser, ScanDetection, Typesetting (dsl: Character.render_order)
@@ -4549,6 +4726,8 @@ impl WriterCharacter {
     // [INVISIBLE in Writer] no formula_layout_id / set_formula_layout_id / formula_layout_id_mut — read: allowed in ParagraphFinder, StylesAndFormulas; write: allowed in ParagraphFinder (dsl: Character.formula_layout_id)
     // [READ-ONLY in Writer] no set_payload / payload_mut — write: allowed in Parser, ParagraphFinder, Typesetting (dsl: Character.payload)
     pub fn new(
+        link_anchor_id: Option<i64>,
+        horizontal_aspect: Option<f64>,
         style: StyleId,
         bounding_box: BoundingBox,
         render_order: RenderOrder,
@@ -4559,6 +4738,8 @@ impl WriterCharacter {
         payload: WriterCharacterPayload,
     ) -> Self {
         Self {
+            link_anchor_id,
+            horizontal_aspect,
             style,
             bounding_box,
             render_order,
@@ -4568,6 +4749,12 @@ impl WriterCharacter {
             is_debug_overlay,
             payload,
         }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn horizontal_aspect(&self) -> &Option<f64> {
+        &self.horizontal_aspect
     }
     pub fn style(&self) -> &StyleId {
         &self.style
@@ -7119,18 +7306,21 @@ impl StylesAndFormulasLayoutRegion {
         TranslationLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
     pub fn into_add_debug_information(self) -> AddDebugInformationLayoutRegion {
         AddDebugInformationLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
     pub fn into_typesetting(self) -> TypesettingLayoutRegion {
         TypesettingLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
 }
@@ -7138,13 +7328,18 @@ impl StylesAndFormulasLayoutRegion {
 pub struct TranslationLayoutRegion {
     id: LayoutId,
     bounding_box: BoundingBox,
+    class_name: String,
 }
 impl TranslationLayoutRegion {
     // [READ-ONLY in Translation] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Translation] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
-    // [INVISIBLE in Translation] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
-    pub fn new(id: LayoutId, bounding_box: BoundingBox) -> Self {
-        Self { id, bounding_box }
+    // [READ-ONLY in Translation] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
+        Self {
+            id,
+            bounding_box,
+            class_name,
+        }
     }
     pub fn id(&self) -> &LayoutId {
         &self.id
@@ -7152,16 +7347,21 @@ impl TranslationLayoutRegion {
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
     }
+    pub fn class_name(&self) -> &String {
+        &self.class_name
+    }
     pub fn into_add_debug_information(self) -> AddDebugInformationLayoutRegion {
         AddDebugInformationLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
     pub fn into_typesetting(self) -> TypesettingLayoutRegion {
         TypesettingLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
 }
@@ -7169,13 +7369,18 @@ impl TranslationLayoutRegion {
 pub struct AddDebugInformationLayoutRegion {
     id: LayoutId,
     bounding_box: BoundingBox,
+    class_name: String,
 }
 impl AddDebugInformationLayoutRegion {
     // [READ-ONLY in AddDebugInformation] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in AddDebugInformation] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
-    // [INVISIBLE in AddDebugInformation] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
-    pub fn new(id: LayoutId, bounding_box: BoundingBox) -> Self {
-        Self { id, bounding_box }
+    // [READ-ONLY in AddDebugInformation] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
+        Self {
+            id,
+            bounding_box,
+            class_name,
+        }
     }
     pub fn id(&self) -> &LayoutId {
         &self.id
@@ -7183,10 +7388,14 @@ impl AddDebugInformationLayoutRegion {
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
     }
+    pub fn class_name(&self) -> &String {
+        &self.class_name
+    }
     pub fn into_typesetting(self) -> TypesettingLayoutRegion {
         TypesettingLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
+            class_name: self.class_name,
         }
     }
 }
@@ -7194,19 +7403,27 @@ impl AddDebugInformationLayoutRegion {
 pub struct TypesettingLayoutRegion {
     id: LayoutId,
     bounding_box: BoundingBox,
+    class_name: String,
 }
 impl TypesettingLayoutRegion {
     // [READ-ONLY in Typesetting] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Typesetting] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
-    // [INVISIBLE in Typesetting] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
-    pub fn new(id: LayoutId, bounding_box: BoundingBox) -> Self {
-        Self { id, bounding_box }
+    // [READ-ONLY in Typesetting] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
+        Self {
+            id,
+            bounding_box,
+            class_name,
+        }
     }
     pub fn id(&self) -> &LayoutId {
         &self.id
     }
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
+    }
+    pub fn class_name(&self) -> &String {
+        &self.class_name
     }
     pub fn into_writer(self) -> WriterLayoutRegion {
         WriterLayoutRegion {
@@ -7223,7 +7440,7 @@ pub struct WriterLayoutRegion {
 impl WriterLayoutRegion {
     // [READ-ONLY in Writer] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Writer] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
-    // [INVISIBLE in Writer] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in Writer] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
     pub fn new(id: LayoutId, bounding_box: BoundingBox) -> Self {
         Self { id, bounding_box }
     }
@@ -7354,21 +7571,33 @@ impl WriterLine {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct StylesAndFormulasStyledSourceText {
+    literal_reference: bool,
     bounding_box: BoundingBox,
     style: StyleId,
     characters: Vec<StylesAndFormulasCharacter>,
 }
 impl StylesAndFormulasStyledSourceText {
     pub fn new(
+        literal_reference: bool,
         bounding_box: BoundingBox,
         style: StyleId,
         characters: Vec<StylesAndFormulasCharacter>,
     ) -> Self {
         Self {
+            literal_reference,
             bounding_box,
             style,
             characters,
         }
+    }
+    pub fn literal_reference(&self) -> &bool {
+        &self.literal_reference
+    }
+    pub fn literal_reference_mut(&mut self) -> &mut bool {
+        &mut self.literal_reference
+    }
+    pub fn set_literal_reference(&mut self, value: bool) {
+        self.literal_reference = value;
     }
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
@@ -7402,6 +7631,7 @@ impl StylesAndFormulasStyledSourceText {
         characters: Vec<TranslationCharacter>,
     ) -> TranslationStyledSourceText {
         TranslationStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7412,6 +7642,7 @@ impl StylesAndFormulasStyledSourceText {
         characters: Vec<AddDebugInformationCharacter>,
     ) -> AddDebugInformationStyledSourceText {
         AddDebugInformationStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7422,6 +7653,7 @@ impl StylesAndFormulasStyledSourceText {
         characters: Vec<TypesettingCharacter>,
     ) -> TypesettingStyledSourceText {
         TypesettingStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7430,24 +7662,31 @@ impl StylesAndFormulasStyledSourceText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranslationStyledSourceText {
+    literal_reference: bool,
     bounding_box: BoundingBox,
     style: StyleId,
     characters: Vec<TranslationCharacter>,
 }
 impl TranslationStyledSourceText {
+    // [READ-ONLY in Translation] no set_literal_reference / literal_reference_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.literal_reference)
     // [READ-ONLY in Translation] no set_bounding_box / bounding_box_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.bounding_box)
     // [READ-ONLY in Translation] no set_style / style_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.style)
     // [READ-ONLY in Translation] no set_characters / characters_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.characters)
     pub fn new(
+        literal_reference: bool,
         bounding_box: BoundingBox,
         style: StyleId,
         characters: Vec<TranslationCharacter>,
     ) -> Self {
         Self {
+            literal_reference,
             bounding_box,
             style,
             characters,
         }
+    }
+    pub fn literal_reference(&self) -> &bool {
+        &self.literal_reference
     }
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
@@ -7463,6 +7702,7 @@ impl TranslationStyledSourceText {
         characters: Vec<AddDebugInformationCharacter>,
     ) -> AddDebugInformationStyledSourceText {
         AddDebugInformationStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7473,6 +7713,7 @@ impl TranslationStyledSourceText {
         characters: Vec<TypesettingCharacter>,
     ) -> TypesettingStyledSourceText {
         TypesettingStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7481,24 +7722,31 @@ impl TranslationStyledSourceText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AddDebugInformationStyledSourceText {
+    literal_reference: bool,
     bounding_box: BoundingBox,
     style: StyleId,
     characters: Vec<AddDebugInformationCharacter>,
 }
 impl AddDebugInformationStyledSourceText {
+    // [READ-ONLY in AddDebugInformation] no set_literal_reference / literal_reference_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.literal_reference)
     // [READ-ONLY in AddDebugInformation] no set_bounding_box / bounding_box_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.bounding_box)
     // [READ-ONLY in AddDebugInformation] no set_style / style_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.style)
     // [READ-ONLY in AddDebugInformation] no set_characters / characters_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.characters)
     pub fn new(
+        literal_reference: bool,
         bounding_box: BoundingBox,
         style: StyleId,
         characters: Vec<AddDebugInformationCharacter>,
     ) -> Self {
         Self {
+            literal_reference,
             bounding_box,
             style,
             characters,
         }
+    }
+    pub fn literal_reference(&self) -> &bool {
+        &self.literal_reference
     }
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
@@ -7514,6 +7762,7 @@ impl AddDebugInformationStyledSourceText {
         characters: Vec<TypesettingCharacter>,
     ) -> TypesettingStyledSourceText {
         TypesettingStyledSourceText {
+            literal_reference: self.literal_reference,
             bounding_box: self.bounding_box,
             style: self.style,
             characters,
@@ -7522,24 +7771,31 @@ impl AddDebugInformationStyledSourceText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TypesettingStyledSourceText {
+    literal_reference: bool,
     bounding_box: BoundingBox,
     style: StyleId,
     characters: Vec<TypesettingCharacter>,
 }
 impl TypesettingStyledSourceText {
+    // [READ-ONLY in Typesetting] no set_literal_reference / literal_reference_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.literal_reference)
     // [READ-ONLY in Typesetting] no set_bounding_box / bounding_box_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.bounding_box)
     // [READ-ONLY in Typesetting] no set_style / style_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.style)
     // [READ-ONLY in Typesetting] no set_characters / characters_mut — write: allowed in StylesAndFormulas (dsl: StyledSourceText.characters)
     pub fn new(
+        literal_reference: bool,
         bounding_box: BoundingBox,
         style: StyleId,
         characters: Vec<TypesettingCharacter>,
     ) -> Self {
         Self {
+            literal_reference,
             bounding_box,
             style,
             characters,
         }
+    }
+    pub fn literal_reference(&self) -> &bool {
+        &self.literal_reference
     }
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
@@ -7557,6 +7813,7 @@ impl TypesettingStyledSourceText {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct WriterStyledSourceText {}
 impl WriterStyledSourceText {
+    // [INVISIBLE in Writer] no literal_reference / set_literal_reference / literal_reference_mut — read: allowed in StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in StylesAndFormulas (dsl: StyledSourceText.literal_reference)
     // [INVISIBLE in Writer] no bounding_box / set_bounding_box / bounding_box_mut — read: allowed in StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in StylesAndFormulas (dsl: StyledSourceText.bounding_box)
     // [INVISIBLE in Writer] no style / set_style / style_mut — read: allowed in StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in StylesAndFormulas (dsl: StyledSourceText.style)
     // [INVISIBLE in Writer] no characters / set_characters / characters_mut — read: allowed in StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in StylesAndFormulas (dsl: StyledSourceText.characters)
@@ -7566,12 +7823,30 @@ impl WriterStyledSourceText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranslationStyledUnicodeText {
+    link_anchor_id: Option<i64>,
     style: Option<StyleId>,
     unicode: String,
 }
 impl TranslationStyledUnicodeText {
-    pub fn new(style: Option<StyleId>, unicode: String) -> Self {
-        Self { style, unicode }
+    pub fn new(
+        link_anchor_id: Option<i64>,
+        style: Option<StyleId>,
+        unicode: String,
+    ) -> Self {
+        Self {
+            link_anchor_id,
+            style,
+            unicode,
+        }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
+    }
+    pub fn link_anchor_id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.link_anchor_id
+    }
+    pub fn set_link_anchor_id(&mut self, value: Option<i64>) {
+        self.link_anchor_id = value;
     }
     pub fn style(&self) -> &Option<StyleId> {
         &self.style
@@ -7593,12 +7868,14 @@ impl TranslationStyledUnicodeText {
     }
     pub fn into_add_debug_information(self) -> AddDebugInformationStyledUnicodeText {
         AddDebugInformationStyledUnicodeText {
+            link_anchor_id: self.link_anchor_id,
             style: self.style,
             unicode: self.unicode,
         }
     }
     pub fn into_typesetting(self) -> TypesettingStyledUnicodeText {
         TypesettingStyledUnicodeText {
+            link_anchor_id: self.link_anchor_id,
             style: self.style,
             unicode: self.unicode,
         }
@@ -7606,14 +7883,27 @@ impl TranslationStyledUnicodeText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AddDebugInformationStyledUnicodeText {
+    link_anchor_id: Option<i64>,
     style: Option<StyleId>,
     unicode: String,
 }
 impl AddDebugInformationStyledUnicodeText {
+    // [READ-ONLY in AddDebugInformation] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Translation (dsl: StyledUnicodeText.link_anchor_id)
     // [READ-ONLY in AddDebugInformation] no set_style / style_mut — write: allowed in Translation (dsl: StyledUnicodeText.style)
     // [READ-ONLY in AddDebugInformation] no set_unicode / unicode_mut — write: allowed in Translation (dsl: StyledUnicodeText.unicode)
-    pub fn new(style: Option<StyleId>, unicode: String) -> Self {
-        Self { style, unicode }
+    pub fn new(
+        link_anchor_id: Option<i64>,
+        style: Option<StyleId>,
+        unicode: String,
+    ) -> Self {
+        Self {
+            link_anchor_id,
+            style,
+            unicode,
+        }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
     }
     pub fn style(&self) -> &Option<StyleId> {
         &self.style
@@ -7623,6 +7913,7 @@ impl AddDebugInformationStyledUnicodeText {
     }
     pub fn into_typesetting(self) -> TypesettingStyledUnicodeText {
         TypesettingStyledUnicodeText {
+            link_anchor_id: self.link_anchor_id,
             style: self.style,
             unicode: self.unicode,
         }
@@ -7630,14 +7921,27 @@ impl AddDebugInformationStyledUnicodeText {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TypesettingStyledUnicodeText {
+    link_anchor_id: Option<i64>,
     style: Option<StyleId>,
     unicode: String,
 }
 impl TypesettingStyledUnicodeText {
+    // [READ-ONLY in Typesetting] no set_link_anchor_id / link_anchor_id_mut — write: allowed in Translation (dsl: StyledUnicodeText.link_anchor_id)
     // [READ-ONLY in Typesetting] no set_style / style_mut — write: allowed in Translation (dsl: StyledUnicodeText.style)
     // [READ-ONLY in Typesetting] no set_unicode / unicode_mut — write: allowed in Translation (dsl: StyledUnicodeText.unicode)
-    pub fn new(style: Option<StyleId>, unicode: String) -> Self {
-        Self { style, unicode }
+    pub fn new(
+        link_anchor_id: Option<i64>,
+        style: Option<StyleId>,
+        unicode: String,
+    ) -> Self {
+        Self {
+            link_anchor_id,
+            style,
+            unicode,
+        }
+    }
+    pub fn link_anchor_id(&self) -> &Option<i64> {
+        &self.link_anchor_id
     }
     pub fn style(&self) -> &Option<StyleId> {
         &self.style
@@ -7652,6 +7956,7 @@ impl TypesettingStyledUnicodeText {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct WriterStyledUnicodeText {}
 impl WriterStyledUnicodeText {
+    // [INVISIBLE in Writer] no link_anchor_id / set_link_anchor_id / link_anchor_id_mut — read: allowed in Translation, AddDebugInformation, Typesetting; write: allowed in Translation (dsl: StyledUnicodeText.link_anchor_id)
     // [INVISIBLE in Writer] no style / set_style / style_mut — read: allowed in Translation, AddDebugInformation, Typesetting; write: allowed in Translation (dsl: StyledUnicodeText.style)
     // [INVISIBLE in Writer] no unicode / set_unicode / unicode_mut — read: allowed in Translation, AddDebugInformation, Typesetting; write: allowed in Translation (dsl: StyledUnicodeText.unicode)
     pub fn new() -> Self {
@@ -7705,6 +8010,7 @@ pub enum ParagraphTypesettingOutcome {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ParagraphFinderParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -7725,6 +8031,7 @@ impl ParagraphFinderParagraph {
     // [INVISIBLE in ParagraphFinder] no translation_outcome / set_translation_outcome / translation_outcome_mut — read: allowed in Translation, AddDebugInformation, Typesetting, Writer; write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [INVISIBLE in ParagraphFinder] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -7739,6 +8046,7 @@ impl ParagraphFinderParagraph {
         bg_rgb: Option<[u8; 3]>,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -7752,6 +8060,15 @@ impl ParagraphFinderParagraph {
             ocr_state,
             bg_rgb,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
+    }
+    pub fn link_destination_ids_mut(&mut self) -> &mut Vec<i64> {
+        &mut self.link_destination_ids
+    }
+    pub fn set_link_destination_ids(&mut self, value: Vec<i64>) {
+        self.link_destination_ids = value;
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id
@@ -7866,6 +8183,7 @@ impl ParagraphFinderParagraph {
         content: Vec<StylesAndFormulasParagraphContent>,
     ) -> StylesAndFormulasParagraph {
         StylesAndFormulasParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -7883,6 +8201,7 @@ impl ParagraphFinderParagraph {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct StylesAndFormulasParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -7897,6 +8216,7 @@ pub struct StylesAndFormulasParagraph {
     bg_rgb: Option<[u8; 3]>,
 }
 impl StylesAndFormulasParagraph {
+    // [READ-ONLY in StylesAndFormulas] no set_link_destination_ids / link_destination_ids_mut — write: allowed in ParagraphFinder, Translation, Typesetting (dsl: Paragraph.link_destination_ids)
     // [READ-ONLY in StylesAndFormulas] no set_id / id_mut — write: allowed in ParagraphFinder (dsl: Paragraph.id)
     // [READ-ONLY in StylesAndFormulas] no set_origin / origin_mut — write: allowed in ParagraphFinder (dsl: Paragraph.origin)
     // [READ-ONLY in StylesAndFormulas] no set_bounding_box / bounding_box_mut — write: allowed in ParagraphFinder, Typesetting (dsl: Paragraph.bounding_box)
@@ -7913,6 +8233,7 @@ impl StylesAndFormulasParagraph {
     // [INVISIBLE in StylesAndFormulas] no translation_outcome / set_translation_outcome / translation_outcome_mut — read: allowed in Translation, AddDebugInformation, Typesetting, Writer; write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [INVISIBLE in StylesAndFormulas] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -7927,6 +8248,7 @@ impl StylesAndFormulasParagraph {
         bg_rgb: Option<[u8; 3]>,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -7940,6 +8262,9 @@ impl StylesAndFormulasParagraph {
             ocr_state,
             bg_rgb,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id
@@ -7996,6 +8321,7 @@ impl StylesAndFormulasParagraph {
         translation_outcome: ParagraphTranslationOutcome,
     ) -> TranslationParagraph {
         TranslationParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8019,6 +8345,7 @@ impl StylesAndFormulasParagraph {
         translation_outcome: ParagraphTranslationOutcome,
     ) -> AddDebugInformationParagraph {
         AddDebugInformationParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8044,6 +8371,7 @@ impl StylesAndFormulasParagraph {
         typesetting_outcome: ParagraphTypesettingOutcome,
     ) -> TypesettingParagraph {
         TypesettingParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8065,6 +8393,7 @@ impl StylesAndFormulasParagraph {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TranslationParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -8095,6 +8424,7 @@ impl TranslationParagraph {
     // [READ-ONLY in Translation] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
     // [INVISIBLE in Translation] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -8111,6 +8441,7 @@ impl TranslationParagraph {
         translation_outcome: ParagraphTranslationOutcome,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -8126,6 +8457,15 @@ impl TranslationParagraph {
             bg_rgb,
             translation_outcome,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
+    }
+    pub fn link_destination_ids_mut(&mut self) -> &mut Vec<i64> {
+        &mut self.link_destination_ids
+    }
+    pub fn set_link_destination_ids(&mut self, value: Vec<i64>) {
+        self.link_destination_ids = value;
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id
@@ -8199,6 +8539,7 @@ impl TranslationParagraph {
         source_content: Vec<AddDebugInformationParagraphContent>,
     ) -> AddDebugInformationParagraph {
         AddDebugInformationParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8223,6 +8564,7 @@ impl TranslationParagraph {
         typesetting_outcome: ParagraphTypesettingOutcome,
     ) -> TypesettingParagraph {
         TypesettingParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8244,6 +8586,7 @@ impl TranslationParagraph {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AddDebugInformationParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -8260,6 +8603,7 @@ pub struct AddDebugInformationParagraph {
     translation_outcome: ParagraphTranslationOutcome,
 }
 impl AddDebugInformationParagraph {
+    // [READ-ONLY in AddDebugInformation] no set_link_destination_ids / link_destination_ids_mut — write: allowed in ParagraphFinder, Translation, Typesetting (dsl: Paragraph.link_destination_ids)
     // [READ-ONLY in AddDebugInformation] no set_id / id_mut — write: allowed in ParagraphFinder (dsl: Paragraph.id)
     // [READ-ONLY in AddDebugInformation] no set_origin / origin_mut — write: allowed in ParagraphFinder (dsl: Paragraph.origin)
     // [READ-ONLY in AddDebugInformation] no set_bounding_box / bounding_box_mut — write: allowed in ParagraphFinder, Typesetting (dsl: Paragraph.bounding_box)
@@ -8278,6 +8622,7 @@ impl AddDebugInformationParagraph {
     // [READ-ONLY in AddDebugInformation] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [INVISIBLE in AddDebugInformation] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -8294,6 +8639,7 @@ impl AddDebugInformationParagraph {
         translation_outcome: ParagraphTranslationOutcome,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -8309,6 +8655,9 @@ impl AddDebugInformationParagraph {
             bg_rgb,
             translation_outcome,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id
@@ -8360,6 +8709,7 @@ impl AddDebugInformationParagraph {
         typesetting_outcome: ParagraphTypesettingOutcome,
     ) -> TypesettingParagraph {
         TypesettingParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8381,6 +8731,7 @@ impl AddDebugInformationParagraph {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TypesettingParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -8412,6 +8763,7 @@ impl TypesettingParagraph {
     // [READ-ONLY in Typesetting] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
     // [READ-ONLY in Typesetting] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -8430,6 +8782,7 @@ impl TypesettingParagraph {
         typesetting_outcome: ParagraphTypesettingOutcome,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -8447,6 +8800,15 @@ impl TypesettingParagraph {
             translation_outcome,
             typesetting_outcome,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
+    }
+    pub fn link_destination_ids_mut(&mut self) -> &mut Vec<i64> {
+        &mut self.link_destination_ids
+    }
+    pub fn set_link_destination_ids(&mut self, value: Vec<i64>) {
+        self.link_destination_ids = value;
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id
@@ -8528,6 +8890,7 @@ impl TypesettingParagraph {
     }
     pub fn into_writer(self, content: Vec<WriterParagraphContent>) -> WriterParagraph {
         WriterParagraph {
+            link_destination_ids: self.link_destination_ids,
             id: self.id,
             origin: self.origin,
             bounding_box: self.bounding_box,
@@ -8546,6 +8909,7 @@ impl TypesettingParagraph {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct WriterParagraph {
+    link_destination_ids: Vec<i64>,
     id: ParagraphId,
     origin: ParagraphOrigin,
     bounding_box: Option<BoundingBox>,
@@ -8561,6 +8925,7 @@ pub struct WriterParagraph {
     typesetting_outcome: ParagraphTypesettingOutcome,
 }
 impl WriterParagraph {
+    // [READ-ONLY in Writer] no set_link_destination_ids / link_destination_ids_mut — write: allowed in ParagraphFinder, Translation, Typesetting (dsl: Paragraph.link_destination_ids)
     // [READ-ONLY in Writer] no set_id / id_mut — write: allowed in ParagraphFinder (dsl: Paragraph.id)
     // [READ-ONLY in Writer] no set_origin / origin_mut — write: allowed in ParagraphFinder (dsl: Paragraph.origin)
     // [READ-ONLY in Writer] no set_bounding_box / bounding_box_mut — write: allowed in ParagraphFinder, Typesetting (dsl: Paragraph.bounding_box)
@@ -8579,6 +8944,7 @@ impl WriterParagraph {
     // [READ-ONLY in Writer] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [READ-ONLY in Writer] no set_typesetting_outcome / typesetting_outcome_mut — write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
+        link_destination_ids: Vec<i64>,
         id: ParagraphId,
         origin: ParagraphOrigin,
         bounding_box: Option<BoundingBox>,
@@ -8594,6 +8960,7 @@ impl WriterParagraph {
         typesetting_outcome: ParagraphTypesettingOutcome,
     ) -> Self {
         Self {
+            link_destination_ids,
             id,
             origin,
             bounding_box,
@@ -8608,6 +8975,9 @@ impl WriterParagraph {
             translation_outcome,
             typesetting_outcome,
         }
+    }
+    pub fn link_destination_ids(&self) -> &Vec<i64> {
+        &self.link_destination_ids
     }
     pub fn id(&self) -> &ParagraphId {
         &self.id

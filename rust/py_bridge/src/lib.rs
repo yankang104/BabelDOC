@@ -22,6 +22,7 @@ pub mod writer;
 
 #[pymodule]
 fn _rust_il(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("REFERENCE_ENTRY_LAYOUT", true)?;
     module.add(
         "ParserResourceLimitError",
         module

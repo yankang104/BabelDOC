@@ -400,6 +400,22 @@ pub fn calculate_iou_for_boxes(
     })
 }
 
+pub fn flat_curve_overlaps_box(curve_box: &BoundingBox, bounds: &BoundingBox) -> bool {
+    let height = curve_box.y2 - curve_box.y;
+    let width = curve_box.x2 - curve_box.x;
+    let bounds_width = bounds.x2 - bounds.x;
+    if !(0.0..=0.5).contains(&height)
+        || width < 1.0
+        || bounds_width <= 0.0
+        || width > bounds_width + 4.0
+    {
+        return false;
+    }
+    let overlap = (curve_box.x2.min(bounds.x2) - curve_box.x.max(bounds.x)).max(0.0);
+    let middle = (curve_box.y + curve_box.y2) / 2.0;
+    overlap / width >= 0.85 && middle >= bounds.y - 2.0 && middle <= bounds.y2 + 2.0
+}
+
 pub fn calculate_y_iou_for_boxes(
     box1: &BoundingBox,
     box2: &BoundingBox,
@@ -511,6 +527,11 @@ const DEFAULT_LAYOUT_PRIORITY: &[&str] = &[
     "image",
 ];
 
+pub fn reference_entry_label(label: Option<&str>) -> Option<(u64, u64)> {
+    let (entry, fragment) = label?.strip_prefix("reference_entry:")?.split_once(':')?;
+    Some((entry.parse().ok()?, fragment.parse().ok()?))
+}
+
 pub fn get_character_layout(
     character: &impl CharacterLike,
     index: &LayoutIndex,
@@ -551,10 +572,11 @@ pub fn get_character_layout_with_options(
             let iou = intersection / area;
             if iou > 0.0 {
                 let name = layout.class_name.as_str();
-                let priority_index = priority
-                    .iter()
-                    .position(|entry| *entry == name)
-                    .unwrap_or(priority.len());
+                let priority_index = if reference_entry_label(Some(name)).is_some() {
+                    0
+                } else {
+                    1 + priority.iter().position(|entry| *entry == name).unwrap_or(priority.len())
+                };
                 matching.push((
                     priority_index,
                     iou,
@@ -622,7 +644,7 @@ pub fn is_text_layout(layout: Option<&Layout>) -> bool {
         "page_footer_hybrid",
         "footnote_hybrid",
     ];
-    layout.is_some_and(|layout| TEXT.contains(&layout.name.as_str()))
+    layout.is_some_and(|layout| TEXT.contains(&layout.name.as_str()) || reference_entry_label(Some(&layout.name)).is_some())
 }
 
 pub fn is_character_in_formula_layout(
@@ -690,14 +712,25 @@ pub fn is_curve_in_figure_table_layout_with_threshold(
         "wired_table_cell",
         "wireless_table_cell",
         "table_footnote",
+        "algorithm",
+        "code_algo",
+        "code_algo_hybrid",
     ];
-    for candidate_id in index.intersection(coords(curve_box))? {
+    let (x, y, x2, y2) = coords(curve_box);
+    let query = if y2 - y <= 0.5 {
+        (x, y - 2.0, x2, y2 + 2.0)
+    } else {
+        (x, y, x2, y2)
+    };
+    for candidate_id in index.intersection(query)? {
         let Some(Some(layout)) = layout_map.get(candidate_id) else {
             continue;
         };
         if LABELS.contains(&layout.class_name.as_str()) {
             if let Some(layout_box) = layout.bounding_box {
-                if calculate_iou_for_boxes(curve_box, &layout_box)? > protection_threshold {
+                if calculate_iou_for_boxes(curve_box, &layout_box)? > protection_threshold
+                    || flat_curve_overlaps_box(curve_box, &layout_box)
+                {
                     return Ok(true);
                 }
             }
@@ -1123,4 +1156,51 @@ pub fn is_same_graphic_state(
         return Ok(false);
     };
     Ok(graphic_states_equivalent(gs1, gs2, graphic_ops).unwrap_or(false))
+}
+
+#[cfg(test)]
+#[test]
+fn reference_fragment_regions_have_a_single_translatable_owner() {
+    let broad=LayoutRegionEntry{id:LayoutId(1),class_name:"reference".into(),bounding_box:Some(BoundingBox{x:0.,y:0.,x2:100.,y2:100.})};
+    let fragment=LayoutRegionEntry{id:LayoutId(2),class_name:"reference_entry:9:0".into(),bounding_box:Some(BoundingBox{x:5.,y:5.,x2:95.,y2:95.})};
+    let (index,map)=LayoutIndex::build(&[broad,fragment]).unwrap();
+    let glyph=CharacterInput{bounding_box:Some(BoundingBox{x:20.,y:20.,x2:25.,y2:30.}),visual_bbox:Some(BoundingBox{x:20.,y:20.,x2:25.,y2:30.}),char_unicode:Some("A".into()),is_synthetic_space:false};
+    let selected=get_character_layout(&glyph,&index,&map).unwrap().unwrap();
+    assert_eq!(selected.id,LayoutId(2));
+    assert!(is_text_layout(Some(&selected)));
+    assert!(!is_text_layout(Some(&Layout::new(LayoutId(1),"reference"))));
+}
+
+#[cfg(test)]
+#[test]
+fn zero_height_rules_are_protected_inside_table_and_code_regions() {
+    let curve = BoundingBox {
+        x: 20.0,
+        y: 50.0,
+        x2: 70.0,
+        y2: 50.0,
+    };
+    for class_name in ["table", "code_algo_hybrid"] {
+        let layout = LayoutRegionEntry {
+            id: LayoutId(1),
+            class_name: class_name.to_owned(),
+            bounding_box: Some(BoundingBox {
+                x: 10.0,
+                y: 40.0,
+                x2: 90.0,
+                y2: 60.0,
+            }),
+        };
+        let (index, map) = LayoutIndex::build(&[layout]).unwrap();
+        assert!(
+            is_curve_in_figure_table_layout_with_threshold(
+                Some(&curve),
+                &index,
+                &map,
+                0.9,
+            )
+            .unwrap(),
+            "{class_name}"
+        );
+    }
 }

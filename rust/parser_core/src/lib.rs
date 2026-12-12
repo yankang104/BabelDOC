@@ -153,6 +153,24 @@ pub struct Config {
     pub enable_graphic_element_process: bool,
     pub ocr_workaround: bool,
     pub visual_roundtrip_mode: bool,
+    pub link_anchors: Vec<LinkAnchor>,
+}
+/// Source page, occurrence ID, and an unrotated PDF-space rectangle.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LinkAnchor(pub usize, pub i64, pub f64, pub f64, pub f64, pub f64);
+
+impl LinkAnchor {
+    pub fn glyph_coverage(self, [x, y, x2, y2]: [f64; 4]) -> f64 {
+        let x_center = (x + x2) * 0.5;
+        let y_center = (y + y2) * 0.5;
+        if x2 <= x || y2 <= y || x_center < self.2 || x_center > self.4
+            || y_center < self.3 || y_center > self.5
+        {
+            return 0.0;
+        }
+        (x2.min(self.4) - x.max(self.2)) * (y2.min(self.5) - y.max(self.3))
+            / ((x2 - x) * (y2 - y))
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -162,6 +180,7 @@ impl Default for Config {
             enable_graphic_element_process: true,
             ocr_workaround: false,
             visual_roundtrip_mode: false,
+            link_anchors: Vec::new(),
         }
     }
 }
@@ -636,12 +655,14 @@ struct Parser {
     curves: Vec<ir::ParserCurve>,
     forms: Vec<ir::ParserFormInstance>,
     xobjects: Vec<ir::ParserFormXobject>,
+    page_links: Vec<LinkAnchor>,
     scope_path: Vec<String>,
     valid_text: Vec<Vec<String>>,
     ocr_tracker: ocr_signals::PageOcrTracker,
 }
 pub struct Parsed {
     pub document: ir::ParserIrDocument,
+    pub link_destinations: Vec<LinkAnchor>,
     pub page_text: Vec<Vec<String>>,
     pub diagnostics: ParserDiagnostics,
     /// Parser-selected source-page objects in full-document ordinal order.
@@ -782,6 +803,7 @@ fn parse_loaded_with_diagnostics(
         ungrouped_characters: vec![],
         curves: vec![],
         forms: vec![],
+        page_links: Vec::new(),
         xobjects: vec![],
         scope_path: vec![],
         valid_text: vec![],
@@ -790,6 +812,7 @@ fn parse_loaded_with_diagnostics(
     let result = p.run(observer);
     #[cfg(test)]
     let resource_graph_cache_len = p.prepared_resource_graphs.len();
+    let link_destinations = p.config.link_anchors.drain(..).filter(|a| a.1 < 0).collect();
     let diagnostics = p.diagnostics;
     drop(p);
     #[cfg(feature = "memory-profile")]
@@ -808,6 +831,7 @@ fn parse_loaded_with_diagnostics(
     );
     Ok(Parsed {
         document,
+        link_destinations,
         page_text,
         diagnostics,
         page_objects,
@@ -919,6 +943,10 @@ impl Parser {
         let mut pages = Vec::new();
         for (n, id, raw, rotate, resources, data) in views {
             observer.page_start()?;
+            self.page_links.clear();
+            self.page_links.extend(
+                self.config.link_anchors.iter().copied().filter(|anchor| anchor.0 == n),
+            );
             let crop = if !self
                 .config
                 .visual_roundtrip_mode

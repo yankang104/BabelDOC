@@ -316,3 +316,8 @@ fn is_decimal_digit(ch: char) -> bool {
         .any(|(start, end)| (*start..=*end).contains(&code))
 }
 
+
+pub use super::reference::{reference_parts, reference_metadata_ranges};
+pub fn join_spaced_reference_links(text: &str) -> String {
+    super::reference::join_spaced_reference_links_owned(text.to_owned())
+}

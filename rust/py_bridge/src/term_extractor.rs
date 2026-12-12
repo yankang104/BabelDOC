@@ -274,8 +274,9 @@ pub fn process(
             }
         });
         if let Err(error) = result {
-            let _ = progress.end(None);
-            return Err(error);
+            let error = ProgressError::from(error);
+            let _ = progress.end(Some(error.clone()));
+            return Err(error.into_python());
         }
         progress.end(None).map_err(ProgressError::into_python)?;
 

@@ -375,6 +375,10 @@ def create_parser():
         help="Override primary font family for translated text. Choices: 'serif' for serif fonts, 'sans-serif' for sans-serif fonts, 'script' for script/italic fonts. If not specified, uses automatic font selection based on original text properties.",
     )
     translation_group.add_argument(
+        "--typography",
+        help="JSON object with optional scale, family and latin_family for title, heading, body, caption or footnote.",
+    )
+    translation_group.add_argument(
         "--only-include-translated-page",
         action="store_true",
         default=False,
@@ -646,13 +650,6 @@ async def main():
 
         doc_layout_model = DocLayoutModel.load_onnx()
 
-    if args.translate_table_text:
-        from babeldoc.docvision.table_detection.rapidocr import RapidOCRModel
-
-        table_model = RapidOCRModel()
-    else:
-        table_model = None
-
     # Load glossaries
     loaded_glossaries: list[Glossary] = []
     if args.glossary_files:
@@ -774,7 +771,7 @@ async def main():
             min_text_length=args.min_text_length,
             watermark_output_mode=watermark_output_mode,
             split_strategy=split_strategy,
-            table_model=table_model,
+            translate_table_text=args.translate_table_text,
             show_char_box=args.show_char_box,
             skip_scanned_detection=args.skip_scanned_detection,
             ocr_workaround=args.ocr_workaround,
@@ -790,6 +787,7 @@ async def main():
             auto_extract_glossary=args.auto_extract_glossary,
             auto_enable_ocr_workaround=args.auto_enable_ocr_workaround,
             primary_font_family=args.primary_font_family,
+            typography=args.typography,
             only_include_translated_page=args.only_include_translated_page,
             save_auto_extracted_glossary=args.save_auto_extracted_glossary,
             enable_graphic_element_process=not args.disable_graphic_element_process,

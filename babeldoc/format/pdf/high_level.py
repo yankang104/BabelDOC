@@ -26,6 +26,7 @@ from babeldoc.format.pdf.document_il.backend.pdf_assembler import SUBSET_FONT_ST
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import reproduce_cmap
 from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
+from babeldoc.format.pdf.pdf_links import PdfLinks
 from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.split_manager import SplitManager
 from babeldoc.format.pdf.translation_config import TranslateResult
@@ -618,13 +619,14 @@ def do_translate(
         rust_module = _rust_il
         rust_module.acquire_logging_run()
         rust_logging_started = True
+        links = PdfLinks.capture(original_pdf_path)
         run_context = create_document_run_context(translation_config)
         start_time = time.time()
         peak_memory_usage = 0
         with MemoryMonitor() as memory_monitor:
             # Check if split translation is enabled
             if not translation_config.split_strategy:
-                result = _do_translate_single(pm, translation_config, run_context)
+                result = _do_translate_single(pm, translation_config, run_context, links)
             else:
                 # Initialize split manager and determine split points
                 split_manager = SplitManager(translation_config)
@@ -634,14 +636,16 @@ def do_translate(
                     logger.warning(
                         "No split points determined, falling back to single translation"
                     )
-                    result = _do_translate_single(pm, translation_config, run_context)
+                    result = _do_translate_single(
+                        pm, translation_config, run_context, links
+                    )
                 else:
                     logger.info(f"Split points determined: {len(split_points)} parts")
 
                     if len(split_points) == 1:
                         logger.info("Only one part, use single translation")
                         result = _do_translate_single(
-                            pm, translation_config, run_context
+                            pm, translation_config, run_context, links
                         )
                     else:
                         pm.total_parts = len(split_points)
@@ -745,6 +749,8 @@ def do_translate(
                                     part_monitor,
                                     part_config,
                                     run_context,
+                                    links,
+                                    split_point.start_page,
                                 )
                                 first_translated_part_dispatched = True
                                 results[i] = result
@@ -806,6 +812,7 @@ def do_translate(
             logger.error(
                 f"Failed to migrate TOC from {translation_config.input_file}: {e}"
             )
+        links.write_outputs(result, translation_config)
         if translation_config.deterministic_output:
             finalize_deterministic_pdf_outputs(result)
         pm.translate_done(result)
@@ -980,7 +987,7 @@ def check_cid_char(il: il_version_1.Document):
     return cid_count > len(chars) * 0.8
 
 
-def _rust_stage_configs(config, run_context):
+def _rust_stage_configs(config, run_context, page_offset=0):
     style_fields = {
         name: getattr(config, name)
         for name in (
@@ -993,6 +1000,8 @@ def _rust_stage_configs(config, run_context):
         )
     }
     paragraph = {
+        "page_offset": page_offset,
+        "translate_table_text": getattr(config, "translate_table_text", True),
         "debug": config.debug,
         "merge_alternating_line_numbers": config.merge_alternating_line_numbers,
         "split_short_lines": config.split_short_lines,
@@ -1003,10 +1012,12 @@ def _rust_stage_configs(config, run_context):
         "config_fields": style_fields,
     }
     typesetting = {
-        "config_fields": {"lang_out": config.lang_out},
+        "config_fields": {"lang_out": config.lang_out, "page_offset": page_offset},
         "font_source_styles": run_context.font_source_styles,
         "progress_monitor_present": True,
     }
+    if config.typography:
+        typesetting["config_fields"]["typography"] = config.typography
     return {"paragraph": paragraph, "styles": styles, "typesetting": typesetting}
 
 
@@ -1095,6 +1106,8 @@ def _do_translate_single(
     pm: ProgressMonitor,
     translation_config: TranslationConfig,
     run_context,
+    links: PdfLinks,
+    page_offset: int = 0,
 ) -> TranslateResult:
     """Parse and retain native IR through the Rust production entry."""
     _require_stage_capture_feature(translation_config)
@@ -1170,6 +1183,9 @@ def _do_translate_single(
                     False,
                 ),
             }
+            anchors = links.anchors(page_offset, doc_pdf2zh.page_count)
+            if anchors:
+                parser_config["link_anchors"] = anchors
             capture_path = translation_config.get_stage_capture_file_path("parser")
             debug_path = (
                 translation_config.get_working_file_path("create_il.debug.json")
@@ -1195,7 +1211,7 @@ def _do_translate_single(
             stage_config = (
                 {}
                 if translation_config.only_parse_generate_pdf
-                else _rust_stage_configs(translation_config, run_context)
+                else _rust_stage_configs(translation_config, run_context, page_offset)
             )
             writer_config, writer_assets, debug_paths = _rust_writer_inputs(
                 translation_config, run_context, temp_pdf_path
@@ -1241,7 +1257,14 @@ def _do_translate_single(
                     translation_config.term_pool_max_workers,
                 )
                 services["writer"] = (
-                    WriterFileService(translation_config, mediabox_data, temp_pdf_path),
+                    WriterFileService(
+                        translation_config,
+                        mediabox_data,
+                        temp_pdf_path,
+                        links,
+                        page_offset,
+                        doc_pdf2zh.page_count,
+                    ),
                     1,
                 )
                 services["probe_terms"] = (

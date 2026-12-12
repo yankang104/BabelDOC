@@ -211,11 +211,11 @@ class ProgressMonitor:
         # Otherwise return the standard progress
         return progress
 
-    def stage_update(self, stage, n: int):
+    def stage_update(self, stage, n: int, *, force: bool = False):
         if self.disable or self.parent_monitor and self.parent_monitor.disable:
             return
         report_time_delta = time.time() - self.last_report_time
-        if report_time_delta < self.report_interval and stage.total > 3:
+        if not force and report_time_delta < self.report_interval and stage.total > 3:
             return
         if self.progress_change_callback:
             if stage.total != 0:
@@ -282,6 +282,9 @@ class TranslationStage:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         with self.lock:
+            if exc_type is not None:
+                self.pm.stage_update(self, 0, force=True)
+                return
             diff = self.total - self.current
             if diff > 0:
                 logger.info(

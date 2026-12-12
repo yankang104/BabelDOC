@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 class WriterFileService:
     cleanup_methods = frozenset({"close"})
 
-    def __init__(self, config, mediabox_data, original_path):
+    def __init__(
+        self, config, mediabox_data, original_path, links=None, page_offset=0, page_count=0
+    ):
         self.config = config
         self.mediabox_data = mediabox_data
         self.creator = PdfAssembler.__new__(PdfAssembler)
@@ -27,6 +29,13 @@ class WriterFileService:
         self.documents = []
         self.translated = self.original = self.dual = None
         self.glossary_path = None
+        self.links = links
+        self.page_offset = page_offset
+        self.page_count = page_count
+
+    def record_link_boxes(self, records):
+        if self.links is not None:
+            self.links.record_boxes(self.page_offset, records)
 
     def _own(self, pdf):
         self.documents.append(pdf)
@@ -117,6 +126,14 @@ class WriterFileService:
                 ),
             )
         )
+        if self.links is not None and self.links.links:
+            pages = [
+                self.page_offset + n
+                for n in range(self.page_count)
+                if not self.config.only_include_translated_page
+                or self.config.should_translate_page(n + 1)
+            ]
+            self.links.record_spreads(self.dual, pages, first)
 
     def glossary_hook(self):
         glossary = getattr(

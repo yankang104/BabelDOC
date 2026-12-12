@@ -82,6 +82,7 @@ pub fn parse_prepared_pdf(
     }
     let config: babeldoc_parser_core::Config =
         serde_json::from_str(config_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let track_links = !config.link_anchors.is_empty();
     let mut observer = PythonWarningObserver { error: None };
     let parsed = py
         .detach(|| {
@@ -114,6 +115,7 @@ pub fn parse_prepared_pdf(
         parsed.document,
         page_count,
         parsed.diagnostics,
+        track_links,
     ))
 }
 
@@ -240,6 +242,7 @@ pub fn parse_prepared_pdf_product(
     }
     let config: babeldoc_parser_core::Config =
         serde_json::from_str(config_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let track_links = !config.link_anchors.is_empty();
     flag.checkpoint()?;
     // ActiveILCreater constructs its tokenizer before loading page views.
     // Keep initialization failures outside the per-page statistics safeguard.
@@ -287,6 +290,7 @@ pub fn parse_prepared_pdf_product(
         parsed.document,
         observer.completed,
         parsed.diagnostics,
+        track_links,
     )))
 }
 

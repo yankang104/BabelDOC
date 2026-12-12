@@ -57,6 +57,8 @@ pub(super) enum Buffered {
         snap: Snapshot,
         render_mode: ir::SourceRenderMode,
         visibility: ir::SourceVisibilitySignals,
+        tm: Matrix,
+        horizontal_aspect: Option<f64>,
     },
     Curve {
         path: Vec<ir::PathOp>,
@@ -712,13 +714,27 @@ impl Parser {
                                     vertical: m[0] == 0. && m[3] == 0.,
                                     xid,
                                     order,
-                                    snap: *snap,
+                                    snap: snap.clone(),
                                     render_mode,
                                     visibility: ir::SourceVisibilitySignals {
                                         ca_zero,
                                         white_text,
                                         clipped,
                                         occluded_by_bg: false,
+                                    },
+                                    tm: st.tm,
+                                    horizontal_aspect: if !b.vertical
+                                        && m[1] == 0.0
+                                        && m[2] == 0.0
+                                        && m[3] > 0.0
+                                    {
+                                        let aspect = m[0] * scale / m[3];
+                                        (aspect.is_finite()
+                                            && aspect > 0.0
+                                            && (aspect - 1.0).abs() > 1e-6)
+                                            .then_some(aspect)
+                                    } else {
+                                        None
                                     },
                                 })
                             } else {
@@ -789,6 +805,8 @@ impl Parser {
                     snap,
                     render_mode,
                     visibility,
+                    tm,
+                    horizontal_aspect,
                 } => {
                     let valid_text_entry = decode
                         .clone()
@@ -824,7 +842,26 @@ impl Parser {
                         None => ir::UnicodeDecodeStatus::FallbackCid { cid },
                     };
                     let render_order = ir::RenderOrder::Original { order, sub: 0 };
+                    let link_anchor_id = self
+                        .page_links
+                        .iter()
+                        .filter_map(|anchor| {
+                            let coverage = anchor.glyph_coverage(vb);
+                            (coverage > 0.).then_some((coverage, anchor.1))
+                        })
+                        .max_by(|left, right| left.0.total_cmp(&right.0))
+                        .map(|(_, id)| id);
+                    let debug = self.config.visual_roundtrip_mode;
+                    // The source matrix scale is diagnostic in visual roundtrip mode;
+                    // otherwise only preserve non-default horizontal aspect.
+                    let horizontal_aspect = if debug {
+                        Some(tm[0])
+                    } else {
+                        horizontal_aspect
+                    };
                     let ch = ir::ParserCharacter::new(
+                        link_anchor_id,
+                        horizontal_aspect,
                         style,
                         to_bbox(bbox),
                         render_order,

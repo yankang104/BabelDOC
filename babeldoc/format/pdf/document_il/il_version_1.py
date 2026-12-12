@@ -734,6 +734,9 @@ class PdfCharacter:
     )
 
 
+    link_anchor_id: int | None = field(default=None, metadata={"type": "Attribute"})
+
+
 @dataclass(slots=True)
 class PdfCurve:
     class Meta:
@@ -951,6 +954,9 @@ class PdfSameStyleUnicodeCharacters:
     )
 
 
+    link_anchor_id: int | None = field(default=None, metadata={"type": "Attribute"})
+
+
 @dataclass(slots=True)
 class PdfXobject:
     class Meta:
@@ -1124,6 +1130,10 @@ class PdfSameStyleCharacters:
     )
 
 
+    # True preserves the identifier's glyphs. False marks its localizable label.
+    literal_reference: bool | None = field(default=None, metadata={"type": "Attribute"})
+
+
 @dataclass(slots=True)
 class PdfParagraphComposition:
     class Meta:
@@ -1257,6 +1267,9 @@ class PdfParagraph:
             "type": "Attribute",
         },
     )
+
+
+    link_destination_ids: list[int] = field(default_factory=list, metadata={"type": "Element"})
 
 
 @dataclass(slots=True)

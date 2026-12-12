@@ -1,0 +1,119 @@
+use babeldoc_pipeline_stages::translation::{
+    ordinary::{TranslateInput, parse_output},
+    paragraph_helpers as legacy,
+    reference::{
+        join_spaced_reference_links_owned, reference_metadata_ranges, reference_parts,
+    },
+};
+
+#[test]
+fn inline_identifiers_keep_panel_and_citation_digits_without_freezing_the_label() {
+    let text = "See Fig. 3(c), [28] and [3–5, 8]. A DOI (10.1234/test(a)).";
+    let fields: Vec<_> = babeldoc_pipeline_stages::translation::reference::inline_references(text)
+        .map(|item| (item.label.map(|r| &text[r]), &text[item.identifier])).collect();
+    assert_eq!(fields, [(Some("Fig."), "3(c)"), (None, "[28]"), (None, "[3–5, 8]"), (None, "10.1234/test(a)")]);
+    let caption = "Fig. 2. Transmission spectrum.";
+    let item = babeldoc_pipeline_stages::translation::reference::inline_references(caption).next().unwrap();
+    assert_eq!(&caption[item.identifier], "2.");
+}
+#[test]
+fn unchanged_reference_links_reuse_the_input_buffer() {
+    for source in [
+        "J. Zhang. Measurement of μ. https://doi.org/10.1234/example (2026).",
+        "No URL or DOI in this entry.",
+        "Incomplete URL: h t t p : / / l o c a l h o s t (2026).",
+    ] {
+        let mut input = String::with_capacity(512);
+        input.push_str(source);
+        let pointer = input.as_ptr();
+        let normalized = join_spaced_reference_links_owned(input);
+        assert_eq!(normalized, source);
+        assert_eq!(normalized.as_ptr(), pointer, "copied {source:?}");
+        assert_eq!(normalized.capacity(), 512);
+    }
+}
+
+#[test]
+fn bibliography_metadata_matches_ieee_and_nature_entries() {
+    for (source, author, doi) in [
+        (
+            "3. Puttnam, P. B. J. et al. Data transmission. Optics 12, 14–21 https://doi.org/10.1234/a8 (2024).",
+            "3. Puttnam, P. B. J. et al.",
+            "https://doi.org/10.1234/a8",
+        ),
+        (
+            "[3] J. van Weerdenburg et al., “Dispersion estimation,” Optics, vol. 12, pp. 14–21, 2024, doi: 10.1234/a8.",
+            "[3] J. van Weerdenburg et al.",
+            "doi: 10.1234/a8.",
+        ),
+    ] {
+        let fields: Vec<_> = reference_metadata_ranges(source)
+            .into_iter()
+            .map(|range| &source[range])
+            .collect();
+        assert_eq!(fields.first(), Some(&author));
+        assert!(fields.contains(&doi));
+        assert!(fields.contains(&"2024"));
+    }
+}
+
+#[test]
+fn bibliography_link_joins_discretionary_gaps_without_eating_following_fields() {
+    let input = "Opt. Express. 18, 13250. h t t p s : / / d o i . o r g / 1 0 . 1 3 6 4 / O E . 1 8 . 0 1 3 2 5 0 (2010).";
+    let title = join_spaced_reference_links_owned(input.to_owned());
+    assert_eq!(
+        title,
+        "Opt. Express. 18, 13250. https://doi.org/10.1364/OE.18.013250 (2010)."
+    );
+    let field = reference_metadata_ranges(&title)
+        .into_iter()
+        .last()
+        .unwrap();
+    assert_eq!(&title[field], "2010");
+    assert_eq!(
+        legacy::join_spaced_reference_links(
+            "h t t p s : / / d o i . o r g / 1 0 . 1 3 6 4 / E C O C . Th . 3 6 (2010).",
+        ),
+        "https://doi.org/10.1364/ECOC.Th.36 (2010)."
+    );
+}
+
+#[test]
+fn bibliography_fragments_require_consecutive_paired_markers() {
+    assert_eq!(
+        reference_parts(" <ref-part-0>标题</ref-part-0>\n<ref-part-1> DOI </ref-part-1> "),
+        Some(vec!["标题", " DOI "]),
+    );
+    for malformed in [
+        "译文：<ref-part-0>标题</ref-part-0>",
+        "<ref-part-0>标题</ref-part-0><ref-part-2>DOI</ref-part-2>",
+        "<ref-part-0>标题</ref-part-1>",
+        "<ref-part-0>标题</ref-part-0>trailing text",
+    ] {
+        assert_eq!(reference_parts(malformed), None, "{malformed}");
+    }
+    assert_eq!(
+        legacy::reference_parts("<ref-part-0>标题</ref-part-0>"),
+        Some(vec!["标题"]),
+    );
+    assert_eq!(legacy::reference_metadata_ranges("[1]"), vec![0..3]);
+}
+
+#[test]
+fn bibliography_response_must_keep_every_fragment_and_its_text() {
+    let input = TranslateInput {
+        text: "<ref-part-0><ref-0/> Paper title</ref-part-0><ref-part-1>Journal <ref-1/></ref-part-1>".into(),
+        placeholders: Vec::new(),
+        original_tokens: Vec::new(),
+    };
+    let valid = "<ref-part-0><ref-0/> 论文标题</ref-part-0>\n<ref-part-1>期刊 <ref-1/></ref-part-1>";
+    assert!(parse_output(&input, valid).is_some());
+    assert!(parse_output(&input, &format!("译文：{valid}")).is_none());
+    assert!(
+        parse_output(
+            &input,
+            "<ref-part-0><ref-0/></ref-part-0><ref-part-1>期刊 <ref-1/></ref-part-1>",
+        )
+        .is_none()
+    );
+}

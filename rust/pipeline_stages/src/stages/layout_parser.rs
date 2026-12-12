@@ -1,5 +1,5 @@
 //! 0.6.4 model-box conversion and fallback lines. No Python objects or callbacks.
-use crate::shared::layout_helper::decode_status_text;
+use crate::shared::layout_helper::{decode_status_text, Layout, is_text_layout};
 use crate::{ProgressReporter, StageError};
 use babeldoc_ir::{
     BoundingBox, CharacterStyle, DebugRectangleGeometry, GraphicState, GraphicStateId, LayoutId,
@@ -531,13 +531,21 @@ fn box_value(b: [f64; 4]) -> BoundingBox {
     }
 }
 
-pub fn apply_model(
-    document: &mut LayoutParserIrDocument,
-    result: &PageResult,
-) -> Result<(), StageError> {
+fn same_region(a: [f64; 4], b: [f64; 4]) -> bool {
+    let width = a[2].min(b[2]) - a[0].max(b[0]);
+    let height = a[3].min(b[3]) - a[1].max(b[1]);
+    if width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    let overlap = width * height;
+    let area = |r: [f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+    overlap >= 0.95 * (area(a) + area(b) - overlap)
+}
+
+pub fn apply_model(document: &mut LayoutParserIrDocument, result: &PageResult) -> Result<(), StageError> {
     // Conversion is deliberately complete before publication, including foreign pages.
-    let mut layouts = vec![];
-    for (i, b) in result.boxes.iter().enumerate() {
+    let mut regions = Vec::<(&str, [f64; 4], f64)>::new();
+    for b in &result.boxes {
         let bounds = convert_box(
             b.xyxy,
             result
@@ -545,22 +553,34 @@ pub fn apply_model(
                 .ok_or_else(|| StageError::failed("missing mediabox"))?,
         )
         .map_err(|e| StageError::failed(format!("{e:?}")))?;
-        layouts.push(LayoutParserLayoutRegion::new(
-            LayoutId(i as u32 + 1),
-            box_value(bounds),
-            b.class_name.clone(),
-        ));
+        // Duplicate detections need one owner for all glyphs, including the
+        // narrow edges that only one of the two boxes covers.
+        if is_text_layout(Some(&Layout::new(LayoutId(0), b.class_name.clone())))
+            && let Some((_, existing, confidence)) = regions
+                .iter_mut()
+                .find(|(name, r, _)| *name == b.class_name && same_region(*r, bounds))
+        {
+            *existing = [
+                existing[0].min(bounds[0]),
+                existing[1].min(bounds[1]),
+                existing[2].max(bounds[2]),
+                existing[3].max(bounds[3]),
+            ];
+            *confidence = confidence.max(b.conf);
+        } else {
+            regions.push((&b.class_name, bounds, b.conf));
+        }
     }
     if let Some(index) = result.index {
-        let page = document
-            .pages_mut()
-            .get_mut(index)
+        let layouts = regions.into_iter().enumerate().map(|(i, (label, bounds, _confidence))| {
+            LayoutParserLayoutRegion::new(LayoutId(i as u32 + 1), box_value(bounds), label.to_owned())
+        }).collect();
+        let page = document.pages_mut().get_mut(index)
             .ok_or_else(|| StageError::failed("layout page index out of bounds"))?;
         page.set_layouts(layouts);
     }
     Ok(())
 }
-
 fn debug_boxes(page: &mut LayoutParserIrPage, green: GraphicStateId) -> Result<(), StageError> {
     let layouts: Vec<(BoundingBox, String)> = page
         .layouts()

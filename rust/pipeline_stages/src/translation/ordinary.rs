@@ -27,7 +27,6 @@ pub const CONTENT_FILTER_HINT: &str =
 pub trait PlaceholderRegex {
     type Error;
     fn compile(&mut self, pattern: &str, ignore_case: bool) -> Result<u64, Self::Error>;
-    fn matches(&mut self, pattern: u64, text: &str) -> Result<bool, Self::Error>;
     fn find_all(&mut self, pattern: u64, text: &str) -> Result<Vec<RegexMatch>, Self::Error>;
 }
 
@@ -80,9 +79,7 @@ pub struct TranslateInput {
     pub original_tokens: Vec<(String, usize)>,
 }
 
-/// Implement Python's anchored, case-insensitive collision test for a proposed
-/// token. IDs only advance when the translator's own regex recognizes a
-/// collision in the original paragraph.
+/// Choose a token that does not occur anywhere in the source paragraph.
 pub fn formula_placeholder<R: PlaceholderRegex>(
     regex: &mut R,
     paragraph: &str,
@@ -95,7 +92,7 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
     loop {
         let (token, pattern) = make(id)?;
         let compiled = regex.compile(&pattern, true)?;
-        if !regex.matches(compiled, paragraph)? {
+        if regex.find_all(compiled, paragraph)?.is_empty() {
             return Ok(FormulaInput {
                 id,
                 composition_index,
@@ -121,7 +118,7 @@ pub fn rich_placeholder<R: PlaceholderRegex>(
         let (left, right, left_pattern, right_pattern) = make(id)?;
         let combined = format!("{left_pattern}|{right_pattern}");
         let compiled = regex.compile(&combined, true)?;
-        if !regex.matches(compiled, paragraph)? {
+        if regex.find_all(compiled, paragraph)?.is_empty() {
             return Ok(RichInput {
                 id,
                 composition_index,
@@ -163,10 +160,6 @@ pub fn prepare_translated_text(
     }
 }
 
-pub fn original_token_counts(input: &TranslateInput) -> std::collections::HashMap<String, usize> {
-    input.original_tokens.iter().cloned().collect()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedPart {
     Text(String),
@@ -180,250 +173,113 @@ pub enum ParsedPart {
     },
 }
 
-fn byte_offset(text: &str, char_index: usize) -> usize {
-    text.char_indices()
-        .nth(char_index)
-        .map_or(text.len(), |(offset, _)| offset)
-}
+/// Grammar shared by the response validator and source glyph grouping.
+pub(crate) const LITERAL_TAG_PATTERN: &str =
+    r#"(?is:<!--.*?-->|</?[a-z][a-z0-9:_-]*(?:\s+[a-z_:][a-z0-9:_.-]*\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'=<>]+))*\s*/?>)"#;
+const FORMULA_PLACEHOLDER_PATTERN: &str = r"(?i:\{\s*v\s*[0-9]+\s*\})";
 
-fn range_text(text: &str, range: (usize, usize)) -> &str {
-    &text[byte_offset(text, range.0)..byte_offset(text, range.1)]
-}
-
-fn strip_hallucinated<R: PlaceholderRegex>(
-    regex: &mut R,
-    text: &str,
-    own_patterns: &[String],
-    hallucination_patterns: &[u64],
-    allowed: &std::collections::HashSet<String>,
-    removed: &mut Vec<(String, usize)>,
-) -> Result<String, R::Error> {
-    let mut output = text.to_owned();
-    // Python 0.6.4 joins all translator-owned patterns into one alternation and
-    // runs a single re.sub before checking the three hallucination patterns.
-    if !own_patterns.is_empty() {
-        let combined = regex.compile(&own_patterns.join("|"), true)?;
-        output = remove_matches(regex, combined, &output, None, removed)?;
-    }
-    for pattern in hallucination_patterns {
-        output = remove_matches(regex, *pattern, &output, Some(allowed), removed)?;
-    }
-    Ok(output)
-}
-
-fn remove_matches<R: PlaceholderRegex>(
-    regex: &mut R,
-    pattern: u64,
-    text: &str,
-    allowed: Option<&std::collections::HashSet<String>>,
-    removed: &mut Vec<(String, usize)>,
-) -> Result<String, R::Error> {
-    let found = regex.find_all(pattern, text)?;
-    let mut output = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    for item in found {
-        let start = byte_offset(text, item.start);
-        let end = byte_offset(text, item.end);
-        if start < cursor || end < start || end > text.len() {
-            continue;
-        }
-        output.push_str(&text[cursor..start]);
-        let token = item.full;
-        let keep = allowed.is_some_and(|allowed| allowed.contains(&token));
-        if keep {
-            output.push_str(&token);
-        } else if allowed.is_some() && !token.is_empty() {
-            if let Some((_, count)) = removed.iter_mut().find(|(value, _)| value == &token) {
-                *count += 1;
-            } else {
-                removed.push((token, 1));
-            }
-        }
-        cursor = end;
-    }
-    output.push_str(&text[cursor..]);
-    Ok(output)
-}
-
-fn placeholder_cleanup_data(
-    input: &TranslateInput,
-) -> (Vec<String>, std::collections::HashSet<String>) {
-    let mut patterns = Vec::new();
-    let mut allowed = input
-        .original_tokens
+fn marker_pattern(input: &TranslateInput) -> regex::Regex {
+    static STANDARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("{LITERAL_TAG_PATTERN}|{FORMULA_PLACEHOLDER_PATTERN}"))
+            .expect("literal regex")
+    });
+    let custom = input
+        .placeholders
         .iter()
-        .map(|(token, _)| token.clone())
-        .collect::<std::collections::HashSet<_>>();
-    for placeholder in &input.placeholders {
-        match placeholder {
-            InputPlaceholder::Formula(formula) => {
-                patterns.push(format!("({})", formula.pattern));
-                allowed.insert(formula.token.clone());
-            }
-            InputPlaceholder::Rich(rich) => {
-                patterns.extend([
-                    format!("({})", rich.left_pattern),
-                    format!("({})", rich.right_pattern),
-                ]);
-                allowed.extend([rich.left.clone(), rich.right.clone()]);
-            }
-        }
-    }
-    (patterns, allowed)
+        .flat_map(|placeholder| match placeholder {
+            InputPlaceholder::Formula(formula) => [Some(formula.token.as_str()), None],
+            InputPlaceholder::Rich(rich) => [Some(rich.left.as_str()), Some(rich.right.as_str())],
+        })
+        .flatten()
+        .filter(|token| STANDARD.find(token).is_none_or(|m| m.as_str() != *token))
+        .map(regex::escape)
+        .collect::<Vec<_>>();
+    let custom_pattern = (!custom.is_empty()).then(|| {
+        regex::Regex::new(&format!("{}|{}", custom.join("|"), STANDARD.as_str()))
+            .expect("escaped placeholders")
+    });
+    custom_pattern.unwrap_or_else(|| STANDARD.clone())
 }
 
-/// Apply 0.6.4's `remove_placeholder` body to a rich-text match after the
-/// caller has decided to replace the source composition with translated text.
-pub fn remove_placeholder_content<R: PlaceholderRegex>(
-    regex: &mut R,
-    input: &TranslateInput,
-    text: &str,
-    hallucination_patterns: &[u64],
-    removed: &mut Vec<(String, usize)>,
-) -> Result<String, R::Error> {
-    let (patterns, allowed) = placeholder_cleanup_data(input);
-    strip_hallucinated(
-        regex,
-        text,
-        &patterns,
-        hallucination_patterns,
-        &allowed,
-        removed,
-    )
+fn preserves_structure(input: &TranslateInput, output: &str, pattern: &regex::Regex) -> bool {
+    let formulas: std::collections::HashSet<_> = input.placeholders.iter().filter_map(|p| match p {
+        InputPlaceholder::Formula(f) => Some(f.token.as_str()),
+        InputPlaceholder::Rich(_) => None,
+    }).collect();
+    let reference = input.text.starts_with("<ref-part-0>");
+    let structure = |text: &str| {
+        let (mut movable, fixed): (Vec<_>, Vec<_>) = pattern.find_iter(text)
+            .map(|m| m.as_str().to_owned())
+            .partition(|token| !reference && formulas.contains(token.as_str()));
+        movable.sort_unstable();
+        (movable, fixed)
+    };
+    let valid_tokens = structure(&input.text) == structure(output);
+    if !valid_tokens || !reference {
+        return valid_tokens;
+    }
+    let Some(source) = super::reference::reference_parts(&input.text) else {
+        return false;
+    };
+    let Some(target) = super::reference::reference_parts(output) else {
+        return false;
+    };
+    source.len() == target.len()
+        && source.iter().zip(target).all(|(source, target)| {
+            let has_source_text = pattern.replace_all(source, "").chars().any(char::is_alphabetic);
+            (!has_source_text || pattern.replace_all(target, "").chars().any(char::is_alphabetic))
+                && pattern.split(source).zip(pattern.split(target)).all(|(source, target)| {
+                    !source.chars().any(char::is_alphabetic) || !target.trim().is_empty()
+                })
+        })
 }
 
-pub fn rich_text_matches_source(output: &str, source: &str) -> bool {
-    output.replace(' ', "") == source.replace(' ', "")
-}
-
-/// Split the response using translator-owned patterns. The regex bridge reports
-/// Python codepoint spans, which are converted to UTF-8 byte offsets here.
-pub fn parse_output<R: PlaceholderRegex>(
-    regex: &mut R,
-    input: &TranslateInput,
-    output: &str,
-    hallucination_patterns: &[u64],
-    removed: &mut Vec<(String, usize)>,
-) -> Result<(Vec<ParsedPart>, bool), R::Error> {
-    babeldoc_ir::known_wrong!(
-        id = "H7",
-        stage = "Translation",
-        summary = "parse_output only checks find_all(...).is_empty() for all_full and allows duplicated, reordered, or lost formula/rich placeholders during output reconstruction",
-        stage2_note = "Enforce exact placeholder cardinality or surface FormulaDisposition::Lost explicitly in M4",
-    );
-    if input.placeholders.is_empty() {
-        return Ok((vec![ParsedPart::Text(output.to_owned())], true));
+/// Resolve protected source compositions in translated reading order.
+pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
+    if output.trim().is_empty() && !input.text.trim().is_empty() {
+        return None;
     }
-    let mut all_full = true;
-    let mut patterns = Vec::new();
-    let (token_patterns, allowed) = placeholder_cleanup_data(input);
-    for item in &input.placeholders {
-        match item {
-            InputPlaceholder::Formula(formula) => {
-                let pattern = regex.compile(&format!("({})", formula.pattern), true)?;
-                if regex.find_all(pattern, output)?.is_empty() {
-                    all_full = false;
-                }
-                patterns.push(format!("({})", formula.pattern));
-            }
-            InputPlaceholder::Rich(rich) => {
-                let joined = format!("({}.*?{})", rich.left_pattern, rich.right_pattern);
-                let pattern = regex.compile(&joined, true)?;
-                if regex.find_all(pattern, output)?.is_empty() {
-                    all_full = false;
-                }
-                patterns.push(joined);
-            }
-        }
+    let pattern = marker_pattern(input);
+    if !preserves_structure(input, output, &pattern) {
+        return None;
     }
-    let combined = regex.compile(&patterns.join("|"), true)?;
+    let mut pending: std::collections::HashMap<_, _> = input.placeholders.iter().map(|p| {
+        let start = match p {
+            InputPlaceholder::Formula(f) => f.token.as_str(),
+            InputPlaceholder::Rich(r) => r.left.as_str(),
+        };
+        (start, p)
+    }).collect();
     let mut parts = Vec::new();
-    let mut last_end = 0usize;
-    for matched in regex.find_all(combined, output)? {
-        if matched.start > last_end {
-            let raw = range_text(output, (last_end, matched.start));
-            if !raw.is_empty() {
-                let cleaned = strip_hallucinated(
-                    regex,
-                    raw,
-                    &token_patterns,
-                    hallucination_patterns,
-                    &allowed,
-                    removed,
-                )?;
-                parts.push(ParsedPart::Text(cleaned));
-            }
+    let mut cursor = 0;
+    for marker in pattern.find_iter(output) {
+        let Some(placeholder) = pending.remove(marker.as_str()) else { continue };
+        // A source formula is a separate composition and cannot be embedded
+        // in the translated text of a rich span.
+        if marker.start() < cursor { return None; }
+        if marker.start() > cursor {
+            parts.push(ParsedPart::Text(output[cursor..marker.start()].to_owned()));
         }
-        let mut composition = None;
-        for placeholder in &input.placeholders {
-            match placeholder {
-                InputPlaceholder::Formula(formula) => {
-                    let id = regex.compile(&format!("^({})$", formula.pattern), true)?;
-                    if !regex.find_all(id, &matched.full)?.is_empty() {
-                        composition = Some(ParsedPart::Formula {
-                            composition_index: formula.composition_index,
-                        });
-                        break;
-                    }
-                }
-                InputPlaceholder::Rich(rich) => {
-                    let id = regex.compile(&format!("^({})", rich.left_pattern), true)?;
-                    if regex.find_all(id, &matched.full)?.is_empty() {
-                        continue;
-                    }
-                    let content_id = regex.compile(
-                        &format!("^{}(.*){}$", rich.left_pattern, rich.right_pattern),
-                        true,
-                    )?;
-                    let found = regex.find_all(content_id, &matched.full)?;
-                    let raw = found
-                        .first()
-                        .and_then(|item| item.groups.first())
-                        .and_then(|range| *range)
-                        .map(|range| range_text(&matched.full, range).to_owned())
-                        .unwrap_or_default();
-                    let matches_source = rich_text_matches_source(&raw, &rich.source_text);
-                    let text = if matches_source {
-                        raw
-                    } else {
-                        strip_hallucinated(
-                            regex,
-                            &raw,
-                            &token_patterns,
-                            hallucination_patterns,
-                            &allowed,
-                            removed,
-                        )?
-                    };
-                    composition = Some(ParsedPart::Rich {
-                        composition_index: rich.composition_index,
-                        text,
-                        matches_source,
-                    });
-                    break;
+        cursor = marker.end();
+        parts.push(match placeholder {
+            InputPlaceholder::Formula(f) => ParsedPart::Formula { composition_index: f.composition_index },
+            InputPlaceholder::Rich(r) => {
+                let (text, _) = output[cursor..].split_once(&r.right)?;
+                if !r.source_text.trim().is_empty() && text.trim().is_empty() { return None; }
+                cursor += text.len() + r.right.len();
+                ParsedPart::Rich {
+                    composition_index: r.composition_index,
+                    text: text.to_owned(),
+                    matches_source: text.replace(' ', "") == r.source_text.replace(' ', ""),
                 }
             }
-        }
-        if let Some(composition) = composition {
-            parts.push(composition);
-        }
-        last_end = matched.end;
+        });
     }
-    if last_end < output.chars().count() {
-        let raw = range_text(output, (last_end, output.chars().count()));
-        if !raw.is_empty() {
-            let cleaned = strip_hallucinated(
-                regex,
-                raw,
-                &token_patterns,
-                hallucination_patterns,
-                &allowed,
-                removed,
-            )?;
-            parts.push(ParsedPart::Text(cleaned));
-        }
+    if !pending.is_empty() { return None; }
+    if cursor < output.len() {
+        parts.push(ParsedPart::Text(output[cursor..].to_owned()));
     }
-    Ok((parts, all_full))
+    Some(parts)
 }
 
 /// Render the exact glossary table format used by ILTranslator.
@@ -507,7 +363,7 @@ pub fn context_block(
 }
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
-pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. Keep the structure exactly unchanged: do NOT add/remove/reorder any tags, placeholders, or tokens.\n2. Keep all tags unchanged (e.g., <style>, <b>, </style>).\n   - Translate human-readable text inside tags.\n   - Do NOT translate text inside <code>…</code>.\n3. Do NOT translate or alter placeholders: {v1}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
+pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. Keep the structure exactly unchanged: do NOT add/remove/reorder any tags, placeholders, or tokens.\n2. Keep every formula and citation marker attached to the same clause. Keep all tags unchanged (e.g., <style>, <b>, </style>).\n   - Translate human-readable text inside tags.\n   - Do NOT translate text inside <code>…</code>.\n3. Do NOT translate or alter placeholders: {v1}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceholderRecord {
@@ -977,6 +833,7 @@ pub fn build_content_filter_hint_paragraph(
     style_id: StyleId,
 ) -> TranslationParagraph {
     TranslationParagraph::new(
+        Vec::new(),
         id,
         ParagraphOrigin::ContentFilterHint {
             source_paragraph_id,
@@ -985,6 +842,7 @@ pub fn build_content_filter_hint_paragraph(
         Some(style_id),
         vec![TranslationParagraphContent::TranslatedText {
             value: TranslationStyledUnicodeText::new(
+                None,
                 Some(style_id),
                 CONTENT_FILTER_HINT.to_owned(),
             ),

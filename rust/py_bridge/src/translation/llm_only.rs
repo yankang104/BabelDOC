@@ -24,7 +24,6 @@ use babeldoc_pipeline_stages::{
     },
 };
 use pyo3::{
-    exceptions::PyTypeError,
     prelude::*,
     types::{PyDict, PyTuple},
 };
@@ -65,11 +64,6 @@ struct Output {
 
 enum PoolBOutcome {
     Done(Option<Output>),
-    PythonError {
-        page: usize,
-        paragraph: usize,
-        message: String,
-    },
 }
 
 struct FallbackRequest {
@@ -254,6 +248,10 @@ fn pages_and_jobs(
             pure_numeric: job.pure_numeric,
             placeholder_only: job.placeholder_only,
             invisible_metadata: job.invisible_metadata,
+            box_x: document.pages()[job.page].paragraphs()[job.paragraph]
+                .bounding_box()
+                .as_ref()
+                .map(|bounds| bounds.x),
             box_y2: job.box_y2,
             title: job.title_paragraph,
         });
@@ -336,6 +334,7 @@ pub fn process(
         .getattr("disable_rich_text_translate")?
         .extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
+    let disable_same_text_fallback = config.getattr("disable_same_text_fallback")?.extract::<bool>()?;
     let (facts, mut jobs, page_lengths) = pages_and_jobs(
         &document,
         &root,
@@ -603,7 +602,7 @@ pub fn process(
             }
             let mut result_tracking = tracking;
             let mut outputs = Vec::<Output>::new();
-            let mut pool_b_errors = HashMap::<(usize, usize), String>::new();
+            let pool_b_errors = HashMap::<(usize, usize), String>::new();
             let run = runtime.block_on(async {
                 // A jobs are all submitted and joined before B is drained; fallback
                 // requests are submitted to their independent equal-capacity pool.
@@ -709,16 +708,7 @@ pub fn process(
                                 }
                             }
                             Ok(None) => return Ok((id, prompt, inputs, None)),
-                            Err(crate::callbacks::CallbackError::Python(error)) => {
-                                let message = Python::attach(|py| {
-                                    error
-                                        .value(py)
-                                        .str()
-                                        .map(|message| message.to_string_lossy().into_owned())
-                                })
-                                .unwrap_or_else(|_| "translator request failed".into());
-                                return Ok((id, prompt, inputs, Some(Err((message, None)))));
-                            }
+                            Err(crate::callbacks::CallbackError::Python(error)) => {return Err(error);}
                             Err(crate::callbacks::CallbackError::Bridge(error)) => {
                                 return Err(py_error(error));
                             }
@@ -741,7 +731,7 @@ pub fn process(
                         }
                         None => (String::new(), None, None),
                     };
-                    let parsed = stage::interpret_response(&response, &inputs, false);
+                    let parsed = stage::interpret_response(&response, &inputs, disable_same_text_fallback);
                     let outer_error = request_error.is_some() || parsed.error.is_some();
                     counters_out.0.fetch_add(parsed.ok_count, Ordering::Relaxed);
                     counters_out.1.fetch_add(
@@ -759,7 +749,7 @@ pub fn process(
                     }
                     let llm_error = request_error.or(parsed.error);
                     let fallback_errors = parsed.fallback_errors;
-                    let fallback_indices = if llm_error.is_some() {
+                    let mut fallback_indices = if llm_error.is_some() {
                         (0..inputs.len()).collect()
                     } else {
                         parsed.fallback_indices
@@ -862,17 +852,16 @@ pub fn process(
                             .map(|(_, text)| text.clone())
                             .collect::<Vec<_>>();
                         for text in matching_outputs {
+                            let normalized=ordinary_stage::normalize_response_punctuation(&text);
+                            if ordinary_stage::parse_output(&input,&normalized).is_none() {
+                                if !fallback_indices.contains(&pos) {fallback_indices.push(pos);}
+                                continue;
+                            }
                             outputs.push(Output {
-                                job: job.clone(),
-                                input: input.clone(),
-                                text,
-                                fallback: false,
-                                fallback_prompt: None,
-                                tracker_kind,
-                                tracker_group,
-                                tracker_index,
+                                job:job.clone(),input:input.clone(),text,fallback:false,fallback_prompt:None,
+                                tracker_kind,tracker_group,tracker_index,
                             });
-                            progress.report(1, None).map_err(|e| e.into_python())?;
+                            progress.report(1,None).map_err(|e|e.into_python())?;
                         }
                         let fallback_times = fallback_indices
                             .iter()
@@ -928,55 +917,33 @@ pub fn process(
                             let fallback_prompt = prompt.clone();
                             let indices = (tracker_kind, tracker_group, tracker_index);
                             b_tasks.spawn(async move {
-                                let response = pool
-                                    .request(
-                                        "llm_translate",
-                                        job_id,
-                                        args,
-                                        Some(kwargs),
-                                        1_048_576 - fallback_token_count as i64,
-                                        move || !flag.is_cancelled(),
-                                    )
-                                    .await;
-                                match response {
-                                    Ok(Some(value)) => {
-                                        let text = Python::attach(|py| {
-                                            value.bind(py).extract::<String>().map_err(|_| {
-                                                PyTypeError::new_err(
-                                                    "fallback llm_translate response must be a string",
-                                                )
-                                            })
-                                        })?;
-                                        p.report(1, None).map_err(|e| e.into_python())?;
-                                        Ok(PoolBOutcome::Done(Some(Output {
-                                            job: job_for_task,
-                                            input: input_for_task,
-                                            text,
-                                            fallback: true,
-                                            fallback_prompt: Some(fallback_prompt),
-                                            tracker_kind: indices.0,
-                                            tracker_group: indices.1,
-                                            tracker_index: indices.2,
-                                        })))
+                                let request_flag=flag.clone();
+                                let response=pool.request("llm_translate",job_id.clone(),args,Some(kwargs),
+                                    1_048_576-fallback_token_count as i64, move||!request_flag.is_cancelled()).await;
+                                let mut response=response;
+                                for attempt in 0..2 {
+                                    let value=match response {
+                                        Ok(Some(value))=>value,
+                                        Ok(None)=>return Ok(PoolBOutcome::Done(None)),
+                                        Err(crate::callbacks::CallbackError::Python(error))=>return Err(error),
+                                        Err(crate::callbacks::CallbackError::Bridge(error))=>return Err(py_error(error)),
+                                    };
+                                    let text=Python::attach(|py|value.bind(py).extract::<String>())?;
+                                    if ordinary_stage::parse_output(&input_for_task,&ordinary_stage::normalize_response_punctuation(&text)).is_some() {
+                                        p.report(1,None).map_err(|e|e.into_python())?;
+                                        return Ok(PoolBOutcome::Done(Some(Output {
+                                            job:job_for_task,input:input_for_task,text,fallback:true,
+                                            fallback_prompt:Some(fallback_prompt),tracker_kind:indices.0,
+                                            tracker_group:indices.1,tracker_index:indices.2,
+                                        })));
                                     }
-                                    Ok(None) => Ok(PoolBOutcome::Done(None)),
-                                    Err(crate::callbacks::CallbackError::Python(err)) => {
-                                        babeldoc_ir::known_wrong!(
-                                            id = "H1-pool-b-silent",
-                                            stage = "Translation",
-                                            summary = "Catches fallback pool_b Python translator exceptions into TranslatorError passthrough without adding a ContentFilterHint or failing the stage",
-                                            stage2_note = "Surface pool_b TranslatorError outcomes to callers/readers instead of silent source passthrough in M4",
-                                        );
-                                        Ok(PoolBOutcome::PythonError {
-                                            page: job_for_task.page,
-                                            paragraph: job_for_task.paragraph,
-                                            message: err.to_string(),
-                                        })
-                                    }
-                                    Err(crate::callbacks::CallbackError::Bridge(error)) => {
-                                        Err(py_error(error))
-                                    }
+                                    if attempt==1 {return Err(ordinary::translation_structure_error(job_for_task.page,job_for_task.paragraph));}
+                                    let(args,kwargs)=Python::attach(|py|ordinary::translation_request_args(py,&fallback_prompt,fallback_token_count,false,true))?;
+                                    let retry_flag=flag.clone();
+                                    response=pool.request("llm_translate",format!("{job_id}:repair"),args,Some(kwargs),
+                                        1_048_576-fallback_token_count as i64,move||!retry_flag.is_cancelled()).await;
                                 }
+                                unreachable!()
                             });
                         }
                     }
@@ -985,13 +952,6 @@ pub fn process(
                     match joined.map_err(py_error)?? {
                         PoolBOutcome::Done(Some(output)) => outputs.push(output),
                         PoolBOutcome::Done(None) => {}
-                        PoolBOutcome::PythonError {
-                            page,
-                            paragraph,
-                            message,
-                        } => {
-                            pool_b_errors.insert((page, paragraph), message);
-                        }
                     }
                 }
                 Ok::<_, PyErr>((outputs, pool_b_errors))
@@ -1002,8 +962,8 @@ pub fn process(
                     Ok((outputs, pool_b_errors, result_tracking))
                 }
                 Err(error) => {
-                    let _ = progress.end(None);
-                    Err(error)
+                    let report=ProgressError::from(error);let _=progress.end(Some(report.clone()));
+                    Err(report.into_python())
                 }
             }
         })?;
@@ -1024,7 +984,6 @@ pub fn process(
 
     let mut applied_by_id: HashMap<(usize, usize), AppliedLlmParagraph> = HashMap::new();
     for output in outputs {
-        let src_para = &document.pages()[output.job.page].paragraphs()[output.job.paragraph];
         let slot = match output.tracker_kind {
             stage::GroupKind::Page => {
                 &mut result_tracking.page[output.tracker_group].paragraph[output.job.paragraph]
@@ -1038,19 +997,12 @@ pub fn process(
                     [output.tracker_index]
             }
         };
-        let applied = Python::attach(|py| {
-            apply_llm_output(
-                src_para,
-                &output.input,
-                &output.text,
-                output.fallback,
-                output.fallback_prompt,
-                translator_for_regex.bind(py),
-                &hallucination_ids,
-                slot,
-            )
-        })?;
-        applied_by_id.insert((output.job.page, output.job.paragraph), applied);
+        for (page,paragraph,input,text) in ordinary::expanded_job_output(&output.job,&output.input,&output.text)? {
+            let src_para=&document.pages()[page].paragraphs()[paragraph];
+            let applied=Python::attach(|py| apply_llm_output(src_para,&input,&text,output.fallback,
+                output.fallback_prompt.clone(),translator_for_regex.bind(py),&hallucination_ids,slot))?;
+            applied_by_id.insert((page,paragraph),applied);
+        }
     }
 
     let sf_pages = std::mem::take(document.pages_mut());

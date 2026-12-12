@@ -17,7 +17,7 @@ use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 
-const PROMPT_TEMPLATE: &str = "$role_block\n\n## Structure Rules\n1. Keep **the same number of paragraphs as the input**.\n2. Input paragraphs may be **sliced pieces of the same original paragraph**.  \n   → You MUST treat each input paragraph **as an independent, fixed unit**.  \n   → Do NOT merge paragraphs, split paragraphs, or move content between paragraphs.\n3. Inside each paragraph, you may adjust word order for fluency, but:\n   - Do NOT change the meaning.\n   - Do NOT move placeholders, tags, or code outside their paragraph.\n4. Translate ALL human-readable content into $lang_out.\n\n## Do NOT Modify\n- Tags (e.g., <style>, <b>, <code>): keep them exactly the same.  \n  *Translate tag-internal text except code blocks (<code>…</code>)*.\n- Placeholders: `{v1}`, `{name}`, `%s`, `%d`, `[[...]]`, `%%...%%` — keep exactly unchanged.\n- JSON keys or structure.\n\n$glossary_usage_rules_block\n## Output Format\nReturn a JSON array of the same length.  \nFor each item:\n- Keep the same \"id\" and remove other fields like \"input\" and \"layout_label\".\n- Add \"output\" with the translated text only.\n- No extra text, no ```json blocks.\n\n## Style\n- Produce fluent, professional $lang_out.\n- Preserve punctuation unless needed for target language fluency.\n\n### Example\nInput:\n[\n    {\n    \"id\": 0,\n    \"input\": \"{v1}<style id='2'>hello</style>, world!\",\n    \"layout_label\": \"text\"\n    }\n]\nOutput:\n[\n    {\n    \"id\": 0,\n    \"output\": \"{v1}<style id='2'>你好</style>，世界！\"\n    }\n]\n\n$contextual_hints_block\n\n$glossary_tables_block\n\n## Here is the input:\n\n$json_input_str";
+const PROMPT_TEMPLATE: &str = "$role_block\n\n## Structure Rules\n1. Keep **the same number of paragraphs as the input**.\n2. An input pair labeled `cross_column_body:<group>:start` and `cross_column_body:<group>:continuation` represents one original paragraph split at a column boundary. Translate each cross-column start/continuation pair as one continuous sentence. Read both pieces together for meaning and target-language word order, then return one output for each original id in source order. Keep the start output as the opening portion and the continuation output as the following portion, with no omissions or duplicated text. Preserve each piece's formulas and citation markers.\n3. Every paragraph without a cross-column label is an independent, fixed unit. Do NOT merge or split those paragraphs or move content between them.\n4. Within a paragraph or marked pair, you may adjust word order for fluency, but do NOT change the meaning. Keep every formula and citation marker attached to the same clause. Preserve the exact order and spelling of all placeholders and tags. Do not invent any new tags.\n5. Translate ALL human-readable content into $lang_out.\n6. If a paragraph contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n## Do NOT Modify\n- Tags (e.g., <style>, <b>, <code>): keep them exactly the same.  \n  *Translate tag-internal text except code blocks (<code>…</code>)*.\n- Placeholders: `{v1}`, `{name}`, `%s`, `%d`, `[[...]]`, `%%...%%` — keep exactly unchanged.\n- JSON keys or structure.\n\n$glossary_usage_rules_block\n## Output Format\nReturn a JSON array of the same length.  \nFor each item:\n- Keep the same \"id\" and remove other fields like \"input\" and \"layout_label\".\n- Add \"output\" with the translated text only.\n- No extra text, no ```json blocks.\n\n## Style\n- Produce fluent, professional $lang_out.\n- Preserve punctuation unless needed for target language fluency.\n\n### Example\nInput:\n[\n    {\n    \"id\": 0,\n    \"input\": \"{v1}<style id='2'>hello</style>, world!\",\n    \"layout_label\": \"text\"\n    }\n]\nOutput:\n[\n    {\n    \"id\": 0,\n    \"output\": \"{v1}<style id='2'>你好</style>，世界！\"\n    }\n]\n\n$contextual_hints_block\n\n$glossary_tables_block\n\n## Here is the input:\n\n$json_input_str";
 
 pub fn render_batch_prompt(
     role_block: &str,
@@ -98,6 +98,7 @@ pub struct ParagraphFacts {
     pub pure_numeric: bool,
     pub placeholder_only: bool,
     pub invisible_metadata: bool,
+    pub box_x: Option<f64>,
     pub box_y2: Option<f64>,
     pub title: bool,
 }
@@ -125,10 +126,24 @@ pub struct BatchPlan {
 
 pub fn is_body(label: Option<&str>) -> bool {
     matches!(label, Some("text" | "plain text" | "paragraph_hybrid"))
+        || label.is_some_and(|label| label.starts_with("cross_column_body:"))
+}
+
+fn cross_column_part(label: Option<&str>) -> Option<(usize, &str)> {
+    let suffix = label?.strip_prefix("cross_column_body:")?;
+    let (group, part) = suffix.split_once(':')?;
+    Some((group.parse().ok()?, part))
 }
 
 pub fn is_body_role(role: &ParagraphLayoutRole) -> bool {
     matches!(role, ParagraphLayoutRole::LlmBody)
+}
+
+fn preserve_source_layout(label: Option<&str>) -> bool {
+    matches!(
+        label,
+        Some("abandon" | "header" | "page_header" | "page_header_hybrid" | "footer" | "page_footer")
+    )
 }
 
 pub fn paragraph_facts_from_ir(
@@ -157,6 +172,7 @@ pub fn paragraph_facts_from_ir(
         placeholder_only: is_placeholder_only_paragraph(paragraph),
         invisible_metadata: *paragraph.ocr_state()
             == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip,
+        box_x: paragraph.bounding_box().map(|b| b.x),
         box_y2: paragraph.bounding_box().map(|b| b.y2),
         title,
     }
@@ -182,34 +198,106 @@ pub fn stage_total(pages: &[Vec<ParagraphFacts>]) -> usize {
         .count()
 }
 
-fn eligible(p: &ParagraphFacts, min_text_length: usize, body: bool) -> bool {
+fn eligible(p: &ParagraphFacts, min_text_length: usize, body: bool, author: bool) -> bool {
     !p.invisible_metadata
         && p.debug_id.is_some()
         && p.unicode
             .as_ref()
             .is_some_and(|s| s.chars().count() >= min_text_length)
         && !p.cid
+        && !author
+        && !preserve_source_layout(p.layout_label.as_deref())
         && (!body || is_body(p.layout_label.as_deref()))
+}
+
+fn looks_like_author_list(text: &str) -> bool {
+    let mut without_placeholders = String::with_capacity(text.len());
+    let mut in_placeholder = false;
+    for character in text.chars() {
+        match character {
+            '{' => in_placeholder = true,
+            '}' => in_placeholder = false,
+            _ if !in_placeholder => without_placeholders.push(character),
+            _ => {}
+        }
+    }
+    let names = without_placeholders
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if !(2..=20).contains(&names.len()) || text.chars().count() > 240 {
+        return false;
+    }
+    names.iter().all(|name| {
+        let name = name.trim_end_matches(|character: char| {
+            matches!(character, '*' | '∗' | '†' | '‡' | '0'..='9')
+        });
+        let parts = name.split_whitespace().collect::<Vec<_>>();
+        (2..=4).contains(&parts.len())
+            && parts.iter().all(|part| {
+                part.chars()
+                    .all(|character| character.is_alphabetic() || matches!(character, '-' | '\'' | '.'))
+            })
+    })
+}
+
+fn author_rows(paragraphs: &[ParagraphFacts]) -> std::collections::HashSet<usize> {
+    let Some((title_index, title)) = paragraphs.iter().enumerate().find(|(_, paragraph)| {
+        paragraph.title
+            && paragraph
+                .unicode
+                .as_deref()
+                .is_some_and(|text| text.split_whitespace().count() >= 5)
+    }) else {
+        return std::collections::HashSet::new();
+    };
+    if title.unicode.as_deref().is_none_or(|text| text.chars().count() < 25) {
+        return std::collections::HashSet::new();
+    }
+    let candidate_index = title_index + 1;
+    let Some(candidate) = paragraphs.get(candidate_index) else {
+        return std::collections::HashSet::new();
+    };
+    if !is_body(candidate.layout_label.as_deref())
+        || !candidate
+            .unicode
+            .as_deref()
+            .is_some_and(looks_like_author_list)
+    {
+        return std::collections::HashSet::new();
+    }
+    [candidate_index].into_iter().collect()
 }
 
 /// Produces submissions in source order. `multi_paragraph_id` is assigned at
 /// submission time, before any worker can finish.
 pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Vec<BatchPlan> {
     let mut translated = std::collections::HashSet::<ParagraphId>::new();
+    let authors = pages.iter().map(|page| author_rows(page)).collect::<Vec<_>>();
     let mut batches = Vec::new();
     let mut next_id = 1usize;
     for page in 0..pages.len().saturating_sub(1) {
         let left = pages[page]
             .iter()
             .enumerate()
-            .filter(|(_, p)| eligible(p, min_text_length, true))
+            .filter(|(index, p)| {
+                eligible(p, min_text_length, true, authors[page].contains(index))
+            })
             .map(|(index, _)| ParagraphId { page, index })
             .filter(|id| !translated.contains(id))
             .last();
         let right = pages[page + 1]
             .iter()
             .enumerate()
-            .find(|(_, p)| eligible(p, min_text_length, true))
+            .find(|(index, p)| {
+                eligible(
+                    p,
+                    min_text_length,
+                    true,
+                    authors[page + 1].contains(index),
+                )
+            })
             .map(|(index, _)| ParagraphId {
                 page: page + 1,
                 index,
@@ -241,7 +329,9 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
         let body = values
             .iter()
             .enumerate()
-            .filter(|(_, p)| eligible(p, min_text_length, true))
+            .filter(|(index, p)| {
+                eligible(p, min_text_length, true, authors[page].contains(index))
+            })
             .map(|(index, _)| ParagraphId { page, index })
             .filter(|id| !translated.contains(id))
             .collect::<Vec<_>>();
@@ -251,8 +341,23 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
             if translated.contains(&first) || translated.contains(&second) {
                 continue;
             }
-            let y1 = pages[first.page][first.index].box_y2;
-            let y2 = pages[second.page][second.index].box_y2;
+            let first_facts = &pages[first.page][first.index];
+            let second_facts = &pages[second.page][second.index];
+            let marked_pair = matches!(
+                (
+                    cross_column_part(first_facts.layout_label.as_deref()),
+                    cross_column_part(second_facts.layout_label.as_deref()),
+                ),
+                (Some((first_group, "start")), Some((second_group, "continuation")))
+                    if first_group == second_group
+            );
+            if !marked_pair
+                || !matches!((first_facts.box_x, second_facts.box_x), (Some(left), Some(right)) if right - left > 40.0)
+            {
+                continue;
+            }
+            let y1 = first_facts.box_y2;
+            let y2 = second_facts.box_y2;
             if !matches!((y1, y2), (Some(a), Some(b)) if b - a > 20.0) {
                 continue;
             }
@@ -292,6 +397,11 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 continue;
             }
             if paragraph.cid {
+                continue;
+            }
+            if authors[page].contains(&index)
+                || preserve_source_layout(paragraph.layout_label.as_deref())
+            {
                 continue;
             }
             let text = paragraph.unicode.as_deref().unwrap_or_default();
@@ -492,90 +602,7 @@ impl DocumentTracking {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum CompatKey {
-    Null,
-    Bool(bool),
-    Integer(String),
-    Float(f64),
-    String(String),
-    Nan(usize),
-}
-
-fn compat_key(value: &V, nan_sequence: usize) -> CompatKey {
-    match value {
-        V::Null => CompatKey::Null,
-        V::Bool(value) => CompatKey::Bool(*value),
-        V::Integer(value) => CompatKey::Integer(value.clone()),
-        V::Float(value) if value.is_nan() => CompatKey::Nan(nan_sequence),
-        V::Float(value) => CompatKey::Float(*value),
-        V::String(value) => CompatKey::String(value.clone()),
-        _ => CompatKey::String(format!("container:{nan_sequence}")),
-    }
-}
-
-fn keys_equal(left: &CompatKey, right: &CompatKey) -> bool {
-    fn bool_int(value: bool) -> &'static str {
-        if value { "1" } else { "0" }
-    }
-    fn int_float(integer: &str, float: f64) -> bool {
-        float.is_finite() && float.fract() == 0.0 && format!("{float:.0}") == integer
-    }
-    match (left, right) {
-        (CompatKey::Null, CompatKey::Null) => true,
-        (CompatKey::Bool(a), CompatKey::Bool(b)) => a == b,
-        (CompatKey::Integer(a), CompatKey::Integer(b)) => a == b,
-        (CompatKey::Float(a), CompatKey::Float(b)) => a == b,
-        (CompatKey::Bool(a), CompatKey::Integer(b))
-        | (CompatKey::Integer(b), CompatKey::Bool(a)) => bool_int(*a) == b,
-        (CompatKey::Bool(a), CompatKey::Float(b)) | (CompatKey::Float(b), CompatKey::Bool(a)) => {
-            int_float(bool_int(*a), *b)
-        }
-        (CompatKey::Integer(a), CompatKey::Float(b))
-        | (CompatKey::Float(b), CompatKey::Integer(a)) => int_float(a, *b),
-        (CompatKey::String(a), CompatKey::String(b)) => a == b,
-        (CompatKey::Nan(a), CompatKey::Nan(b)) => a == b,
-        _ => false,
-    }
-}
-
-fn python_int(value: &V) -> Result<i64, String> {
-    match value {
-        V::Integer(value) => value.parse().map_err(|_| "int too large".into()),
-        V::Bool(value) => Ok(i64::from(*value)),
-        V::Float(value) if value.is_finite() => Ok(*value as i64),
-        V::String(value) => value
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| format!("invalid literal for int() with base 10: '{value}'")),
-        _ => Err(format!(
-            "int() argument must be a string, a bytes-like object or a real number, not {}",
-            type_name(value)
-        )),
-    }
-}
-
-fn type_name(value: &V) -> &'static str {
-    match value {
-        V::Null => "NoneType",
-        V::Bool(_) => "bool",
-        V::Integer(_) => "int",
-        V::Float(_) => "float",
-        V::String(_) => "str",
-        V::Array(_) => "list",
-        V::Object(_) => "dict",
-    }
-}
-
-fn output_text(value: &V) -> Option<String> {
-    match value {
-        V::String(value) => Some(value.clone()),
-        _ => None,
-    }
-}
-
-/// Mirrors the dict-comprehension followed by the per-result try/except/finally
-/// structure. The caller applies the returned texts and queues fallback jobs.
+/// Validate the complete ID mapping before accepting any paragraph from a batch.
 pub fn interpret_response(
     response: &str,
     inputs: &[String],
@@ -621,8 +648,8 @@ pub fn interpret_response(
             };
         }
     };
-    let mut results = Vec::<(CompatKey, V)>::new();
-    let mut nan_sequence = 0usize;
+    let mut results = Vec::with_capacity(inputs.len());
+    let mut seen = vec![false; inputs.len()];
     for item in values {
         let V::Object(fields) = item else {
             return InterpretResult {
@@ -635,7 +662,10 @@ pub fn interpret_response(
                 error: Some("list indices must be integers or slices, not str".into()),
             };
         };
-        let Some((_, id)) = fields.iter().rfind(|(key, _)| key == "id") else {
+        let index = fields.iter().find(|(key, _)| key == "id").and_then(|(_, id)| {
+            if let V::Integer(raw) = id { raw.parse::<usize>().ok() } else { None }
+        });
+        let Some(index) = index.filter(|&id| id < inputs.len()) else {
             return InterpretResult {
                 items: vec![],
                 fallback_indices: (0..inputs.len()).collect(),
@@ -643,33 +673,22 @@ pub fn interpret_response(
                 processed: 0,
                 ok_count: 0,
                 fallback_count: 0,
-                error: Some("'id'".into()),
+                error: Some("Invalid translation paragraph ID".into()),
             };
         };
-        let output = fields
-            .iter()
-            .rfind(|(key, _)| key == "output")
-            .map(|(_, v)| v)
-            .or_else(|| {
-                fields
-                    .iter()
-                    .rfind(|(key, _)| key == "input")
-                    .map(|(_, v)| v)
-            })
-            .cloned()
-            .unwrap_or(V::Null);
-        let key = compat_key(id, nan_sequence);
-        if matches!(key, CompatKey::Nan(_)) {
-            nan_sequence += 1;
+        if std::mem::replace(&mut seen[index], true) {
+            return InterpretResult {
+                items: vec![],
+                fallback_indices: (0..inputs.len()).collect(),
+                fallback_errors: vec![],
+                processed: 0,
+                ok_count: 0,
+                fallback_count: 0,
+                error: Some("Duplicate translation paragraph ID".into()),
+            };
         }
-        if let Some(existing) = results
-            .iter_mut()
-            .find(|(candidate, _)| keys_equal(candidate, &key))
-        {
-            existing.1 = output;
-        } else {
-            results.push((key, output));
-        }
+        let output = fields.into_iter().rfind(|(key, _)| key == "output").map(|(_, v)| v);
+        results.push((index, output));
     }
     if results.len() != inputs.len() {
         return InterpretResult {
@@ -692,64 +711,25 @@ pub fn interpret_response(
     let mut processed = 0;
     let mut ok_count = 0;
     let mut fallback_count = 0;
-    for (key, output) in results {
-        let raw = key_to_value(&key);
+    for (index, output) in results {
         processed += 1;
-        let id = match python_int(&raw) {
-            Ok(id) => id,
-            Err(error) => {
-                fallback_count += 1;
-                return InterpretResult {
-                    items: vec![],
-                    fallback_indices: (0..inputs.len()).collect(),
-                    fallback_errors: vec![],
-                    processed,
-                    ok_count,
-                    fallback_count,
-                    error: Some(match raw {
-                        V::String(_) => "list indices must be integers or slices, not str".into(),
-                        V::Float(_) => "list indices must be integers or slices, not float".into(),
-                        V::Null => "list indices must be integers or slices, not NoneType".into(),
-                        V::Object(_) => "list indices must be integers or slices, not dict".into(),
-                        V::Array(_) => "list indices must be integers or slices, not list".into(),
-                        _ => error,
-                    }),
-                };
-            }
-        };
-        if id >= inputs.len() as i64 || id < -(inputs.len() as i64) {
-            return InterpretResult {
-                items: vec![],
-                fallback_indices: (0..inputs.len()).collect(),
-                fallback_errors: vec![],
-                processed,
-                ok_count,
-                fallback_count: fallback_count + 1,
-                error: Some("list index out of range".into()),
-            };
-        }
-        babeldoc_ir::known_wrong!(
-            id = "H8",
-            stage = "Translation",
-            summary = "Applies Python negative index aliasing (inputs.len() + id) on LLM batch response IDs, allowing id=0 and id=-N to overwrite the same paragraph while leaving another untranslated",
-            stage2_note = "Reject negative/duplicate/out-of-order response IDs explicitly in M4",
-        );
-        let index = if id < 0 { inputs.len() as i64 + id } else { id } as usize;
-        if output_text(&output).is_none() {
+        let Some(V::String(translated)) = output else {
             fallback_count += 1;
             fallback_indices.push(index);
             continue;
-        }
-        let translated = output_text(&output).unwrap();
+        };
         let translated = collapse_punctuation(&translated);
         let source = collapse_punctuation(&inputs[index]);
         let in_tokens = count_tokens(&source);
         let out_tokens = count_tokens(&translated);
-        let same_as_input = !disable_same_text_fallback && source == translated && in_tokens > 10;
-        let too_long_or_short = in_tokens == 0
-            || !(0.3 < out_tokens as f64 / in_tokens as f64
-                && (out_tokens as f64 / in_tokens as f64) < 3.0);
-        let edit_distance = if !disable_same_text_fallback
+        let same_as_input = !disable_same_text_fallback && source.trim() == translated.trim();
+        let reference = inputs[index].starts_with("<ref-part-0>");
+        let too_long_or_short = translated.trim().is_empty() || !reference
+            && (in_tokens == 0
+                || !(0.3 < out_tokens as f64 / in_tokens as f64
+                    && (out_tokens as f64 / in_tokens as f64) < 3.0));
+        let edit_distance = if !reference
+            && !disable_same_text_fallback
             && !same_as_input
             && !too_long_or_short
             && in_tokens > 20
@@ -809,17 +789,6 @@ fn python_json_error(response: &str, parser_error: &str) -> String {
     parser_error.to_owned()
 }
 
-fn key_to_value(key: &CompatKey) -> V {
-    match key {
-        CompatKey::Null => V::Null,
-        CompatKey::Bool(value) => V::Bool(*value),
-        CompatKey::Integer(value) => V::Integer(value.clone()),
-        CompatKey::Float(value) => V::Float(*value),
-        CompatKey::String(value) => V::String(value.clone()),
-        CompatKey::Nan(_) => V::Float(f64::NAN),
-    }
-}
-
 fn truthy(value: &V) -> bool {
     match value {
         V::Null => false,
@@ -853,5 +822,53 @@ fn collapse_punctuation(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod cross_column_tests {
+    use super::*;
+
+    fn paragraph(index: usize, label: &str, text: &str, x: f64, y2: f64) -> ParagraphFacts {
+        ParagraphFacts {
+            debug_id: Some(format!("{index:05}")),
+            unicode: Some(text.to_owned()),
+            layout_label: Some(label.to_owned()),
+            box_x: Some(x),
+            box_y2: Some(y2),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plans_one_batch_for_the_marked_left_to_right_continuation() {
+        let pages = vec![vec![
+            paragraph(1, "cross_column_body:0:start", "unfinished phrase at a certain", 37., 155.),
+            paragraph(2, "footnote", "corresponding authors", 40., 70.),
+            paragraph(3, "cross_column_body:0:continuation", "wavelength and the continued body text", 306., 408.),
+        ]];
+
+        let batches = plan_batches(&pages, 8);
+
+        let cross_column = batches
+            .iter()
+            .find(|batch| batch.kind == GroupKind::CrossColumn)
+            .expect("the marked continuation should share one translation request");
+        assert_eq!(cross_column.paragraphs, [
+            ParagraphId { page: 0, index: 0 },
+            ParagraphId { page: 0, index: 2 },
+        ]);
+    }
+
+    #[test]
+    fn does_not_infer_a_cross_column_batch_from_vertical_gap_alone() {
+        let pages = vec![vec![
+            paragraph(1, "plain text", "a paragraph that ends normally.", 37., 155.),
+            paragraph(2, "plain text", "another paragraph in a different region.", 306., 408.),
+        ]];
+
+        let batches = plan_batches(&pages, 8);
+
+        assert!(batches.iter().all(|batch| batch.kind != GroupKind::CrossColumn));
+    }
 }
 

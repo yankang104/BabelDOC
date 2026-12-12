@@ -4,7 +4,7 @@ use super::tree_metrics::*;
 use crate::shared::formula_helper as fh;
 use crate::shared::layout_helper::{
     self as lh, CharacterLike, LEFT_BRACKET, LayoutIndex, RIGHT_BRACKET, calculate_iou_for_boxes,
-    is_bullet_point, is_same_graphic_state, is_same_style,
+    flat_curve_overlaps_box, is_bullet_point, is_same_graphic_state, is_same_style,
 };
 use crate::{StageContext, StageError};
 use babeldoc_ir::{
@@ -27,6 +27,25 @@ static COMMA_FORMULA_REMOVE_PATTERN: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[0-9\[\],\s]").expect("literal formula cleanup regex"));
 static TRANSLATABLE_FORMULA_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[0-9, .]+$").expect("literal translatable formula regex")
+});
+static INLINE_PROTECTED_RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let decimal = r"[+−±-]?\d+(?:\s*\.\s*\d+)?";
+    let power = r"10\s*(?:\^?\s*[−+-]\s*\d+|\^\s*\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)";
+    let product = format!(r"{decimal}\s*×(?:\s*(?:{power}|{decimal}))?");
+    let bounded = r"(?i:(?:\b(?:min|max)\s*)?)[|∣]\s*[\p{L}\p{N}_]+(?:\s+[\p{L}\p{N}_]+)*\s*[|∣]";
+    let relation = format!(r"{bounded}(?:\s*[=≈≤≥]\s*(?:{product}|{power}|{decimal}))?");
+    regex::Regex::new(&format!(
+        r"{relation}|{product}|\b{power}",
+    ))
+    .expect("protected inline formula runs")
+});
+static INLINE_ARGUMENTS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let value = r"[+−±-]?\s*(?:\p{L}[\p{N}_]*|\d+(?:\s*\.\s*\d+)?)";
+    let expression = format!(r"{value}(?:\s*[-+−±×*/=<>≤≥≈]\s*{value})*");
+    regex::Regex::new(&format!(
+        r"^\s*\(\s*{expression}(?:\s*[,;]\s*{expression})*\s*\)"
+    ))
+    .expect("inline formula arguments")
 });
 
 fn failed(e: impl std::fmt::Display) -> StageError {
@@ -53,6 +72,62 @@ fn extend_unique_reasons(
 ) {
     for &r in other {
         push_unique_reason(target, r);
+    }
+}
+
+fn extend_inline_protection(
+    characters: &[ParagraphFinderCharacter],
+    is_formula: &mut [bool],
+    is_corner_mark: &[bool],
+    styles: &StylePool,
+) {
+    let mut text = String::new();
+    let mut offsets = Vec::with_capacity(characters.len() + 1);
+    for character in characters {
+        offsets.push(text.len());
+        text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
+    }
+    offsets.push(text.len());
+    for run in INLINE_PROTECTED_RUN.find_iter(&text) {
+        let start = offsets.partition_point(|offset| *offset < run.start());
+        let end = offsets.partition_point(|offset| *offset < run.end());
+        is_formula[start..end].fill(true);
+    }
+    let alphanumeric = |index: usize| {
+        characters[index]
+            .char_unicode_cow()
+            .as_deref()
+            .is_some_and(|value| value.ends_with(char::is_alphanumeric))
+    };
+    for index in 1..characters.len() {
+        let base = &characters[index - 1];
+        let single_letter = base.char_unicode_cow().as_deref().is_some_and(|value| {
+            let mut chars = value.chars();
+            chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+        });
+        if !is_corner_mark[index]
+            || is_corner_mark[index - 1]
+            || !single_letter
+            || (index >= 2 && alphanumeric(index - 2) && !is_formula[index - 2])
+        {
+            continue;
+        }
+        is_formula[index - 1] = true;
+        let size = styles
+            .get(*base.style())
+            .font_size
+            .unwrap_or_default();
+        let displaced = (base.bounding_box().y - characters[index].bounding_box().y).abs()
+            > size * 0.08;
+        if !displaced {
+            continue;
+        }
+        let script_end =
+            index + is_corner_mark[index..].iter().take_while(|&&script| script).count();
+        if let Some(args) = INLINE_ARGUMENTS.find(&text[offsets[script_end]..]) {
+            let end = offsets.partition_point(|start| *start < offsets[script_end] + args.end());
+            is_formula[index - 1..end].fill(true);
+        }
     }
 }
 
@@ -191,6 +266,13 @@ fn classify_characters_in_composition(
         corner_mark_flags.push(is_corner_mark);
         char_reasons.push(reasons);
     }
+
+    extend_inline_protection(
+        characters,
+        &mut is_formula_tags,
+        &corner_mark_flags,
+        styles,
+    );
 
     Ok((
         is_formula_tags
@@ -598,38 +680,28 @@ fn merge_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
         }
         loop {
             let len = p.compositions.len();
-            let mut layout_cache: Vec<Option<BTreeSet<u32>>> = vec![None; len];
             let mut merged = None;
-            'outer: for i in 0..len {
+            for i in 0..len.saturating_sub(1) {
                 let LocalComposition::Formula(a) = &p.compositions[i] else {
                     continue;
                 };
-                for j in i + 1..len {
-                    let LocalComposition::Formula(b) = &p.compositions[j] else {
-                        continue;
-                    };
-                    let aa = &a.bounding_box;
-                    let bb = &b.bounding_box;
-                    if layout_cache[i].is_none() {
-                        layout_cache[i] = Some(layout_ids(&a.characters));
-                    }
-                    if layout_cache[j].is_none() {
-                        layout_cache[j] = Some(layout_ids(&b.characters));
-                    }
-                    let ai = layout_cache[i].as_ref().unwrap();
-                    let bi = layout_cache[j].as_ref().unwrap();
-                    if a.line_id == b.line_id
-                        && ((j == i + 1
-                            && ((is_x_axis_contained(aa, bb) && has_y_intersection(aa, bb))
-                                || (is_x_axis_adjacent(aa, bb, 2.)
-                                    && calculate_y_iou(aa, bb) > 0.5)))
-                            || (ai.len() == 1 && bi.len() == 1 && ai == bi)
-                            || lh::calculate_iou_for_boxes(aa, bb)? > 0.8
-                            || lh::calculate_iou_for_boxes(bb, aa)? > 0.8)
-                    {
-                        merged = Some((i, j));
-                        break 'outer;
-                    }
+                let LocalComposition::Formula(b) = &p.compositions[i + 1] else {
+                    continue;
+                };
+                let (aa, bb) = (&a.bounding_box, &b.bounding_box);
+                if a.line_id != b.line_id {
+                    continue;
+                }
+                let ai = layout_ids(&a.characters);
+                let bi = layout_ids(&b.characters);
+                if (is_x_axis_contained(aa, bb) && has_y_intersection(aa, bb))
+                    || (is_x_axis_adjacent(aa, bb, 2.) && calculate_y_iou(aa, bb) > 0.5)
+                    || (ai.len() == 1 && ai == bi)
+                    || lh::calculate_iou_for_boxes(aa, bb)? > 0.8
+                    || lh::calculate_iou_for_boxes(bb, aa)? > 0.8
+                {
+                    merged = Some((i, i + 1));
+                    break;
                 }
             }
             let Some((i, j)) = merged else {
@@ -677,10 +749,11 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
         }
         let len = p.compositions.len();
         for i in 0..len {
-            let fb = match &p.compositions[i] {
-                LocalComposition::Formula(f) => f.bounding_box,
+            let (fb, is_corner_mark) = match &p.compositions[i] {
+                LocalComposition::Formula(f) => (f.bounding_box, f.is_corner_mark),
                 _ => continue,
             };
+            let (fx, fy, fx2) = (fb.x, fb.y, fb.x2);
             let mut left = None;
             let mut right = None;
             for (side, previous) in [
@@ -698,7 +771,12 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                             }
                             let b = ch.bounding_box();
                             let iou = lh::calculate_y_true_iou_for_boxes(&fb, b)?;
-                            if iou > 0.6 {
+                            let gap = if side { fx - b.x2 } else { b.x - fx2 };
+                            let height = b.y2 - b.y;
+                            let nearby_script = is_corner_mark
+                                && gap.abs() <= height
+                                && (fy - b.y).abs() <= height;
+                            if iou > 0.6 || nearby_script {
                                 let value = Some(((b.x, b.y, b.x2, b.y2), iou));
                                 if side {
                                     left = value;
@@ -711,7 +789,9 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                     }
                 }
             }
-            if let (Some((_, li)), Some((_, ri))) = (left, right) {
+            if !is_corner_mark
+                && let (Some((_, li)), Some((_, ri))) = (left, right)
+            {
                 if li < ri {
                     left = None;
                 } else if ri < li {
@@ -735,6 +815,35 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
     Ok(())
 }
 
+fn linked_numeric_reference(characters: &[ParagraphFinderCharacter]) -> bool {
+    let Some(anchor) = characters.first().and_then(|ch| *ch.link_anchor_id()) else {
+        return false;
+    };
+    let text = characters
+        .iter()
+        .map(|character| character.char_unicode_cow().unwrap_or_default().into_owned())
+        .collect::<String>();
+    characters
+        .iter()
+        .all(|character| *character.link_anchor_id() == Some(anchor))
+        && text.chars().any(|ch| ch.is_ascii_digit())
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch.is_whitespace() || "[]()–—-.,;".contains(ch))
+}
+
+fn linked_numeric_source(character: &StylesAndFormulasCharacter) -> bool {
+    let Some(anchor) = *character.link_anchor_id() else {
+        return false;
+    };
+    let text = character.char_unicode_cow().unwrap_or_default();
+    !text.is_empty()
+        && *character.link_anchor_id() == Some(anchor)
+        && text.chars().all(|ch| {
+            ch.is_ascii_digit() || ch.is_whitespace() || "[]()–—-.,;".contains(ch)
+        })
+}
+
 fn translatable(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
@@ -746,6 +855,7 @@ fn translatable(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
             match comp {
                 LocalComposition::Formula(f) => {
                     if !f.is_corner_mark
+                        && !linked_numeric_reference(&f.characters)
                         && !formula_layout(&f.characters)
                         && f.y_offset <= 0.1
                         && TRANSLATABLE_FORMULA_PATTERN.is_match(&formula_text(&f.characters)?)
@@ -781,6 +891,10 @@ fn update_all(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
         }
     }
     Ok(())
+}
+
+fn flat_curve_overlaps_composition(curve_box: &BoundingBox, composition: &BoundingBox) -> bool {
+    flat_curve_overlaps_box(curve_box, composition)
 }
 
 fn assign_elements(
@@ -907,9 +1021,10 @@ fn remove_lines(
         let b = *curve.bounding_box();
         let protected =
             lh::is_curve_in_figure_table_layout_with_threshold(Some(&b), &index, &map, protection)?;
-        let overlaps = boxes
-            .iter()
-            .any(|pb| lh::calculate_iou_for_boxes(&b, pb).unwrap_or(0.0) > threshold);
+        let overlaps = boxes.iter().any(|pb| {
+            lh::calculate_iou_for_boxes(&b, pb).unwrap_or(0.0) > threshold
+                || flat_curve_overlaps_composition(&b, pb)
+        });
         if protected || !overlaps {
             out.push(curve);
         } else {
@@ -1059,6 +1174,7 @@ fn mode_option_string<T: std::borrow::Borrow<Option<String>>>(
 fn style_group(
     cs: Vec<StylesAndFormulasCharacter>,
     style: StyleId,
+    literal_reference: bool,
 ) -> Result<StylesAndFormulasParagraphContent, StageError> {
     let boxes = cs
         .iter()
@@ -1066,7 +1182,7 @@ fn style_group(
         .collect::<Result<Vec<_>, _>>()?;
     let b = union_boxes(&boxes)?;
     Ok(StylesAndFormulasParagraphContent::StyledSourceText {
-        value: StylesAndFormulasStyledSourceText::new(b, style, cs),
+        value: StylesAndFormulasStyledSourceText::new(literal_reference, b, style, cs),
     })
 }
 
@@ -1125,10 +1241,17 @@ fn run_styles(
         };
         page.paragraphs_mut()[p_idx].set_style(base_id);
 
+        let in_bibliography = matches!(
+            page.paragraphs()[p_idx].origin(),
+            ParagraphOrigin::DocumentText { raw_layout_label, .. }
+                if lh::reference_entry_label(Some(raw_layout_label)).is_some()
+        );
         let existing = std::mem::take(page.paragraphs_mut()[p_idx].content_mut());
         let mut out = Vec::new();
         let mut current = Vec::new();
         let mut current_style: Option<StyleId> = None;
+        let mut current_literal = false;
+        let mut current_link = None;
         for comp in existing {
             match comp {
                 StylesAndFormulasParagraphContent::Formula { id } => {
@@ -1136,39 +1259,60 @@ fn run_styles(
                         out.push(style_group(
                             std::mem::take(&mut current),
                             current_style.unwrap(),
+                            current_literal,
                         )?);
                     }
+                    current_style = None;
+                    current_link = None;
+                    current_literal = false;
                     out.push(StylesAndFormulasParagraphContent::Formula { id });
                 }
                 StylesAndFormulasParagraphContent::StyledSourceText { value } => {
                     for ch in value.characters().iter().cloned() {
                         let style = *ch.style();
-                        if match current_style {
-                            Some(s) => !is_same_style(
-                                Some(page.styles().get(style)),
-                                Some(page.styles().get(s)),
-                                graphic_states,
-                                graphic_ops,
-                            )?,
-                            None => false,
-                        } {
-                            if !current.is_empty() {
+                        let anchor = ch.link_anchor_id().filter(|id| *id > 0);
+                        // A bibliography hyperlink often covers the entire title, including
+                        // its hyphens. Entry metadata is protected when fragments are joined.
+                        let literal = !(in_bibliography && anchor.is_some())
+                            && linked_numeric_source(&ch);
+                        let link = if !in_bibliography {
+                            None
+                        } else if anchor.is_none()
+                            && ch.char_unicode_cow().is_some_and(|text| text.trim().is_empty())
+                        {
+                            current_link
+                        } else {
+                            anchor
+                        };
+                        if let Some(previous_style) = current_style {
+                            if literal != current_literal
+                                || link != current_link
+                                || !is_same_style(
+                                    Some(page.styles().get(style)),
+                                    Some(page.styles().get(previous_style)),
+                                    graphic_states,
+                                    graphic_ops,
+                                )?
+                            {
                                 out.push(style_group(
                                     std::mem::take(&mut current),
-                                    current_style.unwrap(),
+                                    previous_style,
+                                    current_literal,
                                 )?);
+                                current_style = Some(style);
                             }
-                            current_style = Some(style);
-                        } else if current_style.is_none() {
+                        } else {
                             current_style = Some(style);
                         }
+                        current_literal = literal;
+                        current_link = link;
                         current.push(ch);
                     }
                 }
             }
         }
         if !current.is_empty() {
-            out.push(style_group(current, current_style.unwrap())?);
+            out.push(style_group(current, current_style.unwrap(), current_literal)?);
         }
         page.paragraphs_mut()[p_idx].set_content(out);
     }
@@ -1288,11 +1432,31 @@ pub fn process(
                         bounding_box,
                         characters,
                     } => {
+                        let text = characters
+                            .iter()
+                            .map(|character| {
+                                character.char_unicode_cow().unwrap_or_default().into_owned()
+                            })
+                            .collect::<String>();
+                        let literal_reference = characters
+                            .first()
+                            .and_then(|character| *character.link_anchor_id())
+                            .is_some_and(|anchor| {
+                                characters.iter().all(|character| {
+                                    *character.link_anchor_id() == Some(anchor)
+                                }) && text.chars().any(|character| character.is_ascii_digit())
+                                    && text.chars().all(|character| {
+                                        character.is_ascii_digit()
+                                            || character.is_whitespace()
+                                            || "[]()–—-.,;".contains(character)
+                                    })
+                            });
                         let placeholder_style =
                             characters.first().map(|c| *c.style()).unwrap_or(StyleId(0));
                         let sf_chars = characters.into_iter().map(to_sf_character).collect();
                         content.push(StylesAndFormulasParagraphContent::StyledSourceText {
                             value: StylesAndFormulasStyledSourceText::new(
+                                literal_reference,
                                 bounding_box,
                                 placeholder_style,
                                 sf_chars,
@@ -1350,5 +1514,140 @@ pub fn process(
 
     document.set_graphic_states(graphic_states);
     Ok(document.into_styles_and_formulas(sf_pages))
+}
+
+#[cfg(test)]
+mod layout_regression_tests {
+    use babeldoc_ir::{
+        BoundingBox, CharacterStyle, GraphicStateId, ParagraphFinderCharacter,
+        ParagraphFinderCharacterPayload, RenderOrder, RenderScope, SourceRenderMode,
+        SourceVisibilitySignals, StylePool, UnicodeDecodeStatus,
+    };
+    use super::{
+        extend_inline_protection, flat_curve_formula_score, flat_curve_overlaps_composition,
+    };
+
+    #[test]
+    fn zero_height_fraction_bar_is_matched_to_its_formula() {
+        let formula = BoundingBox {
+            x: 10.0,
+            y: 8.0,
+            x2: 30.0,
+            y2: 34.0,
+        };
+        let fraction_bar = BoundingBox {
+            x: 11.0,
+            y: 20.0,
+            x2: 29.0,
+            y2: 20.0,
+        };
+        assert!(flat_curve_formula_score(&fraction_bar, &formula).is_some());
+    }
+
+    #[test]
+    fn zero_height_rules_only_overlap_nearby_text_compositions() {
+        let composition = BoundingBox {
+            x: 10.0,
+            y: 10.0,
+            x2: 30.0,
+            y2: 20.0,
+        };
+        let underline = BoundingBox {
+            x: 10.5,
+            y: 9.5,
+            x2: 29.0,
+            y2: 9.5,
+        };
+        let distant_rule = BoundingBox {
+            x: 10.5,
+            y: 30.0,
+            x2: 29.0,
+            y2: 30.0,
+        };
+        let oversized_rule = BoundingBox {
+            x: 0.0,
+            y: 9.5,
+            x2: 40.0,
+            y2: 9.5,
+        };
+        assert!(flat_curve_overlaps_composition(&underline, &composition));
+        assert!(!flat_curve_overlaps_composition(
+            &distant_rule,
+            &composition
+        ));
+        assert!(!flat_curve_overlaps_composition(
+            &oversized_rule,
+            &composition
+        ));
+    }
+
+    #[test]
+    fn inline_quantity_is_protected_without_marking_neighboring_prose() {
+        let text = "Plain 10 × 10⁻³ scale";
+        let mut styles = StylePool::new();
+        let style = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0),
+            font_key: Some("CMR10".to_owned()),
+            font_size: Some(10.0),
+        });
+        let characters = text
+            .chars()
+            .enumerate()
+            .map(|(index, character)| {
+                let bounds = BoundingBox {
+                    x: index as f64,
+                    y: 0.0,
+                    x2: index as f64 + 1.0,
+                    y2: 10.0,
+                };
+                ParagraphFinderCharacter::new(
+                    None,
+                    None,
+                    style,
+                    bounds,
+                    RenderOrder::Original {
+                        order: index as i64,
+                        sub: 0,
+                    },
+                    1.0,
+                    false,
+                    None,
+                    false,
+                    None,
+                    ParagraphFinderCharacterPayload::SourceGlyph {
+                        cid: index as i64,
+                        decode: UnicodeDecodeStatus::Decoded {
+                            text: character.to_string(),
+                        },
+                        visual_bbox: bounds,
+                        scope: RenderScope::PageMainStream,
+                        render_mode: SourceRenderMode::Fill,
+                        visibility: SourceVisibilitySignals {
+                            ca_zero: false,
+                            white_text: false,
+                            clipped: false,
+                            occluded_by_bg: false,
+                        },
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut is_formula = vec![false; characters.len()];
+        extend_inline_protection(
+            &characters,
+            &mut is_formula,
+            &vec![false; characters.len()],
+            &styles,
+        );
+
+        let protected = text
+            .chars()
+            .enumerate()
+            .filter_map(|(index, character)| is_formula[index].then_some(character))
+            .collect::<String>();
+        assert_eq!(protected, "10 × 10⁻³");
+        assert!(!is_formula[0]);
+        assert!(!is_formula[text.chars().count() - 1]);
+    }
 }
 

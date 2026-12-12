@@ -40,6 +40,7 @@ pub struct AvailableFonts {
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
     pub skip_char: bool,
+    pub track_links: bool,
     pub check_font_exists: bool,
     pub available: Option<AvailableFonts>,
     pub debug: bool,
@@ -92,6 +93,7 @@ pub struct BuildCounts {
 #[derive(Clone, Debug)]
 pub struct PageOutput {
     pub page_number: PageNumber,
+    pub link_boxes: Vec<LinkBox>,
     pub stream: Vec<u8>,
     pub forms: Vec<FormOutput>,
     pub counts: BuildCounts,
@@ -99,11 +101,13 @@ pub struct PageOutput {
     pub used_shadings: BTreeSet<String>,
     pub do_sites: Vec<DoCallSite>,
 }
+pub type LinkBox = (i64, i64, f64, f64, f64, f64);
 
 impl Default for PageOutput {
     fn default() -> Self {
         Self {
             page_number: PageNumber(0),
+            link_boxes: Vec::new(),
             stream: Vec::new(),
             forms: Vec::new(),
             counts: BuildCounts::default(),
@@ -235,6 +239,9 @@ impl CharacterPayloadRef<'_> {
 struct CharacterRef<'a> {
     style: StyleId,
     bounding_box: BoundingBox,
+    link_anchor_id: Option<i64>,
+    link_destination_ids: Vec<i64>,
+    horizontal_aspect: Option<f64>,
     render_order: RenderOrder,
     vertical: bool,
     is_debug_overlay: bool,
@@ -1304,6 +1311,9 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
         characters.push(CharacterRef {
             style: *ch.style(),
             bounding_box: *ch.bounding_box(),
+            link_anchor_id: *ch.link_anchor_id(),
+            link_destination_ids: Vec::new(),
+            horizontal_aspect: *ch.horizontal_aspect(),
             render_order: ch.render_order().clone(),
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
@@ -1409,6 +1419,7 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
     }
 
     for (para_idx, para) in page.paragraphs().iter().enumerate() {
+        let first_character = characters.len();
         let replaced_bg_ocr = is_replaced_background_ocr(para);
         let fg_override = (replaced_bg_ocr && para_white_fg[para_idx]).then_some("0 Tr 1 g 1 G");
         let formula_override = if replaced_bg_ocr {
@@ -1426,6 +1437,9 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                     characters.push(CharacterRef {
                         style: *value.style(),
                         bounding_box: *value.bounding_box(),
+                        link_anchor_id: *value.link_anchor_id(),
+                        link_destination_ids: Vec::new(),
+                        horizontal_aspect: *value.horizontal_aspect(),
                         render_order: value.render_order().clone(),
                         vertical: *value.vertical(),
                         is_debug_overlay: *value.is_debug_overlay(),
@@ -1441,6 +1455,9 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                         characters.push(CharacterRef {
                             style: *ch.style(),
                             bounding_box: *ch.bounding_box(),
+                            link_anchor_id: *ch.link_anchor_id(),
+                            link_destination_ids: Vec::new(),
+                            horizontal_aspect: *ch.horizontal_aspect(),
                             render_order: if replaced_bg_ocr {
                                 RenderOrder::OcrForeground { sub: i64::MAX }
                             } else {
@@ -1486,6 +1503,15 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                 }
             }
         }
+        if o.track_links && !para.link_destination_ids().is_empty() {
+            if let Some(character) = characters[first_character..].iter_mut().find(|character| {
+                matches!(character.payload,
+                    CharacterPayloadRef::SourceGlyph { is_newline: false, .. }
+                    | CharacterPayloadRef::RenderedGlyph { is_newline: false, .. })
+            }) {
+                character.link_destination_ids = para.link_destination_ids().clone();
+            }
+        }
     }
     if o.debug {
         for label in page.debug_labels() {
@@ -1493,6 +1519,9 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
                 characters.push(CharacterRef {
                     style: *ch.style(),
                     bounding_box: *ch.bounding_box(),
+                    link_anchor_id: *ch.link_anchor_id(),
+                    link_destination_ids: Vec::new(),
+                    horizontal_aspect: *ch.horizontal_aspect(),
                     render_order: ch.render_order().clone(),
                     vertical: *ch.vertical(),
                     is_debug_overlay: *ch.is_debug_overlay(),
@@ -1557,6 +1586,9 @@ fn scan_render_page<'a>(page: &'a ScanDetectionIrPage) -> RenderPage<'a> {
         .map(|ch| CharacterRef {
             style: *ch.style(),
             bounding_box: *ch.bounding_box(),
+            link_anchor_id: *ch.link_anchor_id(),
+            link_destination_ids: Vec::new(),
+            horizontal_aspect: *ch.horizontal_aspect(),
             render_order: ch.render_order().clone(),
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
@@ -1626,6 +1658,9 @@ fn layout_parser_render_page<'a>(
         .map(|(_, ch)| CharacterRef {
             style: *ch.style(),
             bounding_box: *ch.bounding_box(),
+            link_anchor_id: *ch.link_anchor_id(),
+            link_destination_ids: Vec::new(),
+            horizontal_aspect: *ch.horizontal_aspect(),
             render_order: ch.render_order().clone(),
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
@@ -1690,6 +1725,9 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
         .map(|ch| CharacterRef {
             style: *ch.style(),
             bounding_box: *ch.bounding_box(),
+            link_anchor_id: *ch.link_anchor_id(),
+            link_destination_ids: Vec::new(),
+            horizontal_aspect: *ch.horizontal_aspect(),
             render_order: ch.render_order().clone(),
             vertical: *ch.vertical(),
             is_debug_overlay: *ch.is_debug_overlay(),
@@ -1704,6 +1742,9 @@ fn paragraph_finder_render_page<'a>(page: &'a ParagraphFinderIrPage) -> RenderPa
                 characters.push(CharacterRef {
                     style: *ch.style(),
                     bounding_box: *ch.bounding_box(),
+                    link_anchor_id: *ch.link_anchor_id(),
+                    link_destination_ids: Vec::new(),
+                    horizontal_aspect: *ch.horizontal_aspect(),
                     render_order: ch.render_order().clone(),
                     vertical: *ch.vertical(),
                     is_debug_overlay: *ch.is_debug_overlay(),
@@ -2234,6 +2275,8 @@ fn build_page_output_inner<'a>(
     o: &BuildOptions,
 ) -> Result<PageOutput> {
     let crop = page.cropbox;
+    let mut link_boxes = Vec::new();
+    let mut pending_destinations = Vec::new();
     let mut main = StreamEmitter::default();
     let crop_m = [1., 0., 0., 1., -crop.x, -crop.y];
     if append_matrix_cm(&mut main.stream, &crop_m) {
@@ -2335,19 +2378,24 @@ fn build_page_output_inner<'a>(
             None => &mut main,
         };
         match u.unit {
-            Unit::Character(c) => render_character(
-                pools,
-                &mut gs_cache,
-                styles,
-                &c,
-                &u.scope,
-                emitter,
-                &page_fonts,
-                &scoped,
-                &all_encoding,
-                o,
-                false,
-            )?,
+            Unit::Character(c) => {
+                let drawn = render_character(
+                    pools, &mut gs_cache, styles, &c, &u.scope, emitter,
+                    &page_fonts, &scoped, &all_encoding, o, false,
+                )?;
+                if o.track_links {
+                    pending_destinations.extend(c.link_destination_ids.iter().copied());
+                    if drawn {
+                        let b = c.bounding_box;
+                        if b.x < b.x2 && b.y < b.y2 {
+                            link_boxes.extend(c.link_anchor_id.into_iter()
+                                .chain(pending_destinations.drain(..))
+                                .map(|id| (i64::from(page_number.0), id,
+                                    b.x - crop.x, b.y - crop.y, b.x2 - crop.x, b.y2 - crop.y)));
+                        }
+                    }
+                }
+            }
             Unit::Form(f) => {
                 if let FormPayload::XobjRef {
                     name,
@@ -2401,6 +2449,7 @@ fn build_page_output_inner<'a>(
 
     Ok(PageOutput {
         page_number,
+        link_boxes,
         stream: main.stream,
         forms,
         counts,
@@ -2423,11 +2472,11 @@ fn render_character(
     all: &HashMap<String, i64>,
     o: &BuildOptions,
     debug: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let (id, is_newline, source_render_mode) = match c.payload {
         CharacterPayloadRef::SyntheticSpace | CharacterPayloadRef::_Marker(_) => {
             emitter.flush_pending_tj();
-            return Ok(());
+            return Ok(false);
         }
         CharacterPayloadRef::SourceGlyph {
             cid,
@@ -2441,7 +2490,7 @@ fn render_character(
     };
     if is_newline {
         emitter.flush_pending_tj();
-        return Ok(());
+        return Ok(false);
     }
     let style = styles
         .iter()
@@ -2459,7 +2508,7 @@ fn render_character(
         };
         if !font_id.is_some_and(|f| names.contains(f)) {
             emitter.flush_pending_tj();
-            return Ok(());
+            return Ok(false);
         }
     }
     let encoding = if debug {
@@ -2481,7 +2530,7 @@ fn render_character(
             return Err(WriterError::Invalid("missing debug encoding length".into()));
         }
         emitter.flush_pending_tj();
-        return Ok(());
+        return Ok(false);
     };
     let width = usize::try_from((encoding * 2).max(0))
         .map_err(|_| WriterError::Invalid("encoding width".into()))?;
@@ -2541,8 +2590,12 @@ fn render_character(
     let x = if c.vertical { b.x2 } else { b.x };
     let y = b.y;
     let font_name = font_id.unwrap_or("None");
+    let aspect_matrix;
     let orient = if c.vertical {
         "0 1 -1 0"
+    } else if let Some(aspect) = c.horizontal_aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.) {
+        aspect_matrix = format!("{} 0 0 1", number(aspect, false));
+        &aspect_matrix
     } else {
         "1 0 0 1"
     };
@@ -2556,7 +2609,7 @@ fn render_character(
         append_character_prefix(&mut emitter.stream, font_name, size, orient, x, y);
         append_character_glyph_bytes(&mut emitter.stream, id, width);
         emitter.stream.extend_from_slice(b" Q\n");
-        return Ok(());
+        return Ok(true);
     }
 
     // Only share BT..ET when enabled for production output and no ExtGState is active
@@ -2567,13 +2620,14 @@ fn render_character(
         append_character_prefix(&mut emitter.stream, font_name, size, orient, x, y);
         append_character_glyph_bytes(&mut emitter.stream, id, width);
         emitter.stream.push(b'\n');
-        return Ok(());
+        return Ok(true);
     }
 
     // Multi-glyph Tj is restricted to PageMainStream RenderedGlyph (gid > 0) with a
     // per-page verified newly-embedded CID width array (never FormXobject or SourceGlyph).
     let raw_width = if matches!(scope, RenderScope::PageMainStream)
         && !c.vertical
+        && c.horizontal_aspect.is_none()
         && width == 4
         && (1..=0xFFFF).contains(&id)
         && resolved_font.is_some_and(|f| f.encoding == 2 && f.subtype.as_deref() != Some("Type3"))
@@ -2614,7 +2668,7 @@ fn render_character(
                 {
                     append_hex_id(&mut ptj.hex_bytes, id, 4);
                     ptj.cursor_x += (w_thousandths as f64 / 1000.0) * ptj.size_val;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             formatted_xy = Some((x_bytes, x_val, y_bytes, y_val, size_val, w_thousandths));
@@ -2669,7 +2723,7 @@ fn render_character(
         append_hex_id(&mut emitter.stream, id, width);
         emitter.stream.extend_from_slice(b"> Tj");
     }
-    Ok(())
+    Ok(true)
 }
 
 fn render_rectangle(

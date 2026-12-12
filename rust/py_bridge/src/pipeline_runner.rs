@@ -108,6 +108,7 @@ pub struct PipelineSession {
     pub(crate) state: Option<PipelineSessionState>,
     pub(crate) page_count: usize,
     pub(crate) diagnostics: babeldoc_parser_core::ParserDiagnostics,
+    pub(crate) track_links: bool,
 }
 
 impl PipelineSession {
@@ -115,11 +116,13 @@ impl PipelineSession {
         document: ParserIrDocument,
         page_count: usize,
         diagnostics: babeldoc_parser_core::ParserDiagnostics,
+        track_links: bool,
     ) -> Self {
         Self {
             state: Some(PipelineSessionState::Parser(document)),
             page_count,
             diagnostics,
+            track_links,
         }
     }
 
@@ -414,6 +417,7 @@ impl PipelineSession {
             serde_json::from_str(writer_config_json)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
         writer_cfg.keep_pages = writer_keep_pages(&doc, config)?;
+        writer_cfg.track_links = self.track_links;
         let writer_assets: Vec<crate::writer::AssetSpec> = serde_json::from_str(writer_assets_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let shared_context = run_context.shared_context.clone_ref(py);
@@ -1076,6 +1080,7 @@ struct TransferBuilder {
     fonts: FontPool,
     graphic_ops: GraphicOpPool,
     graphic_op_ids: [HashMap<usize, (Option<GraphicOpId>, bool), PointerHashState>; 2],
+    track_links: bool,
     cancel_flag: Option<CancelFlag>,
 }
 
@@ -1087,6 +1092,7 @@ impl TransferBuilder {
             fonts: FontPool::new(),
             graphic_ops: GraphicOpPool::new(),
             graphic_op_ids: [HashMap::default(), HashMap::default()],
+            track_links: false,
             cancel_flag,
         }
     }
@@ -1341,6 +1347,8 @@ impl TransferBuilder {
         let advance = value.getattr("advance")?.extract::<Option<f64>>()?.unwrap_or(0.0);
         let vertical = value.getattr("vertical")?.extract::<Option<bool>>()?.unwrap_or(false);
         let scale = value.getattr("scale")?.extract::<Option<f64>>()?;
+        let link_anchor_id = value.getattr("link_anchor_id")?.extract::<Option<i64>>()?;
+        self.track_links |= link_anchor_id.is_some();
         let is_debug_overlay = value
             .getattr("debug_info")?
             .extract::<Option<bool>>()?
@@ -1372,6 +1380,8 @@ impl TransferBuilder {
             None => RenderScope::PageMainStream,
         };
         Ok(StylesAndFormulasCharacter::new(
+            link_anchor_id,
+            None,
             style,
             bounding_box,
             RenderOrder::Original { order, sub },
@@ -1517,6 +1527,10 @@ impl TransferBuilder {
                 None => RenderScope::PageMainStream,
             };
             let unicode = para.getattr("unicode")?.extract::<Option<String>>()?;
+            let link_destination_ids = para
+                .getattr("link_destination_ids")?
+                .extract::<Vec<i64>>()?;
+            self.track_links |= !link_destination_ids.is_empty();
             let vertical = para
                 .getattr("vertical")?
                 .extract::<Option<bool>>()?
@@ -1550,7 +1564,9 @@ impl TransferBuilder {
                             })
                         });
                     content.push(StylesAndFormulasParagraphContent::StyledSourceText {
-                        value: StylesAndFormulasStyledSourceText::new(bbox, line_style, chars),
+                        value: StylesAndFormulasStyledSourceText::new(
+                            false, bbox, line_style, chars,
+                        ),
                     });
                     continue;
                 }
@@ -1598,8 +1614,17 @@ impl TransferBuilder {
                     for ch in rich.getattr("pdf_character")?.try_iter()? {
                         chars.push(self.read_character(&ch?, &mut styles, &mut seen_styles)?);
                     }
+                    let literal_reference = rich
+                        .getattr("literal_reference")?
+                        .extract::<Option<bool>>()?
+                        .unwrap_or(false);
                     content.push(StylesAndFormulasParagraphContent::StyledSourceText {
-                        value: StylesAndFormulasStyledSourceText::new(bbox, rich_style, chars),
+                        value: StylesAndFormulasStyledSourceText::new(
+                            literal_reference,
+                            bbox,
+                            rich_style,
+                            chars,
+                        ),
                     });
                     continue;
                 }
@@ -1609,11 +1634,12 @@ impl TransferBuilder {
                     let bbox = *ch.bounding_box();
                     let style = *ch.style();
                     content.push(StylesAndFormulasParagraphContent::StyledSourceText {
-                        value: StylesAndFormulasStyledSourceText::new(bbox, style, vec![ch]),
+                        value: StylesAndFormulasStyledSourceText::new(false, bbox, style, vec![ch]),
                     });
                 }
             }
             paragraphs.push(StylesAndFormulasParagraph::new(
+                link_destination_ids,
                 id,
                 origin,
                 bounding_box,
@@ -1737,5 +1763,6 @@ pub(crate) fn transfer_document(
         state: Some(PipelineSessionState::StylesAndFormulas(document)),
         page_count: total,
         diagnostics: babeldoc_parser_core::ParserDiagnostics::default(),
+        track_links: builder.track_links,
     })
 }

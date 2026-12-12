@@ -539,6 +539,12 @@ enum CharacterPayload {
 /// Common fields (`advance`, `vertical`, `scale`, `is_debug_overlay`) live here instead of repeating across variants (M5-2 / B3).
 #[object(generated_at = Parser)]
 struct Character {
+    #[stage(read = [ScanDetection, LayoutParser, ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting, Writer], write = [Parser, ParagraphFinder, StylesAndFormulas, Translation, Typesetting])]
+    link_anchor_id: Option<i64>,
+
+    #[stage(read = [ScanDetection, LayoutParser, ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting, Writer], write = [Parser, Typesetting])]
+    horizontal_aspect: Option<f64>,
+
     #[stage(
         read = [LayoutParser, StylesAndFormulas, Translation, AddDebugInformation, Writer],
         write = [Parser, ScanDetection, ParagraphFinder, Typesetting],
@@ -762,7 +768,7 @@ struct LayoutRegion {
     #[stage(read = [ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting, Writer], write = [LayoutParser])]
     bounding_box: BoundingBox,
 
-    #[stage(read = [StylesAndFormulas], write = [LayoutParser, ParagraphFinder])]
+    #[stage(read = [StylesAndFormulas, Translation, AddDebugInformation, Typesetting], write = [LayoutParser, ParagraphFinder])]
     class_name: String,
 
     #[diagnostic]
@@ -791,6 +797,9 @@ enum FormulaProtectionReason {
 #[object(generated_at = StylesAndFormulas)]
 struct StyledSourceText {
     #[stage(read = [Translation, AddDebugInformation, Typesetting], write = [StylesAndFormulas])]
+    literal_reference: bool,
+
+    #[stage(read = [Translation, AddDebugInformation, Typesetting], write = [StylesAndFormulas])]
     bounding_box: BoundingBox,
 
     #[stage(read = [Translation, AddDebugInformation, Typesetting], write = [StylesAndFormulas])]
@@ -804,6 +813,9 @@ struct StyledSourceText {
 /// Translated Unicode text awaiting `Typesetting` glyph layout (`D1` removes debug overlays from `Paragraph`).
 #[object(generated_at = Translation)]
 struct StyledUnicodeText {
+    #[stage(read = [AddDebugInformation, Typesetting], write = [Translation])]
+    link_anchor_id: Option<i64>,
+
     #[stage(read = [AddDebugInformation, Typesetting], write = [Translation])]
     style: Option<StyleId>,
 
@@ -911,6 +923,9 @@ enum ParagraphTypesettingOutcome {
 /// Replaces `PdfParagraph` (`scale` deleted; 12 production fields + explicit origin/outcomes).
 #[object(generated_at = ParagraphFinder)]
 struct Paragraph {
+    #[stage(read = [StylesAndFormulas, Translation, AddDebugInformation, Typesetting, Writer], write = [ParagraphFinder, Translation, Typesetting])]
+    link_destination_ids: Vec<i64>,
+
     #[stage(read = [FromStylesAndFormulas], write = [ParagraphFinder])]
     id: ParagraphId,
 

@@ -120,6 +120,8 @@ pub fn paragraph_finder(
     let formula_font_pattern_hits = string_set(config, "formula_font_pattern_hits")?;
     let matcher = crate::formula_patterns::PythonFormulaMatcher::from_config(config);
     let cfg = ParagraphFinderConfig {
+        page_offset: field(config, "page_offset").and_then(Value::as_u64).unwrap_or(0),
+        preserve_table_text: !bool_field(config, "translate_table_text", true),
         formula_matcher: Some(matcher.clone()),
         debug: bool_field(config, "debug", false),
         merge_alternating_line_numbers: field(config, "merge_alternating_line_numbers")
@@ -244,12 +246,20 @@ fn build_typesetting_stage(
         .and_then(Value::as_str)
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing lang_out"))?;
     let has_progress = bool_field(config, "progress_monitor_present", true);
-    Ok(Typesetting::new(
-        lang,
-        mapper.mapper.clone(),
-        has_progress,
-        styles,
-    ))
+    let page_offset = field(fields, "page_offset")
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "page_offset must be a nonnegative integer",
+                )
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Typesetting::new(lang, mapper.mapper.clone(), has_progress, styles)
+        .with_typography(field(fields, "typography"))
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+        .map(|stage| stage.with_page_offset(page_offset))
 }
 
 fn run_typesetting_stage(
