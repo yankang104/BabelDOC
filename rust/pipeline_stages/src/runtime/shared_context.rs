@@ -29,6 +29,7 @@ struct State {
     user_glossaries: Vec<Glossary>,
     auto_extracted_glossary: Option<Glossary>,
     raw_extracted_terms: Vec<(String, String)>,
+    byline_names: HashSet<String>,
     auto_enabled_ocr_workaround: bool,
     has_bg_ocr: bool,
     ocr_mode_snapshot: Option<OcrModeSnapshot>,
@@ -57,6 +58,7 @@ impl SharedContextRoot {
         state.user_glossaries = user_glossaries;
         state.auto_extracted_glossary = None;
         state.raw_extracted_terms.clear();
+        state.byline_names.clear();
         state.unique_name = unique_auto_name(&state.user_glossaries);
         state.norm_terms = state
             .user_glossaries
@@ -112,11 +114,27 @@ impl SharedContextRoot {
     }
 
     pub fn add_raw_extracted_term_pair(&self, source: String, target: String) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .raw_extracted_terms
-            .push((source, target));
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.byline_names.is_empty() && state.byline_names.contains(&normalize_source(&source))
+            && normalize_source(&source) == normalize_source(&target) { return; }
+        state.raw_extracted_terms.push((source, target));
+    }
+
+    /// Drop only automatic identity votes, including those from cached term
+    /// responses. Leave user terms and unrelated proper nouns untouched.
+    pub fn ignore_author_echoes<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let State { byline_names, raw_extracted_terms, .. } = &mut *state;
+        byline_names.extend(names.into_iter().map(normalize_source));
+        let previous = raw_extracted_terms.len();
+        raw_extracted_terms.retain(|(source, target)| {
+            let key = normalize_source(source);
+            !byline_names.contains(&key) || key != normalize_source(target)
+        });
+        if previous != raw_extracted_terms.len() {
+            state.auto_extracted_glossary = finalize_terms(state.unique_name.clone(), &state.raw_extracted_terms)
+                .ok().flatten();
+        }
     }
 
     pub fn raw_extracted_terms(&self) -> Vec<(String, String)> {

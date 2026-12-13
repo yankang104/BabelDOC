@@ -91,7 +91,7 @@ fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
 }
 
 #[test]
-fn author_names_after_the_article_title_remain_in_the_source_script() {
+fn author_names_after_the_article_title_are_excluded_from_ordinary_body_translation() {
     let paragraphs = [
         ("abandon", "Optics Communications 481 (2021)", false),
         ("title", "An improved tandem neural network for nanophotonics", true),
@@ -129,9 +129,117 @@ fn author_names_after_the_article_title_remain_in_the_source_script() {
         .flat_map(|batch| batch.paragraphs.iter().map(|paragraph| paragraph.index))
         .collect::<Vec<_>>();
 
-    assert!(!submitted.contains(&2), "author names must stay in their source script");
+    assert!(!submitted.contains(&2), "the byline has an independent request");
     assert!(submitted.contains(&3), "the affiliation paragraph should still be translated");
     assert!(submitted.contains(&5), "ordinary prose with commas should still be translated");
+}
+
+#[test]
+fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_names() {
+    use babeldoc_pipeline_stages::translation::{author_names::{detect, reconstruct}, ordinary::{FormulaInput, InputPlaceholder}};
+    let page: Vec<_> = ["New perspectives on ice", "Jo Lane [2], Jo Lane a,†", "North Coast University"]
+        .into_iter().enumerate().map(|(i, text)| ParagraphFacts {
+            debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some("plain text".into()),
+            title: i == 0, ..Default::default()
+        }).collect();
+    let input = TranslateInput {
+        text: "Jo Lane {v2}Jo Lane a,†".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 2, composition_index: 1, token: "{v2}".into(), pattern: String::new(),
+            source_chars: "[2], ".into(), hint_source: false,
+        })], original_tokens: vec![],
+    };
+    let group = detect(&page, |_| Some(&input)).unwrap();
+    let names = &group.rows[0].1;
+    assert_eq!(names.len(), 2);
+    assert_eq!(reconstruct(&input.text, names, &["甲甲".into(), "乙乙".into()]).unwrap(), "甲甲 {v2}乙乙 a,†");
+}
+
+#[test]
+fn single_byline_requires_a_run_strictly_below_85_percent_of_the_largest_size() {
+    use babeldoc_ir::{
+        BoundingBox, CharacterStyle, GraphicStateId, StylePool,
+        StylesAndFormulasParagraphContent, StylesAndFormulasStyledSourceText,
+    };
+    use babeldoc_pipeline_stages::translation::{author_names::detect, llm_only::byline_typography};
+
+    for (marker, expected) in [(8.0, true), (8.5, false)] {
+        let mut styles = StylePool::new();
+        let content = [Some(marker), None, Some(10.0)].map(|font_size| {
+            let style = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: None, font_size,
+            });
+            let bounds = BoundingBox { x: 0., y: 0., x2: 10., y2: 10. };
+            StylesAndFormulasParagraphContent::StyledSourceText {
+                value: StylesAndFormulasStyledSourceText::new(false, bounds, style, vec![]),
+            }
+        });
+        let (font_size, has_superscript) = byline_typography(&content, &styles);
+        assert_eq!(font_size, Some(10.0));
+        let page = [
+            ParagraphFacts {
+                title: true, unicode: Some("Coastal ecosystems".into()), ..Default::default()
+            },
+            ParagraphFacts {
+                debug_id: Some("person".into()), unicode: Some("Nora Bell a".into()),
+                layout_label: Some("plain text".into()), font_size, has_superscript,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(detect(&page, |_| None).is_some(), expected, "marker size {marker}");
+    }
+}
+
+#[test]
+fn byline_accepts_a_single_person_but_not_prose_or_contact_information() {
+    use babeldoc_pipeline_stages::translation::author_names::detect;
+    for (text, expected) in [("R. Álvarez-Soto", true), ("A. Reed studies", false),
+        ("Case Study, Methods Overview", false), ("Contact Name <mail@example.test>", false)] {
+        let page: Vec<_> = ["REGIONAL CLIMATE VARIATIONS", text, "North Coast University"]
+            .into_iter().enumerate().map(|(i, text)| ParagraphFacts {
+                debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some("plain text".into()),
+                title: i == 0, ..Default::default()
+            }).collect();
+        assert_eq!(detect(&page, |_| None).is_some(), expected, "{text}");
+    }
+}
+
+#[test]
+fn auto_glossary_ignores_author_echoes_but_keeps_manual_terms_and_acronyms() {
+    use babeldoc_pipeline_stages::{runtime::shared_context::SharedContextRoot,
+        translation::glossary::{Glossary, GlossaryEntry}};
+    let user = Glossary::new("custom", vec![GlossaryEntry::new("Jo Reed", "Jo Reed")]).unwrap();
+    let root = SharedContextRoot::new(vec![user]);
+    for (key, value) in [("Jo Reed", "Jo Reed"), ("R. Lane", "R. Lane"),
+        ("R. Lane", "莱恩"), ("Nora Dale", "NORA DALE"), ("CJK", "CJK")] {
+        root.add_raw_extracted_term_pair(key.into(), value.into());
+    }
+    root.finalize_auto_extracted_glossary().unwrap();
+    root.ignore_author_echoes(["Jo Reed", "R. Lane", "Nora Dale"]);
+    let terms = root.get_glossaries_for_translation(true);
+    assert_eq!(terms[0].entries, [GlossaryEntry::new("Jo Reed", "Jo Reed")]);
+    assert_eq!(terms[1].entries, [GlossaryEntry::new("R. Lane", "莱恩"), GlossaryEntry::new("CJK", "CJK")]);
+    root.add_raw_extracted_term_pair("Nora Dale".into(), "Nora Dale".into());
+    root.finalize_auto_extracted_glossary().unwrap();
+    assert_eq!(root.auto_extracted_glossary().unwrap().entries, terms[1].entries);
+}
+
+#[test]
+fn author_continuations_and_markers_do_not_leak_into_body_batches() {
+    let page: Vec<_> = [
+        ("title", "A survey of forest ecosystems and biodiversity"),
+        ("plain text", "A.-B. Reed a,*, Lynn Pike b,"),
+        ("plain text", "Maya Bell a,c,† and Jo Finch b"),
+        ("plain text", "School of Biology, North Valley University"),
+        ("plain text", "The study, which surveyed forest ecosystems, lasted two years."),
+        ("reference_entry:1:0", "A. Bell, L. Pike, Journal of Forestry"),
+    ].into_iter().enumerate().map(|(i, (label, text))| ParagraphFacts {
+        debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some(label.into()),
+        title: label == "title", ..Default::default()
+    }).collect();
+    let ids: Vec<_> = plan_batches(&[page], 1).into_iter()
+        .flat_map(|b| b.paragraphs.into_iter().map(|p| p.index)).collect();
+    assert_eq!(ids, [0, 3, 4, 5]);
 }
 
 #[test]

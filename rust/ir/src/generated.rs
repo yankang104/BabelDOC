@@ -238,6 +238,7 @@ pub enum ParagraphOrigin {
 pub enum TranslationPath {
     Ordinary,
     LlmOnly,
+    AuthorNames,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum IneligibleReason {
@@ -266,6 +267,8 @@ pub enum TranslationFailureKind {
 pub enum PassthroughReason {
     Skipped { reason: SkipTranslationReason },
     InvisibleMetadata,
+    AuthorLine,
+    ProtectedSource,
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },

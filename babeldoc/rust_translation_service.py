@@ -112,6 +112,31 @@ class RustTranslatorService:
             )
         return self.translator.llm_translate(prompt, rate_limit_params=rate_limit_params)
 
+    def request_body(
+        self, kind: str, text: str, params: dict, bypass_read: bool
+    ) -> tuple[str, bool]:
+        cache = self.translation_config.body_cache
+        if cache is not None and not bypass_read:
+            response = cache.get(kind, text)
+            if response is not None:
+                return response, True
+        request = self.translate if kind == "plain" else self.llm_translate
+        return request(text, params, ignore_cache=cache is not None or bypass_read), False
+
+    def commit_body(self, kind: str, text: str, accepted_response: str) -> None:
+        cache = self.translation_config.body_cache
+        if cache is not None:
+            self.translation_config.raise_if_cancelled()
+            cache.set(kind, text, accepted_response)
+
+    def translate_author_names(self, names, title, affiliation, language, manual, hints, *, timeout=20.0):
+        from babeldoc.author_names import translate_group
+
+        return translate_group(
+            self.translator, names, title, affiliation, language, manual, hints,
+            timeout=timeout, checkpoint=getattr(self.translation_config, "raise_if_cancelled", None),
+        )
+
     def regex_compile(self, pattern: str, flags: int = 0) -> int:
         key = (pattern, flags)
         with self._regex_lock:

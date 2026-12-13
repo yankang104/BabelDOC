@@ -141,6 +141,47 @@ impl PipelineSession {
 
 #[pymethods]
 impl PipelineSession {
+    /// Count final physical paragraphs in source-page order, after typesetting.
+    fn translation_summary(&self) -> PyResult<(usize, usize, Vec<u32>)> {
+        use babeldoc_ir::{
+            ParagraphTranslationOutcome as Translation, ParagraphTypesettingOutcome as Layout,
+            PassthroughReason as Reason, SkipTranslationReason, TranslationPath,
+        };
+        let PipelineSessionState::Writer(doc) = self.state_ref()? else {
+            return Err(PyRuntimeError::new_err("translation_summary requires Writer IR"));
+        };
+        let mut translated = 0;
+        let mut unresolved = 0;
+        let mut pages = Vec::new();
+        for page in doc.pages() {
+            let before = unresolved;
+            for paragraph in page.paragraphs() {
+                if matches!(paragraph.origin(), ParagraphOrigin::ContentFilterHint { .. }) {
+                    continue;
+                }
+                match paragraph.translation_outcome() {
+                    Translation::Translated { path: TranslationPath::AuthorNames, .. } => {}
+                    Translation::Translated { .. } => match paragraph.typesetting_outcome() {
+                        Layout::Fitted { .. } => translated += 1,
+                        Layout::MissingBoxFallback { .. } | Layout::ExhaustedNoFit { .. }
+                        | Layout::PartialRenderFailed { .. } | Layout::MissingStyleSkipped
+                        | Layout::PassthroughPreserved => unresolved += 1,
+                    },
+                    Translation::Passthrough { reason, .. } => match reason {
+                        Reason::ReturnedUnchanged | Reason::NoTranslatedText | Reason::Failed { .. }
+                        | Reason::Skipped { reason: SkipTranslationReason::MissingFontStyle { .. } } => unresolved += 1,
+                        Reason::InvisibleMetadata | Reason::AuthorLine | Reason::ProtectedSource
+                        | Reason::Skipped { .. } => {}
+                    },
+                }
+            }
+            if unresolved > before {
+                pages.push(page.page_number().0 + 1);
+            }
+        }
+        Ok((translated, unresolved, pages))
+    }
+
     #[getter]
     fn page_count(&self) -> usize {
         self.page_count
@@ -1765,4 +1806,54 @@ pub(crate) fn transfer_document(
         diagnostics: babeldoc_parser_core::ParserDiagnostics::default(),
         track_links: builder.track_links,
     })
+}
+
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use babeldoc_ir::{
+        FormulaReport, PageOcrSignals, ParagraphOcrState, ParagraphTranslationOutcome,
+        ParagraphTypesettingOutcome as Layout, TranslationPath, WriterParagraph,
+    };
+
+    #[test]
+    fn only_fitted_translations_count_when_layout_restores_source_content() {
+        let paragraphs = [
+            Layout::Fitted { scale: 0.75, expanded_box: true },
+            Layout::MissingBoxFallback { scale: 1.0 },
+            Layout::ExhaustedNoFit { fallback_scale: 0.5 },
+            Layout::PartialRenderFailed { scale: 1.0 },
+            Layout::MissingStyleSkipped,
+        ].into_iter().enumerate().map(|(index, layout)| {
+            WriterParagraph::new(
+                vec![], ParagraphId(index as u32),
+                ParagraphOrigin::DocumentText {
+                    debug_id: DebugId(index.to_string()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+                },
+                None, None, None, vec![], RenderScope::PageMainStream, None, None,
+                ParagraphOcrState::VisibleVector, None,
+                ParagraphTranslationOutcome::Translated {
+                    path: TranslationPath::Ordinary, formulas: FormulaReport::empty(),
+                },
+                layout,
+            )
+        }).collect();
+        let page = WriterIrPage::new(
+            PageNumber(4), PageObjectId(1), BoundingBox { x: 0., y: 0., x2: 340., y2: 180. },
+            PageOcrSignals { bg_ge50: false, mask_only_ge50: false }, vec![], vec![],
+            StylePool::new(), FormulaPool::new(), vec![], vec![], vec![], paragraphs,
+            vec![], vec![], vec![],
+        );
+        let document = WriterIrDocument::new(
+            vec![page], vec![PageObjectId(1)], GraphicStatePool::new(), FontPool::new(),
+            CurveCtmPool::new(), GraphicOpPool::new(), ClipPool::new(),
+        );
+        let session = PipelineSession {
+            state: Some(PipelineSessionState::Writer(document)), page_count: 1,
+            diagnostics: Default::default(), track_links: false,
+        };
+        assert_eq!(session.translation_summary().unwrap(), (1, 4, vec![5]));
+    }
 }

@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from typing import Protocol
 
 from babeldoc.const import CACHE_FOLDER
 from babeldoc.format.pdf.split_manager import BaseSplitStrategy
@@ -18,6 +19,11 @@ from babeldoc.progress_monitor import ProgressMonitor
 from babeldoc.translator.translator import BaseTranslator
 
 logger = logging.getLogger(__name__)
+
+
+class BodyCache(Protocol):
+    def get(self, kind: str, text: str) -> str | None: ...
+    def set(self, kind: str, text: str, response: str) -> None: ...
 
 
 class WatermarkOutputMode(enum.Enum):
@@ -287,6 +293,7 @@ class TranslationConfig:
         adaptive_ocr_mask: bool = True,
         typography: dict | str | None = None,
         translate_table_text: bool = True,
+        body_cache: BodyCache | None = None,
     ):
         self.typography = parse_typography(typography)
         if type(disable_parser_resource_limits) is not bool:
@@ -304,6 +311,7 @@ class TranslationConfig:
         self.remove_occluded_text = remove_occluded_text
         self.adaptive_ocr_mask = adaptive_ocr_mask
         self.translator = translator
+        self.body_cache = body_cache
         self.term_extraction_translator = term_extraction_translator or translator
         initial_user_glossaries = list(glossaries) if glossaries else []
 
@@ -703,7 +711,30 @@ class TranslationConfig:
             )
 
 
+@dataclass
+class TranslationSummary:
+    translated: int
+    unresolved: int
+    pages: list[int]
+
+    def quality(self) -> dict:
+        if not self.translated:
+            outcome = "untranslated" if self.unresolved else "no_content"
+        else:
+            outcome = "partial" if self.unresolved else "complete"
+        return {
+            "outcome": outcome,
+            "translated": self.translated,
+            "unresolved": self.unresolved,
+            "pages": self.pages,
+        }
+
+
 class TranslateResult:
+    @property
+    def quality(self) -> dict | None:
+        return self.summary.quality() if self.summary is not None else None
+
     original_pdf_path: str
     total_seconds: float
     mono_pdf_path: Path | None
@@ -721,6 +752,7 @@ class TranslateResult:
         dual_pdf_path: Path | None,
         auto_extracted_glossary_path: Path | None = None,
     ):
+        self.summary: TranslationSummary | None = None
         self.mono_pdf_path = mono_pdf_path
         self.dual_pdf_path = dual_pdf_path
 

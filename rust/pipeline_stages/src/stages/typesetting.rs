@@ -239,6 +239,7 @@ const LINE_BREAK_PATTERN: &str = r"^[a-zA-Z0-9\x{00c0}-\x{00ff}\x{0100}-\x{017f}
 
 #[derive(Clone)]
 struct TypesettingUnit {
+    baseline_offset: f64,
     pub character: Option<LocalCharacter>,
     link_anchor_id: Option<i64>,
     pub formula: Option<LocalFormula>,
@@ -317,6 +318,7 @@ impl TypesettingUnit {
         debug_info: bool,
     ) -> Self {
         Self {
+            baseline_offset: 0.,
             character,
             link_anchor_id: None,
             formula,
@@ -631,6 +633,7 @@ impl TypesettingUnit {
         scale: f64,
         debug_info: bool,
     ) -> Result<TypesettingUnit, StageError> {
+        let y = y + self.baseline_offset * scale;
         if self.character.is_some() {
             let width = self.width()?;
             let height = self.height()?;
@@ -1083,7 +1086,20 @@ struct PreparedParagraphUnits {
     units: Vec<TypesettingUnit>,
     fallback_source_content: Vec<AddDebugInformationParagraphContent>,
     missing_style_skipped: bool,
+    missing_glyph: bool,
     is_non_retryable: bool,
+}
+
+impl PreparedParagraphUnits {
+    fn fitted_outcome(&self, scale: f64, expanded_box: bool) -> ParagraphTypesettingOutcome {
+        if self.missing_style_skipped {
+            ParagraphTypesettingOutcome::MissingStyleSkipped
+        } else if self.missing_glyph {
+            ParagraphTypesettingOutcome::PartialRenderFailed { scale }
+        } else {
+            ParagraphTypesettingOutcome::Fitted { scale, expanded_box }
+        }
+    }
 }
 
 impl Typesetting {
@@ -1162,10 +1178,10 @@ impl Typesetting {
         debug_info: bool,
         role: Option<Role>,
         link_anchor_id: Option<i64>,
-    ) -> Result<Vec<TypesettingUnit>, StageError> {
+    ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
         let style = styles.get(style_id);
         let Some(font_key) = style.font_key.clone() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let xobj_u32 = match scope {
             RenderScope::PageMainStream => None,
@@ -1211,6 +1227,7 @@ impl Typesetting {
             graphic_state: style.graphic_state,
         };
         let mut out = Vec::new();
+        let mut missing_glyph = false;
         for ch in unicode.chars().filter(|c| *c != '\n') {
             let font = match self.style_for(role).family_for(ch) {
                 Some(family) => self.mapper.map_with_family(sf, ch, family),
@@ -1227,16 +1244,11 @@ impl Typesetting {
                 );
                 unit.link_anchor_id = link_anchor_id;
                 out.push(unit);
-            } else {
-                babeldoc_ir::known_wrong!(
-                    id = "H12",
-                    stage = "Typesetting",
-                    summary = "Silently drops translated characters whose glyph lookup via FontMapper::map returns None",
-                    stage2_note = "Record or fall back missing target glyphs explicitly in M4",
-                );
+            } else if !ch.is_whitespace() {
+                missing_glyph = true;
             }
         }
-        Ok(out)
+        Ok((out, missing_glyph))
     }
 
     fn prepare_paragraph_units(
@@ -1254,16 +1266,48 @@ impl Typesetting {
         };
         let mut out = Vec::new();
         let mut missing_style_skipped = false;
+        let mut missing_glyph = false;
+        // Rich-text superscripts are ordinary glyphs. Preserve their source rise
+        // relative to the closest full-size character on the same physical line.
+        // The paragraph's most frequent *style* may be the marker style when
+        // every superscript has its own link. Use the size of the name spans.
+        let main_size = if plan.byline {
+            p.source_content().iter().filter_map(|part| match part {
+                AddDebugInformationParagraphContent::StyledSourceText { value } => {
+                    styles.get(*value.style()).font_size
+                }
+                _ => None,
+            }).fold(0., f64::max)
+        } else { 0. };
+        let mut baselines = Vec::new();
+        if plan.byline && main_size > 0. {
+            for part in p.source_content() {
+                if let AddDebugInformationParagraphContent::StyledSourceText { value } = part {
+                    baselines.extend(value.characters().iter().filter(|c| {
+                        styles.get(*c.style()).font_size.is_some_and(|s| s >= 0.9 * main_size)
+                    }).map(|c| *c.bounding_box()));
+                }
+            }
+        }
         for comp in p.content() {
             match comp {
                 AddDebugInformationParagraphContent::StyledSourceText { value } => {
                     for ch in value.characters() {
                         let sf_ch = to_sf_from_add_debug_char(ch);
-                        out.push(TypesettingUnit::from_character(
+                        let mut unit = TypesettingUnit::from_character(
                             read_sf_character(&sf_ch, styles, is_debug_overlay),
                             p.scope().clone(),
                             is_debug_overlay,
-                        ));
+                        );
+                        if plan.byline && styles.get(*ch.style()).font_size.is_some_and(|s| s < 0.85 * main_size) {
+                            let b = ch.bounding_box();
+                            let distance = |r: &BoundingBox| (r.x2 - b.x).abs() + 3. * (r.y - b.y).abs();
+                            if let Some(r) = baselines.iter().filter(|r| (r.y - b.y).abs() < main_size * 0.8)
+                                .min_by(|a, b| distance(a).total_cmp(&distance(b))) {
+                                unit.baseline_offset = (b.y - r.y).max(0.);
+                            }
+                        }
+                        out.push(unit);
                     }
                 }
                 AddDebugInformationParagraphContent::TranslatedText { value } => {
@@ -1275,7 +1319,7 @@ impl Typesetting {
                         missing_style_skipped = true;
                         continue;
                     }
-                    out.extend(self.map_unicode_units(
+                    let (units, missing) = self.map_unicode_units(
                         value.unicode(),
                         *style_id,
                         p.scope(),
@@ -1284,7 +1328,9 @@ impl Typesetting {
                         is_debug_overlay,
                         plan.role,
                         *value.link_anchor_id(),
-                    )?);
+                    )?;
+                    missing_glyph |= missing;
+                    out.extend(units);
                 }
                 AddDebugInformationParagraphContent::Formula { id } => {
                     let f = formulas
@@ -1297,6 +1343,7 @@ impl Typesetting {
                 }
             }
         }
+        if plan.byline && (missing_style_skipped || missing_glyph) { out.clear(); }
         if plan.role.is_some() { mark_short_spans(&mut out); }
         let fallback_source_content = match p.translation_outcome() {
             ParagraphTranslationOutcome::Translated { .. } => p.source_content().clone(),
@@ -1306,6 +1353,7 @@ impl Typesetting {
             units: out,
             fallback_source_content,
             missing_style_skipped,
+            missing_glyph,
             is_non_retryable,
         })
     }
@@ -1529,6 +1577,43 @@ impl Typesetting {
         limit
     }
 
+    // Small inline identity badges and their URI rectangles are fixed PDF
+    // objects. End the preceding name at its badge and resume beyond it.
+    fn byline_segments(page: &TypesettingIrPage, b: BoundingBox, units: &[TypesettingUnit])
+        -> Vec<(usize, BoundingBox, Alignment)> {
+        let mut badges = Vec::new();
+        let height = b.y2 - b.y;
+        for form in page.forms() {
+            let icon = *form.bounding_box();
+            let w = icon.x2 - icon.x;
+            let h = icon.y2 - icon.y;
+            if w < 2. || h < 2. || !(0.65..=1.5).contains(&(w / h)) || h > height
+                || icon.y2 < b.y || icon.y > b.y2 || icon.x < b.x || icon.x > b.x2 + 3. { continue; }
+            let before_icon = |ch: &LocalCharacter| {
+                let r = ch.r#box;
+                !matches!(ch.source, LocalCharSource::Synthetic { .. })
+                    && (-0.5..=2.).contains(&(icon.x - r.x2)) && r.y2 > icon.y && r.y < icon.y2
+            };
+            if let Some(i) = units.iter().rposition(|unit| {
+                unit.character.as_ref().is_some_and(before_icon)
+                    || unit.formula.as_ref().is_some_and(|f| f.pdf_character.iter().any(before_icon))
+            }) { badges.push((i + 1, icon)); }
+        }
+        if badges.is_empty() { return Vec::new(); }
+        badges.sort_by_key(|(i, _)| *i);
+        badges.dedup_by_key(|(i, _)| *i);
+        let mut segments = Vec::new();
+        let mut x = b.x;
+        for (end, icon) in badges {
+            segments.push((end, BoundingBox { x, x2: (icon.x - 0.5).min(b.x2), ..b }, Alignment::Right));
+            x = icon.x2;
+        }
+        if segments.last().is_some_and(|(i, _, _)| *i < units.len()) {
+            segments.push((units.len(), BoundingBox { x, ..b }, Alignment::Left));
+        }
+        segments
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn optimal_on_box(
         &self,
@@ -1555,13 +1640,26 @@ impl Typesetting {
         let expansion_threshold = if preferred > 1. { preferred }
             else if matches!(plan.role, Some(Role::Title | Role::Heading | Role::Caption | Role::Footnote)) { 0.9 * preferred }
             else { 0.95 * preferred };
-        while scale >= 0.1 {
-            if let Ok((placed, fit)) =
+        let minimum = if plan.byline { 0.8 } else { 0.1 };
+        let segments = if plan.byline { Self::byline_segments(page, b, units) } else { Vec::new() };
+        while scale >= minimum {
+            let trial = if !segments.is_empty() {
+                let mut placed = Vec::new();
+                let mut start = 0;
+                for &(end, area, alignment) in &segments {
+                    let Ok((part, true)) = self.layout(&mut units[start..end], &area, scale, skip,
+                        LineIndent::None, english, alignment, false) else { break; };
+                    start = end;
+                    placed.extend(part);
+                }
+                Ok((placed, start == units.len()))
+            } else {
                 self.layout(units, &b, scale,
                     if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip },
-                    if plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
+                    if !plan.byline && plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
                     if apply { plan.alignment } else { Alignment::Left }, !plan.single_line)
-            {
+            };
+            if let Ok((placed, fit)) = trial {
                 if fit {
                     let mut failed = false;
                     let mut out_chars = Vec::new();
@@ -1607,9 +1705,9 @@ impl Typesetting {
             if is_non_retryable {
                 return Ok((scale, Vec::new(), false));
             }
-            if scale == 0.1 { break; }
-            scale = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(0.1);
-            if scale < expansion_threshold && !plan.single_line {
+            if scale == minimum { break; }
+            scale = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
+            if scale < expansion_threshold && !plan.single_line && !plan.byline {
                 let mut expanded = false;
                 if expand == 0 {
                     let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
@@ -1656,7 +1754,7 @@ impl Typesetting {
                 plan,
             )
         } else {
-            Ok((0.1, Vec::new(), false))
+            Ok((minimum, Vec::new(), false))
         }
     }
 
@@ -1667,6 +1765,34 @@ impl Typesetting {
     ) {
         page.paragraphs_mut()[index]
             .set_content(adi_content_to_ts_content(&prepared.fallback_source_content));
+    }
+
+    // No source font exists to replay these character codes. Use the same
+    // document face and measured positions as the paragraph finder, retaining
+    // the MissingFontStyle outcome even when all decoded text is displayed.
+    fn replay_missing_font(&self, paragraph: &mut TypesettingParagraph, styles: &mut StylePool) {
+        for item in paragraph.content_mut() {
+            let TypesettingParagraphContent::RenderedCharacter { value } = item else { continue };
+            let style = styles.get(*value.style());
+            if style.font_key.is_some() || *value.vertical() { continue; }
+            let TypesettingCharacterPayload::SourceGlyph {
+                decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text }, scope,
+                render_mode: babeldoc_ir::SourceRenderMode::Fill, ..
+            } = value.payload() else { continue };
+            let Some(scalar) = text.chars().next() else { continue };
+            let Some(font) = self.mapper.map(Default::default(), scalar) else { continue };
+            let target = styles.push(CharacterStyle {
+                font_key: Some(font.id().to_owned()),
+                ..style.clone()
+            });
+            let payload = TypesettingCharacterPayload::RenderedGlyph {
+                gid: font.has_glyph(scalar as u32) as i64,
+                char_unicode: text.clone(),
+                scope: scope.clone(),
+            };
+            value.set_style(target);
+            value.set_payload(payload);
+        }
     }
 
     fn render_paragraph(
@@ -1770,10 +1896,7 @@ impl Typesetting {
             }
             page.paragraphs_mut()[index].set_content(comps);
             page.paragraphs_mut()[index].set_typesetting_outcome(
-                ParagraphTypesettingOutcome::Fitted {
-                    scale,
-                    expanded_box,
-                },
+                prepared.fitted_outcome(scale, expanded_box),
             );
         } else {
             Self::restore_source_content(page, index, prepared);
@@ -1798,7 +1921,7 @@ impl Typesetting {
         let label_box = *page.debug_labels()[label_idx].bounding_box();
         let label_style = *page.debug_labels()[label_idx].style();
         let label_text = page.debug_labels()[label_idx].text().clone();
-        let mut units = self.map_unicode_units(
+        let (mut units, _) = self.map_unicode_units(
             &label_text,
             label_style,
             &RenderScope::PageMainStream,
@@ -2122,10 +2245,7 @@ impl Typesetting {
                 page.paragraphs_mut()[index].set_optimal_scale(Some(scale));
                 page.paragraphs_mut()[index].set_content(content);
                 page.paragraphs_mut()[index].set_typesetting_outcome(
-                    ParagraphTypesettingOutcome::Fitted {
-                        scale,
-                        expanded_box: false,
-                    },
+                    prepared[index].fitted_outcome(scale, false),
                 );
             }
             return Ok(scale);
@@ -2207,7 +2327,7 @@ impl Typesetting {
                 let (count, fitted) = match result {
                     Ok(result) => result,
                     Err(e) => {
-                        warn!(target: LOG_TARGET, "预处理段落时出错：{e}");
+                        if !plan.byline { warn!(target: LOG_TARGET, "预处理段落时出错：{e}"); }
                         page.paragraphs_mut()[index].set_optimal_scale(Some(1.));
                         (0, false)
                     }
@@ -2219,7 +2339,7 @@ impl Typesetting {
                     .flat_map(str::chars)
                     .filter(|character| character.is_alphanumeric())
                     .count();
-                let normalize_scale = body_scale_is_comparable(
+                let normalize_scale = !plan.byline && body_scale_is_comparable(
                     plan.role,
                     has_translated_units,
                     fitted,
@@ -2247,7 +2367,7 @@ impl Typesetting {
                 let label_style = *page.debug_labels()[label_idx].style();
                 let label_text = page.debug_labels()[label_idx].text().clone();
                 let result = (|| {
-                    let mut units = self.map_unicode_units(
+                    let (mut units, _) = self.map_unicode_units(
                         &label_text,
                         label_style,
                         &RenderScope::PageMainStream,
@@ -2539,15 +2659,33 @@ impl Typesetting {
             let mut page_prepared = Vec::with_capacity(ts_page.source_paragraphs.len());
             let mut ts_paragraphs = Vec::with_capacity(ts_page.source_paragraphs.len());
             for (index, adi_p) in std::mem::take(&mut ts_page.source_paragraphs).into_iter().enumerate() {
-                let prepared = self.prepare_paragraph_units(
+                let prepared = match self.prepare_paragraph_units(
                     &adi_p,
                     ts_page.page.formulas(),
                     ts_page.page.styles(),
                     &fonts,
                     page_plan[index],
-                )?;
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(_) if page_plan[index].byline => PreparedParagraphUnits {
+                        units: Vec::new(),
+                        fallback_source_content: adi_p.source_content().clone(),
+                        missing_style_skipped: true,
+                        missing_glyph: false,
+                        is_non_retryable: true,
+                    },
+                    Err(error) => return Err(error),
+                };
                 page_prepared.push(prepared);
-                ts_paragraphs.push(into_typesetting_paragraph(adi_p));
+                let mut paragraph = into_typesetting_paragraph(adi_p);
+                if matches!(paragraph.translation_outcome(), ParagraphTranslationOutcome::Passthrough {
+                    reason: babeldoc_ir::PassthroughReason::Skipped {
+                        reason: babeldoc_ir::SkipTranslationReason::MissingFontStyle { .. }
+                    }, ..
+                }) {
+                    self.replay_missing_font(&mut paragraph, ts_page.page.styles_mut());
+                }
+                ts_paragraphs.push(paragraph);
             }
             ts_page.page.set_paragraphs(ts_paragraphs);
             ts_pages.push(ts_page.page);
@@ -2862,7 +3000,7 @@ mod tests {
                     path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
                 ParagraphTypesettingOutcome::PassthroughPreserved));
             prepared.push(PreparedParagraphUnits { units, fallback_source_content: vec![],
-                missing_style_skipped: false, is_non_retryable: false });
+                missing_style_skipped: false, missing_glyph: false, is_non_retryable: false });
         }
         typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
         let mut marker_starts = Vec::new();

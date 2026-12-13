@@ -1,6 +1,6 @@
 [project]
 name = "BabelDOC"
-version = "0.8.2"
+version = "0.8.2+yk.1"
 description = "Yet Another Document Translator"
 license = "AGPL-3.0"
 readme = "README.md"
@@ -51,8 +51,8 @@ dependencies = [
 directml = ["onnxruntime-directml>=1.16.1"]
 
 [project.urls]
-Homepage = "https://github.com/funstory-ai/BabelDOC"
-Issues = "https://github.com/funstory-ai/BabelDOC/issues"
+Homepage = "https://github.com/yankang104/BabelDOC"
+Issues = "https://github.com/yankang104/BabelDOC/issues"
 
 [project.scripts]
 babeldoc = "babeldoc.main:cli"
@@ -159,8 +159,8 @@ pythonpath = [".", "src"]
 testpaths = ["tests"]
 
 [bumpver]
-current_version = "0.8.2"
-version_pattern = "MAJOR.MINOR.PATCH[.PYTAGNUM]"
+current_version = "0.8.2+yk.1"
+version_pattern = "MAJOR.MINOR.PATCH+yk.NUM"
 
 [bumpver.file_patterns]
 "pyproject.toml" = [
@@ -200,6 +200,7 @@ include = [
 
 [tool.uv]
 cache-keys = [
+    { file = "pyproject.toml" },
     { file = "rust/**/*.rs" },
     { file = "rust/**/Cargo.toml" },
     { file = "rust/**/Cargo.lock" },

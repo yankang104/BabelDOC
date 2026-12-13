@@ -846,6 +846,7 @@ fn process_page(
     let mut active = HashMap::<Option<u32>, (usize, Layout)>::new();
     let mut reference_fragments=HashMap::<(u64,u64),usize>::new();
     let mut skipped = Vec::new();
+    let mut missing_run = None;
     for (idx, raw_ch) in raw_chars.iter().cloned().enumerate() {
         let ch_temp_payload = match raw_ch.payload().clone() {
             babeldoc_ir::LayoutParserCharacterPayload::SourceGlyph {
@@ -865,6 +866,31 @@ fn process_page(
             },
         };
         let mut ch = raw_ch.into_paragraph_finder(None, ch_temp_payload);
+        // An absent source font can decode a run at one PDF text origin with
+        // zero advances. Measure just that run with the face used for replay.
+        let style = lp_page.styles().get(*ch.style());
+        let previous = missing_run.take();
+        if style.font_key.is_none() && !*ch.vertical() && *ch.advance() == 0.
+            && let ParagraphFinderCharacterPayload::SourceGlyph {
+                decode: UnicodeDecodeStatus::Decoded { text }, scope, ..
+            } = ch.payload()
+            && let Some(scalar) = text.chars().next()
+            && let Some(font) = inputs.font_mapper.map(Default::default(), scalar)
+        {
+            let mut bounds = *ch.bounding_box();
+            let origin = (bounds.x, bounds.y, scope.clone());
+            if let Some((last, end)) = previous && last == origin {
+                bounds.x = end;
+            }
+            let width = font.char_lengths(text, bounds.y2 - bounds.y)[0];
+            bounds.x2 = bounds.x + width;
+            missing_run = Some((origin, bounds.x2));
+            ch.set_advance(width);
+            ch.set_bounding_box(bounds);
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = ch.payload_mut() {
+                *visual_bbox = bounds;
+            }
+        }
         let layout = lh::get_character_layout(&ch, &index, &map)?;
         if !protected_tables.is_empty() && !matches!(layout.as_ref().map(|l| l.name.as_str()),
             Some("table_caption" | "table_title" | "table_footnote" | "caption" | "caption_hybrid")) {
@@ -964,6 +990,11 @@ fn process_page(
     widths.sort_by(f64::total_cmp);
     let width = median(&widths);
 
+    let mut byline_index = (inputs.config.split_byline && inputs.config.page_offset == 0
+        && lp_page.page_number().0 == 0).then(|| paras.iter().position(|p| {
+            matches!(p.raw_layout_label.as_str(), "title" | "doc_title" | "title_hybrid")
+                && paragraph_text(p).split_whitespace().count() >= 2
+        })).flatten().map(|i| i + 1);
     let mut i = 0;
     while i < paras.len() {
         if lh::reference_entry_label(Some(&paras[i].raw_layout_label)).is_some() {i+=1;continue;}
@@ -980,7 +1011,10 @@ fn process_page(
                 .is_some_and(lh::is_bullet_point);
             let next=curr.bounding_box();
             let detached_header_row=header && b.y-next.y2>(b.y2-b.y).max(next.y2-next.y);
-            if detached_header_row || DOTS_PATTERN.is_match(&text)
+            let end_of_byline = byline_index == Some(i)
+                && crate::translation::author_names::candidate_label(&paras[i].raw_layout_label)
+                && crate::translation::author_names::affiliation_boundary(&text, &text_chars(curr.characters()));
+            if end_of_byline || detached_header_row || DOTS_PATTERN.is_match(&text)
                 || (inputs.config.split_short_lines
                     && b.x2 - b.x < width * inputs.config.short_line_split_factor)
                 || bullet
@@ -1008,6 +1042,9 @@ fn process_page(
                 paras[i].update(false)?;
                 new_para.update(false)?;
                 paras.insert(i + 1, new_para);
+                if byline_index.is_some_and(|index| i <= index) {
+                    byline_index = byline_index.map(|index| index + 1);
+                }
                 break;
             }
         }

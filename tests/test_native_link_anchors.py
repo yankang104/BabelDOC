@@ -4,7 +4,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 import pymupdf
-
 from babeldoc import _rust_il
 
 

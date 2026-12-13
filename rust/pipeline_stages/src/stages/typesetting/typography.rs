@@ -186,6 +186,7 @@ type Rect = (f64, f64, f64, f64);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ParagraphPlan {
+    pub byline: bool,
     pub role: Option<Role>,
     pub preferred_scale: Option<f64>,
     pub alignment: Alignment,
@@ -269,15 +270,27 @@ pub(super) fn page_plans(
             _ => "",
         };
         let size = p.style().and_then(|id| page.styles().get(id).font_size).filter(|s| s.is_finite() && *s > 0.);
-        if body_label(label) && let Some(s) = size { sizes.push(s); }
-        (label, size, p.bounding_box().as_ref().map(rect), *p.vertical())
+        let byline = matches!(p.translation_outcome(), babeldoc_ir::ParagraphTranslationOutcome::Translated {
+            path: babeldoc_ir::TranslationPath::AuthorNames, ..
+        });
+        if !byline && body_label(label) && let Some(s) = size { sizes.push(s); }
+        (label, size, p.bounding_box().as_ref().map(rect), *p.vertical(), byline)
     }).collect::<Vec<_>>();
     sizes.sort_by(f64::total_cmp);
     let body_size = sizes.get(sizes.len() / 2).copied().unwrap_or(f64::INFINITY);
     let first_page = page_offset == 0 && page.page_number().0 == 0;
     let crop = rect(page.cropbox());
-    records.into_iter().map(|(label, size, area, vertical)| {
+    records.into_iter().map(|(label, size, area, vertical, byline)| {
         let size = size.unwrap_or(10.);
+        if byline {
+            return ParagraphPlan {
+                byline: true,
+                alignment: area.map_or(Alignment::Left, |b| source_alignment(b, &physical,
+                    source_column(b, &columns, size, true).or(Some(crop)), size)),
+                single_line: area.is_some_and(|b| b.3 - b.1 < 1.6 * size),
+                ..Default::default()
+            };
+        }
         let role = role(label, first_page, size, body_size);
         let preferred_scale = role
             .and_then(|role| styles.get(&role))

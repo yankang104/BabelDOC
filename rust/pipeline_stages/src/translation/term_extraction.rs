@@ -27,7 +27,7 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 ### Translation Rules
 1. Translate each term into {target_language}.
 2. If in the reference glossary, use its translation exactly.
-3. Keep proper names in original language unless a well-known translation exists.
+3. {proper_names_rule}
 4. Ensure consistent translations.
 
 {reference_glossary_section}
@@ -222,6 +222,12 @@ fn make_batch(
     let reference = reference_glossary_section(user_glossaries, &text);
     let values = std::collections::HashMap::from([
         ("target_language", lang_out),
+        ("proper_names_rule", if page_index == 0 && tracking_page.paragraph.is_empty()
+            && super::author_names::chinese(lang_out) {
+            "For article bylines, give Chinese names or transliterations without affiliation markers; do not echo Latin names. For other proper names keep the original unless a well-known translation exists."
+        } else {
+            "Keep proper names in original language unless a well-known translation exists."
+        }),
         ("reference_glossary_section", reference.as_str()),
         (
             "example_output",

@@ -48,7 +48,7 @@ pub(super) enum Buffered {
         advance: f64,
         cid: u32,
         decode: Option<String>,
-        font: String,
+        font: Option<String>,
         font_descent: f64,
         font_xref: i64,
         vertical: bool,
@@ -698,12 +698,12 @@ impl Parser {
                                     advance: adv,
                                     cid,
                                     decode,
-                                    font: if f.name == "UNKNOW" {
-                                        f.name.clone()
+                                    // The decoding backend for a missing resource has no
+                                    // usable PDF font key. Preserve that fact in the style.
+                                    font: if f.name == "UNKNOW" && f.xref == 0 {
+                                        None
                                     } else {
-                                        tokens::canonical_name(
-                                            st.font.as_deref().unwrap_or(&f.name),
-                                        )
+                                        Some(tokens::canonical_name(st.font.as_deref().unwrap_or(&f.name)))
                                     },
                                     font_descent: self
                                         .projected_descents
@@ -832,7 +832,7 @@ impl Parser {
                     }
                     let style = self.styles.push(ir::CharacterStyle {
                         graphic_state: gs,
-                        font_key: Some(font),
+                        font_key: font,
                         font_size: Some(size),
                     });
                     let decode_status = match decode {

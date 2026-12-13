@@ -6,6 +6,7 @@ from pymupdf import Document
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 from babeldoc.format.pdf.translation_config import TranslateResult
 from babeldoc.format.pdf.translation_config import TranslationConfig
+from babeldoc.format.pdf.translation_config import TranslationSummary
 
 logger = logging.getLogger(__name__)
 
@@ -37,95 +38,31 @@ class ResultMerger:
         dual_file_name_no_watermark = (
             f"{basename}{debug_suffix}.{self.config.lang_out}.dual.pdf"
         )
-        results = {k: v for k, v in results.items() if v is not None}
-        # Sort results by part index
-        sorted_results = dict(sorted(results.items()))
-        first_result = next(iter(sorted_results.values()))
+        parts = [part for _, part in sorted(results.items()) if part is not None]
 
-        # Initialize paths for merged files
-        merged_mono_path = None
-        merged_dual_path = None
-        merged_no_watermark_mono_path = None
-        merged_no_watermark_dual_path = None
-        try:
-            # Merge monolingual PDFs if they exist
-            if (
-                any(r.mono_pdf_path for r in results.values())
-                and not self.config.no_mono
-            ):
-                merged_mono_path = self._merge_pdfs(
-                    [
-                        r.mono_pdf_path
-                        for r in sorted_results.values()
-                        if r.mono_pdf_path
-                    ],
-                    mono_file_name,
-                    tag="merged_mono",
+        # A write error aborts the result, including its coverage report.
+        merged_mono_path = merged_dual_path = None
+        merged_no_watermark_mono_path = merged_no_watermark_dual_path = None
+        if not self.config.no_mono:
+            merged_mono_path = self._merge_pdfs(
+                [r.mono_pdf_path for r in parts if r.mono_pdf_path],
+                mono_file_name, tag="merged_mono",
+            )
+            if any(r.mono_pdf_path != r.no_watermark_mono_pdf_path for r in parts):
+                merged_no_watermark_mono_path = self._merge_pdfs(
+                    [r.no_watermark_mono_pdf_path for r in parts if r.no_watermark_mono_pdf_path],
+                    mono_file_name_no_watermark, tag="merged_no_watermark_mono",
                 )
-        except Exception as e:
-            logger.error(f"Error merging monolingual PDFs: {e}")
-            merged_mono_path = None
-
-        try:
-            # Merge dual-language PDFs if they exist
-            if (
-                any(r.dual_pdf_path for r in results.values())
-                and not self.config.no_dual
-            ):
-                merged_dual_path = self._merge_pdfs(
-                    [
-                        r.dual_pdf_path
-                        for r in sorted_results.values()
-                        if r.dual_pdf_path
-                    ],
-                    dual_file_name,
-                    tag="merged_dual",
+        if not self.config.no_dual:
+            merged_dual_path = self._merge_pdfs(
+                [r.dual_pdf_path for r in parts if r.dual_pdf_path],
+                dual_file_name, tag="merged_dual",
+            )
+            if any(r.dual_pdf_path != r.no_watermark_dual_pdf_path for r in parts):
+                merged_no_watermark_dual_path = self._merge_pdfs(
+                    [r.no_watermark_dual_pdf_path for r in parts if r.no_watermark_dual_pdf_path],
+                    dual_file_name_no_watermark, tag="merged_no_watermark_dual",
                 )
-        except Exception as e:
-            logger.error(f"Error merging dual-language PDFs: {e}")
-            merged_dual_path = None
-
-        if any(
-            r.dual_pdf_path != r.no_watermark_dual_pdf_path
-            or r.mono_pdf_path != r.no_watermark_mono_pdf_path
-            for r in results.values()
-        ):
-            try:
-                # Merge no-watermark PDFs if they exist
-                if (
-                    any(r.no_watermark_mono_pdf_path for r in results.values())
-                    and not self.config.no_mono
-                ):
-                    merged_no_watermark_mono_path = self._merge_pdfs(
-                        [
-                            r.no_watermark_mono_pdf_path
-                            for r in sorted_results.values()
-                            if r.no_watermark_mono_pdf_path
-                        ],
-                        mono_file_name_no_watermark,
-                        tag="merged_no_watermark_mono",
-                    )
-            except Exception as e:
-                logger.error(f"Error merging no-watermark PDFs: {e}")
-                merged_no_watermark_mono_path = None
-
-            try:
-                if (
-                    any(r.no_watermark_dual_pdf_path for r in results.values())
-                    and not self.config.no_dual
-                ):
-                    merged_no_watermark_dual_path = self._merge_pdfs(
-                        [
-                            r.no_watermark_dual_pdf_path
-                            for r in sorted_results.values()
-                            if r.no_watermark_dual_pdf_path
-                        ],
-                        "merged_no_watermark_dual.pdf",
-                        tag="merged_no_watermark_dual",
-                    )
-            except Exception as e:
-                logger.error(f"Error merging no-watermark PDFs: {e}")
-                merged_no_watermark_dual_path = None
 
         auto_extracted_glossary_path = None
         if (
@@ -149,6 +86,13 @@ class ResultMerger:
             dual_pdf_path=merged_dual_path,
             auto_extracted_glossary_path=auto_extracted_glossary_path,
         )
+        summaries = [part.summary for part in parts if part.summary is not None]
+        if summaries:
+            merged_result.summary = TranslationSummary(
+                sum(part.translated for part in summaries),
+                sum(part.unresolved for part in summaries),
+                [page for part in summaries for page in part.pages],
+            )
         merged_result.no_watermark_mono_pdf_path = merged_no_watermark_mono_path
         merged_result.no_watermark_dual_pdf_path = merged_no_watermark_dual_path
 
@@ -164,7 +108,7 @@ class ResultMerger:
 
         # Calculate total time
         total_time = sum(
-            r.total_seconds for r in results.values() if hasattr(r, "total_seconds")
+            r.total_seconds for r in parts if hasattr(r, "total_seconds")
         )
         merged_result.total_seconds = total_time
 

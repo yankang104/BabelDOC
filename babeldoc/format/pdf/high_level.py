@@ -31,6 +31,7 @@ from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.split_manager import SplitManager
 from babeldoc.format.pdf.translation_config import TranslateResult
 from babeldoc.format.pdf.translation_config import TranslationConfig
+from babeldoc.format.pdf.translation_config import TranslationSummary
 from babeldoc.format.pdf.translation_config import WatermarkOutputMode
 from babeldoc.progress_monitor import ProgressMonitor
 from babeldoc.rust_callback_bridge import CallbackRun
@@ -619,9 +620,20 @@ def do_translate(
         rust_module = _rust_il
         rust_module.acquire_logging_run()
         rust_logging_started = True
-        links = PdfLinks.capture(original_pdf_path)
-        run_context = create_document_run_context(translation_config)
         start_time = time.time()
+        links = PdfLinks.capture(original_pdf_path)
+        if not any(translation_config.should_translate_page(n + 1) for n in range(links.page_count)):
+            pm.raise_if_cancelled()
+            result = TranslateResult(None, None)
+            result.original_pdf_path = original_pdf_path
+            result.total_seconds = time.time() - start_time
+            result.peak_memory_usage = None
+            result.total_valid_character_count = result.total_valid_text_token_count = 0
+            if not (translation_config.skip_translation or translation_config.only_parse_generate_pdf):
+                result.summary = TranslationSummary(0, 0, [])
+            pm.translate_done(result)
+            return result
+        run_context = create_document_run_context(translation_config)
         peak_memory_usage = 0
         with MemoryMonitor() as memory_monitor:
             # Check if split translation is enabled
@@ -684,6 +696,11 @@ def do_translate(
                                 ):
                                     results[i] = None
                                     continue
+
+                                if not should_translate_pages:
+                                    # Keep the unselected pages in both output layouts.
+                                    part_config.page_ranges = None
+                                    part_config.only_parse_generate_pdf = True
 
                                 # Only first part should do scanned detection if enabled
                                 if first_translated_part_dispatched:
@@ -752,7 +769,8 @@ def do_translate(
                                     links,
                                     split_point.start_page,
                                 )
-                                first_translated_part_dispatched = True
+                                if should_translate_pages:
+                                    first_translated_part_dispatched = True
                                 results[i] = result
 
                             except Exception as e:
@@ -1001,6 +1019,7 @@ def _rust_stage_configs(config, run_context, page_offset=0):
     }
     paragraph = {
         "page_offset": page_offset,
+        "lang_out": config.lang_out if not config.skip_translation else "",
         "translate_table_text": getattr(config, "translate_table_text", True),
         "debug": config.debug,
         "merge_alternating_line_numbers": config.merge_alternating_line_numbers,
@@ -1326,6 +1345,11 @@ def _do_translate_single(
                 None if glossary_path is None else Path(glossary_path)
             ),
         )
+        if not (translation_config.only_parse_generate_pdf or translation_config.skip_translation):
+            translated, unresolved, pages = rust_document.translation_summary()
+            result.summary = TranslationSummary(
+                translated, unresolved, [page + page_offset for page in pages]
+            )
         # only-parse keeps 0.6.4's single no-watermark group even in Both mode.
         if not translation_config.only_parse_generate_pdf:
             _copy_both_mode_outputs(result, translation_config)

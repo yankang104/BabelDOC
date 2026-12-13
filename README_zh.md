@@ -1,3 +1,9 @@
+## [BabelDOC · YK 分发版](https://github.com/yankang104/BabelDOC)
+
+请从[本仓库的发布页](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.1)下载 `BabelDOC 0.8.2+yk.1`，与 [pdf2zh-next 2.10.2+yk.1](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.1) 配套使用。Python 导入名仍为 `babeldoc`。
+
+下方徽标和 PyPI 安装说明对应[上游 BabelDOC](https://github.com/funstory-ai/BabelDOC)。
+
 <div align="center">
 
 <br/>

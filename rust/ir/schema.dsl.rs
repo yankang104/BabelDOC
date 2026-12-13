@@ -863,6 +863,7 @@ enum ParagraphOrigin {
 enum TranslationPath {
     Ordinary,
     LlmOnly,
+    AuthorNames,
 }
 
 /// Full 8-variant `IneligibleReason` preserved per `O2`.
@@ -892,6 +893,8 @@ enum TranslationFailureKind {
 enum PassthroughReason {
     Skipped { reason: SkipTranslationReason },
     InvisibleMetadata,
+    AuthorLine,
+    ProtectedSource,
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },

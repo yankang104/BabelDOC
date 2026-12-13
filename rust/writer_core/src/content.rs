@@ -1504,12 +1504,20 @@ fn writer_render_page<'a>(page: &'a WriterIrPage, o: &BuildOptions) -> Result<Re
             }
         }
         if o.track_links && !para.link_destination_ids().is_empty() {
+            // An affiliation marker may survive reflow as a source glyph or
+            // formula. Its own position is more precise than the paragraph's
+            // first glyph, especially when several affiliations share a box.
+            let retained: HashSet<i64> = characters[first_character..].iter()
+                .filter(|c| matches!(c.payload, CharacterPayloadRef::SourceGlyph { is_newline: false, .. }))
+                .filter_map(|c| c.link_anchor_id.filter(|id| *id < 0))
+                .collect();
             if let Some(character) = characters[first_character..].iter_mut().find(|character| {
                 matches!(character.payload,
                     CharacterPayloadRef::SourceGlyph { is_newline: false, .. }
                     | CharacterPayloadRef::RenderedGlyph { is_newline: false, .. })
             }) {
-                character.link_destination_ids = para.link_destination_ids().clone();
+                character.link_destination_ids.extend(para.link_destination_ids().iter()
+                    .copied().filter(|id| !retained.contains(id)));
             }
         }
     }

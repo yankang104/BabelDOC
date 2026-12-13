@@ -294,16 +294,24 @@ class OpenAITranslator(BaseTranslator):
             },
         ]
 
+    def do_llm_translate(self, text, rate_limit_params: dict = None):
+        if text is None:
+            return None
+        if rate_limit_params and (timeout := rate_limit_params.get("author_timeout")):
+            client = self.client.with_options(max_retries=0, timeout=timeout)
+            return self._llm_once(client, text, rate_limit_params)
+        return self._llm_with_retries(text, rate_limit_params)
+
     @retry(
         retry=retry_if_exception_type(openai.RateLimitError),
         stop=stop_after_attempt(100),
         wait=wait_exponential(multiplier=1, min=1, max=15),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
-    def do_llm_translate(self, text, rate_limit_params: dict = None):
-        if text is None:
-            return None
+    def _llm_with_retries(self, text, rate_limit_params):
+        return self._llm_once(self.client, text, rate_limit_params)
 
+    def _llm_once(self, client, text, rate_limit_params):
         options = {}
         if self.send_temperature:
             options.update(self.options)
@@ -318,7 +326,7 @@ class OpenAITranslator(BaseTranslator):
                 '{"input": "disable", "output": "disable"}'
             )
         try:
-            response = self.client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=self.model,
                 **options,
                 max_tokens=2048,

@@ -3,13 +3,17 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pymupdf
-
-from babeldoc.docvision.base_doclayout import YoloBox, YoloResult
+from babeldoc.docvision.base_doclayout import YoloBox
+from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.high_level import translate
-from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
+from babeldoc.format.pdf.translation_config import TranslationConfig
+from babeldoc.format.pdf.translation_config import WatermarkOutputMode
+from babeldoc.glossary import Glossary
+from babeldoc.glossary import GlossaryEntry
 
 
 class FixedLayout:
@@ -47,7 +51,539 @@ class LocalTranslator:
         return f"</b{identifier}>", rf"<\s*/\s*b\s*{identifier}\s*>"
 
 
+class BodyCache:
+    def __init__(self):
+        self.values = {}
+        self.writes = []
+
+    def get(self, kind, text):
+        return self.values.get((kind, text))
+
+    def set(self, kind, text, response):
+        self.writes.append(kind)
+        self.values[kind, text] = response
+
+
+class BodyTranslator(LocalTranslator):
+    def __init__(self, count, plain=False, bad_batch=None):
+        self.count = count
+        self.plain = plain
+        self.bad_batch = bad_batch
+        self.requests = []
+
+    def do_llm_translate(self, text, rate_limit_params=None):
+        if self.plain:
+            raise NotImplementedError
+
+    def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+        batch = "## Here is the input:" in prompt
+        self.requests.append(("batch" if batch else "llm-single", kwargs.get("ignore_cache")))
+        if batch and self.bad_batch:
+            return self.bad_batch
+        return super().llm_translate(prompt, rate_limit_params)
+
+    def translate(self, text, **kwargs):
+        if self.plain:
+            self.requests.append(("plain", kwargs.get("ignore_cache")))
+        if self.count >= 1:
+            text = text.replace("Apples are red.", "苹果是红色的。")
+        if self.count >= 2:
+            text = text.replace("Oceans are blue.", "海洋是蓝色的。")
+        return text
+
+
+class BodyQualityTest(unittest.TestCase):
+    def run_pdf(self, translator, sheets=(("Apples are red.", "Oceans are blue."),), *, layout=None, **options):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "body.pdf"
+            with pymupdf.open() as pdf:
+                for lines in sheets:
+                    page = pdf.new_page(width=340, height=180)
+                    for y, line in zip((40, 90, 140), lines, strict=False):
+                        page.insert_text((25, y), line, fontsize=10)
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                translator, source, "en", "zh-CN", layout or FixedLayout(), no_dual=True,
+                output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                skip_clean=True, **options,
+            ))
+            if result.mono_pdf_path is None:
+                return result, None
+            with pymupdf.open(result.mono_pdf_path) as pdf:
+                text = "".join(page.get_text() for page in pdf)
+            return result, text
+
+    def test_missing_source_font_keeps_decoded_text_and_counts_one_unresolved(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "missing-font.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=340, height=180)
+                page.insert_text((25, 40), "Apples are red.", fontsize=10)
+                page.insert_text((25, 90), "Oceans are blue.", fontsize=10, fontname="cour")
+                stream = page.get_contents()[0]
+                pdf.update_stream(stream, pdf.xref_stream(stream).replace(b"/helv ", b"/Missing "))
+                pdf.save(source)
+            for plain in (False, True):
+                with self.subTest(plain=plain):
+                    translator = BodyTranslator(2, plain)
+                    result = translate(TranslationConfig(
+                        translator, source, "en", "zh-CN", FixedLayout(), no_dual=True,
+                        output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                        skip_clean=True,
+                    ))
+                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+                    self.assertEqual(len(translator.requests), 1)
+                    with pymupdf.open(result.mono_pdf_path) as pdf:
+                        text = pdf[0].get_text()
+                        self.assertIn("Apples are red.", text)
+                        self.assertIn("海洋", text)
+
+    def test_page_furniture_is_never_submitted_as_body(self):
+        class PageFurniture:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "header", 1: "page_footer", 2: "abandon"},
+                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                               for kind, area in enumerate(([20., 25., 300., 45.], [20., 75., 300., 100.],
+                                                           [20., 125., 300., 150.]))],
+                    )
+
+        for plain in (False, True):
+            with self.subTest(plain=plain):
+                translator = BodyTranslator(2, plain)
+                result, _ = self.run_pdf(translator, [("Apples are red.", "Oceans are blue.", "Apples are red.")],
+                                         layout=PageFurniture())
+                self.assertEqual(result.quality["outcome"], "no_content")
+                self.assertEqual(translator.requests, [])
+
+    def test_out_of_range_selection_returns_no_content_without_a_pdf(self):
+        split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
+        for strategy in (None, split):
+            for selected_only in (False, True):
+                with self.subTest(split=bool(strategy), selected_only=selected_only):
+                    translator = BodyTranslator(2)
+                    result, _ = self.run_pdf(
+                        translator, [("Apples are red.",), ("Oceans are blue.",)],
+                        pages="3", split_strategy=strategy, only_include_translated_page=selected_only,
+                    )
+                    self.assertEqual(result.quality, {"outcome": "no_content", "translated": 0, "unresolved": 0, "pages": []})
+                    self.assertIsNone(result.mono_pdf_path)
+                    self.assertIsNone(result.dual_pdf_path)
+                    self.assertEqual(translator.requests, [])
+        for option in ("skip_translation", "only_parse_generate_pdf"):
+            result, _ = self.run_pdf(BodyTranslator(0), pages="3", **{option: True})
+            self.assertIsNone(result.quality)
+
+    def test_unrendered_translation_is_unresolved_but_stays_cached(self):
+        class FixedReply(BodyTranslator):
+            def translate(self, text, **kwargs):
+                return reply
+
+        for reply, outcome in [
+            ("\U00031350。", "untranslated"), ("苹果\U00031350红。", "untranslated"),
+            ("苹果 \n是红色的。", "complete"), ("苹果\t是红色的。", "complete"),
+            ("翻译" * 11000, "untranslated"),
+        ]:
+            with self.subTest(reply=reply[:10], size=len(reply)):
+                cache = BodyCache()
+                result, text = self.run_pdf(FixedReply(0, plain=True), [("Apples are red.",)], body_cache=cache)
+                if len(reply) > 1000:
+                    self.assertIn("Apples are red.", text)
+                self.assertEqual(result.quality["outcome"], outcome, text[:40])
+                self.assertEqual(result.quality["unresolved"], int(outcome == "untranslated"))
+                self.assertEqual(cache.values, {("plain", "Apples are red."): reply})
+
+    def test_bibliography_metadata_is_excluded_from_coverage_and_cache_acceptance(self):
+        class ReferenceLayout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "reference_entry:1:0", 1: "reference_entry:1:1"},
+                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                               for kind, area in enumerate(([20., 25., 300., 45.], [20., 75., 300., 100.]))],
+                    )
+
+        for plain in (False, True):
+            for lines in [("Smith, A.",), ("Smith, A.", "Apples are red."),
+                          ("Apples are red.", "vol. 12, pp. 23-46"), ("Apples are red.", "12345")]:
+                with self.subTest(plain=plain, lines=lines):
+                    translator = BodyTranslator(2, plain)
+                    cache = BodyCache()
+                    result, text = self.run_pdf(translator, [lines], layout=ReferenceLayout(), body_cache=cache)
+                    if len(lines) == 1:
+                        self.assertEqual(result.quality["outcome"], "no_content")
+                        self.assertEqual(translator.requests, [])
+                    else:
+                        self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+                        self.assertEqual(cache.writes, ["plain" if plain else "batch"])
+                        self.assertIn("苹果", text)
+                    metadata = next(line for line in lines if line != "Apples are red.")
+                    self.assertIn(metadata.replace(" ", ""), text.replace(" ", "").replace("\n", ""))
+
+    def test_counts_final_paragraphs_once_after_fallback(self):
+        for plain in (False, True):
+            for count, outcome in enumerate(("untranslated", "partial", "complete")):
+                with self.subTest(plain=plain, outcome=outcome):
+                    translator = BodyTranslator(count, plain)
+                    result, text = self.run_pdf(translator, disable_same_text_fallback=False)
+                    self.assertIn("苹果" if count else "Apples", text)
+                    self.assertIn("海洋" if count == 2 else "Oceans", text)
+                    self.assertEqual(len(translator.requests), 2 if plain else 3 - count)
+                    self.assertEqual(result.quality, {
+                        "outcome": outcome, "translated": count, "unresolved": 2 - count,
+                        "pages": [] if count == 2 else [1],
+                    })
+
+    def test_cross_page_pair_counts_each_source_paragraph(self):
+        result, _ = self.run_pdf(BodyTranslator(1), [("Apples are red.",), ("Oceans are blue.",)])
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [2]})
+
+    def test_cross_column_pair_and_formula_page(self):
+        class Columns:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "cross_column_body:0:start", 1: "cross_column_body:0:continuation", 2: "isolate_formula"},
+                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                               for kind, area in [(0, [15., 105., 160., 143.]), (1, [180., 15., 328., 47.]),
+                                                  (2, [20., 58., 156., 86.])]],
+                    )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "columns.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=340, height=180)
+                page.insert_text((25, 125), "Apples are red.", fontsize=10)
+                page.insert_text((190, 35), "Oceans are blue.", fontsize=10)
+                page = pdf.new_page(width=340, height=180)
+                page.insert_text((25, 75), "E = mc2", fontsize=10)
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                BodyTranslator(1), source, "en", "zh-CN", Columns(), no_dual=True,
+                output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                skip_clean=True,
+            ))
+            self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+            with pymupdf.open(result.mono_pdf_path) as pdf:
+                self.assertIn("苹果", pdf[0].get_text())
+                self.assertIn("Oceans", pdf[0].get_text())
+                self.assertIn("mc2", pdf[1].get_text())
+
+    def test_write_failure_has_no_coverage_conclusion(self):
+        from babeldoc.format.pdf.result_merger import ResultMerger
+        from babeldoc.format.pdf.translation_config import TranslateResult
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            config = TranslationConfig(
+                BodyTranslator(2), Path(directory) / "input.pdf", "en", "zh-CN",
+                FixedLayout(), no_dual=True, output_dir=directory,
+                auto_extract_glossary=False, use_rich_pbar=False,
+            )
+            part = TranslateResult(Path(directory) / "part.pdf", None)
+            with patch.object(ResultMerger, "_merge_pdfs", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    ResultMerger(config).merge_results({0: part})
+
+    def test_network_failure_never_commits(self):
+        class Offline(BodyTranslator):
+            def llm_translate(self, prompt, **kwargs):
+                raise TimeoutError("offline")
+
+        cache = BodyCache()
+        with self.assertRaisesRegex(TimeoutError, "offline"):
+            self.run_pdf(Offline(2), body_cache=cache)
+        self.assertEqual(cache.writes, [])
+
+    def test_no_content_and_explicit_skip(self):
+        result, _ = self.run_pdf(BodyTranslator(0), sheets=[("12345", "67890")])
+        self.assertEqual(result.quality, {"outcome": "no_content", "translated": 0, "unresolved": 0, "pages": []})
+        for option in ("skip_translation", "only_parse_generate_pdf"):
+            result, _ = self.run_pdf(BodyTranslator(0), **{option: True})
+            self.assertIsNone(result.quality)
+
+    def test_split_and_selected_pages_retain_source_numbers(self):
+        sheets = [("These remain unchanged.", "They remain unchanged."),
+                  ("Apples are red.", "Oceans are blue.")]
+        split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
+        result, _ = self.run_pdf(BodyTranslator(2), sheets, split_strategy=split)
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 2, "unresolved": 2, "pages": [1]})
+        for strategy in (None, split):
+            result, _ = self.run_pdf(BodyTranslator(0), sheets, pages="2", split_strategy=strategy)
+            self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [2]})
+
+    def test_body_cache_only_commits_accepted_requests(self):
+        for invalid in ("not json", '[{"id":0,"output":"苹果"},{"id":0,"output":"海洋"}]'):
+            with self.subTest(invalid=invalid):
+                cache = BodyCache()
+                translator = BodyTranslator(2, bad_batch=invalid)
+                self.run_pdf(translator, body_cache=cache)
+                self.assertEqual(cache.writes, ["llm-single", "llm-single"])
+                self.assertEqual(translator.requests, [("batch", True), ("llm-single", True), ("llm-single", True)])
+                translator.bad_batch = None
+                for _ in range(2):
+                    result, _ = self.run_pdf(translator, body_cache=cache)
+                    self.assertEqual(result.quality["outcome"], "complete")
+                self.assertEqual(cache.writes, ["llm-single", "llm-single", "batch"])
+                self.assertEqual(translator.requests[3:], [("batch", True)])
+
+    def test_echo_never_commits_even_if_fallback_disabled(self):
+        for plain, disabled, calls in [(False, True, 1), (False, False, 3), (True, False, 2)]:
+            with self.subTest(plain=plain, disabled=disabled):
+                cache = BodyCache()
+                translator = BodyTranslator(0, plain)
+                result, _ = self.run_pdf(translator, body_cache=cache, disable_same_text_fallback=disabled)
+                self.assertEqual(result.quality["outcome"], "untranslated")
+                self.assertEqual(len(translator.requests), calls)
+                self.assertEqual(cache.writes, [])
+
+    def test_plain_hits_and_user_protection(self):
+        cache = BodyCache()
+        translator = BodyTranslator(1, plain=True)
+        for _ in range(2):
+            result, _ = self.run_pdf(translator, body_cache=cache)
+            self.assertEqual(result.quality["outcome"], "partial")
+        self.assertEqual(cache.writes, ["plain"])
+        self.assertEqual(translator.requests, [("plain", True)] * 3)
+        for plain in (False, True):
+            result, _ = self.run_pdf(BodyTranslator(1, plain), glossaries=[
+                Glossary("manual", [GlossaryEntry("Oceans are blue.", "Oceans are blue.")])
+            ])
+            self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+
+
+class BylineLayout:
+    def handle_document(self, pages, pdf, config, save_debug_image):
+        for page in pages:
+            yield page, YoloResult({0: "title", 1: "plain text"}, boxes=[
+                YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                for kind, area in [(0, [15., 20., 420., 48.]), (1, [15., 65., 420., 96.])]
+            ])
+
+
 class TranslationLayoutTest(unittest.TestCase):
+    def test_single_byline_body_scope_matches_ordinary_and_llm(self):
+        class Recorder(BodyTranslator):
+            def __init__(self, plain):
+                super().__init__(0, plain=plain)
+                self.body = []
+                self.authors = []
+
+            def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                if "author-names/v1" in prompt:
+                    items = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                    self.authors.extend(item["input"] for item in items)
+                    return json.dumps([{"id": item["id"], "output": "诺拉·贝尔"} for item in items])
+                return super().llm_translate(prompt, rate_limit_params, **kwargs)
+
+            def translate(self, text, **kwargs):
+                self.body.append(text)
+                return "沿海生态系统" if "Coastal" in text else "普通正文"
+
+        # No affiliation, explicit author label or rich placeholder: only size signals a byline.
+        for size, part, original_page, is_byline in [
+            (8, 0, 1, True), (8.5, 0, 1, False), (8, 1, 1, False), (8, 0, 2, False),
+        ]:
+            with self.subTest(size=size, part=part, original_page=original_page), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+                source = Path(directory) / "single.pdf"
+                with pymupdf.open() as pdf:
+                    if original_page == 2:
+                        pdf.new_page(width=440, height=180).insert_text(
+                            (25, 40), "Skip this first page", fontsize=13,
+                        )
+                    page = pdf.new_page(width=440, height=180)
+                    page.insert_text((25, 40), "Coastal ecosystems and rainfall", fontsize=13)
+                    page.insert_text((25, 85), "Nora Bell", fontsize=10)
+                    page.insert_text((page.search_for("Bell")[0].x1 + 3, 83), "a", fontsize=size)
+                    pdf.save(source)
+                body_scope = {}
+                for mode in ("ordinary", "llm"):
+                    translator = Recorder(plain=mode == "ordinary")
+                    config = TranslationConfig(
+                        translator, source, "en", "zh-CN", BylineLayout(), no_dual=True,
+                        pages=str(original_page), only_include_translated_page=True,
+                        output_dir=directory, working_dir=Path(directory) / mode, pool_max_workers=1,
+                        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                        disable_rich_text_translate=True, disable_same_text_fallback=True,
+                    )
+                    config._capture_part_index = part
+                    result = translate(config)
+                    with pymupdf.open(result.mono_pdf_path) as pdf:
+                        self.assertEqual(len(pdf), 1)
+                        if original_page == 2:
+                            self.assertIn("普通正文", pdf[0].get_text())
+                    self.assertTrue(any("Coastal" in text for text in translator.body))
+                    body_scope[mode] = any("Nora Bell" in text for text in translator.body)
+                    self.assertEqual(translator.authors, ["Nora Bell"] if is_byline and mode == "llm" else [])
+                self.assertEqual(body_scope, {"ordinary": not is_byline, "llm": not is_byline})
+
+    def test_two_author_links_target_distinct_lines_in_one_affiliation_block(self):
+        class Layout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: 'title', 1: 'plain text'}, boxes=[
+                        YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                        for kind, area in [(0, [15., 15., 370., 46.]), (1, [15., 55., 370., 80.]),
+                                           (1, [15., 90., 370., 140.])]
+                    ])
+
+        class Translator(LocalTranslator):
+            def translate(self, text, **kwargs):
+                return text.replace('Nora Bell', '诺拉').replace('Alex Finch', '芬奇')
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / 'linked.pdf'
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=390, height=190)
+                page.insert_text((25, 37), 'Patterns of rainfall in mountain valleys', fontsize=13)
+                page.insert_text((25, 72), 'Nora Bell 1, Alex Finch 2', fontsize=11)
+                for marker, label, y in [('1', 'North University', 107), ('2', 'South University', 123)]:
+                    page.insert_text((25, y), f'{marker} {label}', fontsize=9)
+                    target = page.search_for(label)[0]
+                    page.insert_link({'kind': pymupdf.LINK_GOTO, 'from': page.search_for(marker)[0],
+                                      'page': 0, 'to': pymupdf.Point(25, target.y0)})
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                Translator(), source, 'en', 'zh-CN', Layout(), output_dir=directory,
+                working_dir=Path(directory) / 'work', pool_max_workers=1, no_dual=False,
+                auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                disable_same_text_fallback=True,
+            ))
+            for path in [result.mono_pdf_path, result.dual_pdf_path]:
+                with pymupdf.open(path) as pdf:
+                    page = pdf[0]
+                    self.assertIn('诺拉', page.get_text())
+                    left = page.search_for('诺拉')[0].x0 - 2
+                    links = sorted((link for link in page.get_links() if link['from'].x0 >= left),
+                                   key=lambda link: link['from'].x0)
+                    self.assertEqual(len(links), 2)
+                    for link, label in zip(links, ['North University', 'South University'], strict=False):
+                        self.assertAlmostEqual(link['to'].y, page.search_for(label)[-1].y0, delta=4)
+
+    def test_merged_byline_affiliation_and_email_and_nonblocking_fallback(self):
+        class MergedLayout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "title", 1: "plain text"}, boxes=[
+                        YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                        for kind, area in [(0, [15., 20., 420., 48.]), (1, [15., 55., 420., 135.])]
+                    ])
+
+        class Gateway(LocalTranslator):
+            def __init__(self, reply):
+                self.reply = reply
+                self.requests = []
+
+            def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                if 'author-names/v1' in prompt:
+                    self.requests.append(json.loads(prompt.rsplit('## Here is the input:', 1)[1]))
+                    if self.reply is None:
+                        raise TimeoutError()
+                    return json.dumps([{'id': i, 'output': self.reply} for i in range(2)])
+                return super().llm_translate(prompt, rate_limit_params, **kwargs)
+
+            def translate(self, text, **kwargs):
+                return text.replace('North Coast University', '北岸大学')
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / 'merged.pdf'
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=440, height=180)
+                page.insert_text((25, 40), 'Coastal ecosystems and rainfall', fontsize=13)
+                page.insert_text((25, 76), 'R. Lake*, and A. J. Reed', fontsize=11)
+                page.insert_text((25, 92), 'North Coast University', fontsize=9)
+                page.insert_text((25, 106), 'contact@example.test', fontsize=8)
+                pdf.save(source)
+            for reply, calls in [('莱克', 1), (None, 2), ('安' * 32, 1)]:
+                with self.subTest(reply=reply):
+                    translator = Gateway(reply)
+                    result = translate(TranslationConfig(
+                        translator, source, 'en', 'zh-CN', MergedLayout(),
+                        output_dir=directory, working_dir=Path(directory) / 'work', pool_max_workers=1,
+                        auto_extract_glossary=False, no_dual=False, use_rich_pbar=False,
+                        skip_scanned_detection=True, disable_same_text_fallback=True,
+                    ))
+                    self.assertEqual(len(translator.requests), calls)
+                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+                    for batch in translator.requests:
+                        self.assertEqual([item['input'] for item in batch], ['R. Lake', 'A. J. Reed'])
+                    for path in [result.mono_pdf_path, result.dual_pdf_path]:
+                        with pymupdf.open(path) as pdf:
+                            text = ''.join(p.get_text() for p in pdf)
+                            self.assertIn('北岸大学', text)
+                            self.assertIn('contact@example.test', text)
+                            self.assertIn('莱克' if reply == '莱克' else 'R. Lake', text)
+                            self.assertNotIn('安安', text)
+
+    def test_mixed_byline_repairs_only_untranslated_names_and_respects_user_glossary(self):
+        class BylineTranslator(LocalTranslator):
+            def __init__(self, repair):
+                self.repair = repair
+                self.requests = []
+
+            def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                if "### Extraction Rules" in prompt:
+                    return json.dumps([{"src": "Lena Vale", "tgt": "Lena Vale"}])
+                if "## Here is the input:" in prompt:
+                    items = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                    if "author-names/v1" in prompt:
+                        self.requests.append((prompt, items))
+                        return json.dumps({"names": [
+                            {"id": item["id"], "output": self.repair if len(self.requests) > 1
+                             else self.translate(item["input"])} for item in reversed(items)
+                        ]})
+                return super().llm_translate(prompt, rate_limit_params, **kwargs)
+
+            def translate(self, text, **kwargs):
+                return (text.replace("A comparative study of coastal ecosystems", "沿海生态系统的比较研究")
+                        .replace("Nora Bell", "诺拉·贝尔").replace("Paul Finch", "保罗·芬奇").replace(", ", "、"))
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "byline.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=440, height=180)
+                page.insert_text((25, 40), "A comparative study of coastal ecosystems", fontsize=12)
+                page.insert_text((25, 85), "Nora Bell a, Lena Vale [12], Paul Finch a,*", fontsize=10)
+                marker = page.search_for("12")[0]
+                page.insert_link({"kind": pymupdf.LINK_URI, "from": marker, "uri": "https://example.test/lab"})
+                pdf.save(source)
+            for user_target, reply, expected, calls in [
+                (None, "莉娜·韦尔", "莉娜·韦尔", 1),
+                (None, "<b>莉娜·韦尔</b>", "Lena Vale", 1),
+                ("莉娜·韦尔", "", "莉娜·韦尔", 0),
+                ("Lena Vale", "", "Lena Vale", 0),
+            ]:
+                with self.subTest(user_target=user_target, reply=reply):
+                    translator = BylineTranslator(reply)
+                    glossary = [Glossary("custom", [GlossaryEntry("Lena Vale", user_target)])] if user_target else []
+                    result = translate(TranslationConfig(
+                        translator, source, "en", "zh-CN", BylineLayout(), no_dual=True,
+                        output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                        glossaries=glossary, auto_extract_glossary=True, save_auto_extracted_glossary=False,
+                        use_rich_pbar=False, skip_scanned_detection=True,
+                    ))
+                    with pymupdf.open(result.mono_pdf_path) as pdf:
+                        page = pdf[0]
+                        text = page.get_text()
+                        self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+                        self.assertIn(expected, text)
+                        self.assertLess(text.index("诺拉·贝尔"), text.index(expected))
+                        self.assertLess(text.index(expected), text.index("保罗·芬奇"))
+                        self.assertEqual(len(translator.requests), 1 + calls)
+                        requested = [[item["input"] for item in batch] for _, batch in translator.requests]
+                        self.assertEqual(requested[0], ["Nora Bell", "Paul Finch"] if user_target else
+                                         ["Nora Bell", "Lena Vale", "Paul Finch"])
+                        if calls:
+                            self.assertEqual(requested[1], ["Lena Vale"])
+                        for prompt, _ in translator.requests:
+                            self.assertNotIn("| Lena Vale | Lena Vale |", prompt)
+                        self.assertTrue(any(link.get("uri") == "https://example.test/lab" and
+                                            any(link["from"].intersects(box) for box in page.search_for("12"))
+                                            for link in page.get_links()))
+
     def test_table_switch_preserves_cells_without_disabling_caption_or_body(self):
         class TableLayout:
             def handle_document(self, pages, pdf, config, save_debug_image):
@@ -80,6 +616,8 @@ class TranslationLayoutTest(unittest.TestCase):
                     )
                     config.translate_table_text = enabled
                     result = translate(config)
+                    self.assertEqual(result.quality, {"outcome": "complete", "translated": 4 if enabled else 2,
+                                                          "unresolved": 0, "pages": []})
                     with pymupdf.open(result.mono_pdf_path) as pdf:
                         text = pdf[0].get_text()
                         self.assertIn("清晰的正文段落", text)
@@ -237,7 +775,7 @@ class TranslationLayoutTest(unittest.TestCase):
                 author = next(span for span in spans if "Author Name" in span["text"])
                 self.assertEqual(author["font"], original["font"])
                 self.assertAlmostEqual(author["size"], original["size"], places=3)
-                for actual, expected in zip(author["bbox"], original["bbox"]):
+                for actual, expected in zip(author["bbox"], original["bbox"], strict=False):
                     self.assertAlmostEqual(actual, expected, places=2)
                 self.assertIn("清晰的正文段落", output[0].get_text())
                 with pymupdf.open(source) as original_pdf:
@@ -266,8 +804,9 @@ class TranslationLayoutTest(unittest.TestCase):
                                   "uri": "https://example.test/reference"})
                 pdf.save(source)
             translator = RetryTranslator()
+            cache = BodyCache()
             result = translate(TranslationConfig(
-                translator, source, "en", "zh-CN", FixedLayout(),
+                translator, source, "en", "zh-CN", FixedLayout(), body_cache=cache,
                 output_dir=directory, working_dir=Path(directory) / "work",
                 no_dual=True, auto_extract_glossary=False, save_auto_extracted_glossary=False,
                 skip_scanned_detection=True, use_rich_pbar=False,
@@ -275,6 +814,9 @@ class TranslationLayoutTest(unittest.TestCase):
                 watermark_output_mode=WatermarkOutputMode.NoWatermark,
             ))
             self.assertEqual(translator.retries, 2)
+            self.assertEqual(cache.writes, ["llm-single"])
+            self.assertRegex(next(iter(cache.values.values())), r"\{v\d+\}")
+            self.assertEqual(result.quality["outcome"], "complete")
             with pymupdf.open(result.mono_pdf_path) as pdf:
                 self.assertIn("清晰的正文段落", pdf[0].get_text())
                 self.assertIn("12", pdf[0].get_text())

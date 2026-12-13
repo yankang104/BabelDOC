@@ -2,8 +2,8 @@
 //! legacy LLM-only translation stage.
 
 use babeldoc_ir::{
-    FormulaPool, ParagraphLayoutRole, ParagraphOrigin, StylesAndFormulasIrDocument,
-    StylesAndFormulasParagraph,
+    FormulaPool, ParagraphLayoutRole, ParagraphOrigin, StylePool, StylesAndFormulasIrDocument,
+    StylesAndFormulasParagraph, StylesAndFormulasParagraphContent,
 };
 
 use super::ordinary::{PageTracking, ParagraphTracking};
@@ -101,6 +101,8 @@ pub struct ParagraphFacts {
     pub box_x: Option<f64>,
     pub box_y2: Option<f64>,
     pub title: bool,
+    pub font_size: Option<f64>,
+    pub has_superscript: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -139,11 +141,27 @@ pub fn is_body_role(role: &ParagraphLayoutRole) -> bool {
     matches!(role, ParagraphLayoutRole::LlmBody)
 }
 
-fn preserve_source_layout(label: Option<&str>) -> bool {
+pub fn preserve_source_layout(label: Option<&str>) -> bool {
     matches!(
         label,
         Some("abandon" | "header" | "page_header" | "page_header_hybrid" | "footer" | "page_footer")
     )
+}
+
+/// Largest styled source run and whether a smaller run suggests a byline marker.
+pub fn byline_typography(
+    content: &[StylesAndFormulasParagraphContent],
+    styles: &StylePool,
+) -> (Option<f64>, bool) {
+    let mut sizes = content.iter().filter_map(|part| match part {
+        StylesAndFormulasParagraphContent::StyledSourceText { value } => {
+            styles.get(*value.style()).font_size
+        }
+        StylesAndFormulasParagraphContent::Formula { .. } => None,
+    });
+    let largest = sizes.clone().max_by(f64::total_cmp);
+    let has_superscript = largest.is_some_and(|size| sizes.any(|s| s < 0.85 * size));
+    (largest, has_superscript)
 }
 
 pub fn paragraph_facts_from_ir(
@@ -175,6 +193,7 @@ pub fn paragraph_facts_from_ir(
         box_x: paragraph.bounding_box().map(|b| b.x),
         box_y2: paragraph.bounding_box().map(|b| b.y2),
         title,
+        ..Default::default()
     }
 }
 
@@ -210,71 +229,17 @@ fn eligible(p: &ParagraphFacts, min_text_length: usize, body: bool, author: bool
         && (!body || is_body(p.layout_label.as_deref()))
 }
 
-fn looks_like_author_list(text: &str) -> bool {
-    let mut without_placeholders = String::with_capacity(text.len());
-    let mut in_placeholder = false;
-    for character in text.chars() {
-        match character {
-            '{' => in_placeholder = true,
-            '}' => in_placeholder = false,
-            _ if !in_placeholder => without_placeholders.push(character),
-            _ => {}
-        }
-    }
-    let names = without_placeholders
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
-    if !(2..=20).contains(&names.len()) || text.chars().count() > 240 {
-        return false;
-    }
-    names.iter().all(|name| {
-        let name = name.trim_end_matches(|character: char| {
-            matches!(character, '*' | '∗' | '†' | '‡' | '0'..='9')
-        });
-        let parts = name.split_whitespace().collect::<Vec<_>>();
-        (2..=4).contains(&parts.len())
-            && parts.iter().all(|part| {
-                part.chars()
-                    .all(|character| character.is_alphabetic() || matches!(character, '-' | '\'' | '.'))
-            })
-    })
-}
-
-fn author_rows(paragraphs: &[ParagraphFacts]) -> std::collections::HashSet<usize> {
-    let Some((title_index, title)) = paragraphs.iter().enumerate().find(|(_, paragraph)| {
-        paragraph.title
-            && paragraph
-                .unicode
-                .as_deref()
-                .is_some_and(|text| text.split_whitespace().count() >= 5)
-    }) else {
-        return std::collections::HashSet::new();
-    };
-    if title.unicode.as_deref().is_none_or(|text| text.chars().count() < 25) {
-        return std::collections::HashSet::new();
-    }
-    let candidate_index = title_index + 1;
-    let Some(candidate) = paragraphs.get(candidate_index) else {
-        return std::collections::HashSet::new();
-    };
-    if !is_body(candidate.layout_label.as_deref())
-        || !candidate
-            .unicode
-            .as_deref()
-            .is_some_and(looks_like_author_list)
-    {
-        return std::collections::HashSet::new();
-    }
-    [candidate_index].into_iter().collect()
-}
-
 /// Produces submissions in source order. `multi_paragraph_id` is assigned at
 /// submission time, before any worker can finish.
 pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Vec<BatchPlan> {
+    let authors = pages.first().and_then(|page| super::author_names::detect(page, |_| None));
+    plan_body_batches(pages, min_text_length, authors.as_ref())
+}
+
+pub fn plan_body_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize,
+                         byline: Option<&super::author_names::Byline>) -> Vec<BatchPlan> {
     let mut translated = std::collections::HashSet::<ParagraphId>::new();
-    let authors = pages.iter().map(|page| author_rows(page)).collect::<Vec<_>>();
+    let author = |page, index| page == 0 && byline.is_some_and(|b| b.rows.iter().any(|(i, _)| *i == index));
     let mut batches = Vec::new();
     let mut next_id = 1usize;
     for page in 0..pages.len().saturating_sub(1) {
@@ -282,7 +247,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
             .iter()
             .enumerate()
             .filter(|(index, p)| {
-                eligible(p, min_text_length, true, authors[page].contains(index))
+                eligible(p, min_text_length, true, author(page, *index))
             })
             .map(|(index, _)| ParagraphId { page, index })
             .filter(|id| !translated.contains(id))
@@ -295,7 +260,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                     p,
                     min_text_length,
                     true,
-                    authors[page + 1].contains(index),
+                    author(page + 1, *index),
                 )
             })
             .map(|(index, _)| ParagraphId {
@@ -330,7 +295,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
             .iter()
             .enumerate()
             .filter(|(index, p)| {
-                eligible(p, min_text_length, true, authors[page].contains(index))
+                eligible(p, min_text_length, true, author(page, *index))
             })
             .map(|(index, _)| ParagraphId { page, index })
             .filter(|id| !translated.contains(id))
@@ -399,7 +364,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
             if paragraph.cid {
                 continue;
             }
-            if authors[page].contains(&index)
+            if author(page, index)
                 || preserve_source_layout(paragraph.layout_label.as_deref())
             {
                 continue;

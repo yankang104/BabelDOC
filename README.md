@@ -1,3 +1,9 @@
+## [BabelDOC · YK distribution](https://github.com/yankang104/BabelDOC)
+
+Install `BabelDOC 0.8.2+yk.1` from [this fork’s release](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.1) to use it with [pdf2zh-next 2.10.2+yk.1](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.1). The Python import remains `babeldoc`.
+
+The badges and PyPI instructions below refer to [upstream BabelDOC](https://github.com/funstory-ai/BabelDOC).
+
 <div align="center">
 
 <br/>
