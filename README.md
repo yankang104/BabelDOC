@@ -10,9 +10,9 @@
 
 ## 在 Zotero 中使用
 
-从同一份 YK 正式发布下载 `zotero-pdf-2-zh.xpi` 和 `server.zip`。Windows x64 用户安装 uv 和 Python 3.12，完整解压服务包并启动 `server/Start-Server-Windows.cmd`。在 Zotero 中从文件安装 XPI，打开 PDF2zh 设置并检查 `http://127.0.0.1:8891`。首次启动需要联网准备依赖，首次翻译还会下载模型和字体。
+从同一份 YK 正式发布下载 `zotero-pdf-2-zh.xpi` 和 `server.zip`。Windows x64 用户安装 uv 和 Python 3.12，完整解压服务包并启动 `server/Start-Server-Windows.cmd`。在 Zotero 中从文件安装 XPI，打开 PDF2zh 设置，填写终端显示的地址并检查连接。默认地址为 `http://127.0.0.1:8891`，端口被旧版占用时新版会另选端口。首次启动需要联网准备依赖，首次翻译还会下载模型和字体。
 
-YK Server 4.2.5 已配套以下两个引擎，使用插件时无需单独安装。旧环境请保留在原目录，避免混用不同版本。在线翻译会将待译文本发给所选服务商。
+YK Server 4.2.6 已配套以下两个引擎，使用插件时无需单独安装。旧环境请保留在原目录，避免混用不同版本。在线翻译会将待译文本发给所选服务商。
 
 | 组件 | 配套版本 | 负责的工作 |
 | --- | --- | --- |
