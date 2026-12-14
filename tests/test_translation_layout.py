@@ -159,6 +159,50 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(result.quality["outcome"], "no_content")
                 self.assertEqual(translator.requests, [])
 
+    def test_cropped_text_is_replayed_without_requests_or_coverage(self):
+        class Capture(BodyTranslator):
+            def __init__(self):
+                super().__init__(2, plain=True)
+                self.inputs = []
+
+            def translate(self, text, **kwargs):
+                self.inputs.append(text)
+                return super().translate(text, **kwargs)
+
+        for visible in (True, False):
+            with self.subTest(visible=visible), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+                source = Path(directory) / "cropped.pdf"
+                lines = ["Apples are red.", "Oceans are blue."] if visible else []
+                with pymupdf.open() as doc:
+                    page = doc.new_page(width=340, height=180)
+                    for y, line in zip((40, 90), lines, strict=False):
+                        page.insert_text((25, y), line, fontsize=10)
+                    page.insert_text((25, 170), "Outside the crop.", fontsize=10)
+                    page.set_cropbox(pymupdf.Rect(15, 15, 315, 145))
+                    doc.save(source)
+                translator = Capture()
+                result = translate(TranslationConfig(
+                    translator, source, "en", "zh-CN", FixedLayout(), no_dual=False,
+                    output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                    auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                    skip_clean=True,
+                ))
+                self.assertCountEqual(translator.inputs, lines)
+                self.assertEqual(result.quality, {
+                    "outcome": "complete" if visible else "no_content", "translated": len(lines),
+                    "unresolved": 0, "pages": [],
+                })
+                with pymupdf.open(result.mono_pdf_path) as doc:
+                    page = doc[0]
+                    self.assertNotIn("Outside", page.get_text())
+                    page.set_cropbox(page.mediabox)
+                    self.assertIn("Outside the crop.", page.get_text())
+                with pymupdf.open(result.dual_pdf_path) as doc:
+                    self.assertNotIn("Outside", doc[0].get_text())
+                    if visible:
+                        self.assertIn("Apples are red.", doc[0].get_text())
+                        self.assertIn("海洋是蓝色的。", doc[0].get_text())
+
     def test_out_of_range_selection_returns_no_content_without_a_pdf(self):
         split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
         for strategy in (None, split):
@@ -195,6 +239,37 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(result.quality["outcome"], outcome, text[:40])
                 self.assertEqual(result.quality["unresolved"], int(outcome == "untranslated"))
                 self.assertEqual(cache.values, {("plain", "Apples are red."): reply})
+
+    def test_missing_translated_glyph_restores_the_complete_source_paragraph(self):
+        class MissingGlyphReply(BodyTranslator):
+            def translate(self, text, **kwargs):
+                return "苹果\U00031350红。"
+
+        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), [("Apples are red.",)])
+
+        self.assertEqual(result.quality["outcome"], "untranslated")
+        self.assertIn("Apples are red.", text)
+        self.assertNotIn("苹果红", text)
+
+    def test_missing_reference_glyph_preserves_the_entry_and_translates_its_neighbor(self):
+        class References:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "reference_entry:1:0", 1: "reference_entry:2:0"},
+                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                               for kind, area in enumerate(([20., 25., 300., 45.], [20., 75., 300., 100.]))],
+                    )
+
+        class MissingGlyphReply(BodyTranslator):
+            def translate(self, text, **kwargs):
+                return text.replace("Apples are red.", "苹果\U00031350红。").replace("Oceans are blue.", "海洋是蓝色的。")
+
+        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), layout=References())
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        self.assertIn("Apples are red.", text)
+        self.assertNotIn("苹果红", text)
+        self.assertIn("海洋是蓝色的。", text)
 
     def test_bibliography_metadata_is_excluded_from_coverage_and_cache_acceptance(self):
         class ReferenceLayout:
@@ -507,7 +582,9 @@ class TranslationLayoutTest(unittest.TestCase):
                         skip_scanned_detection=True, disable_same_text_fallback=True,
                     ))
                     self.assertEqual(len(translator.requests), calls)
-                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+                    # The untranslated title always counts. A failed byline adds one paragraph.
+                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 1,
+                                                      "unresolved": 1 if reply == '莱克' else 2, "pages": [1]})
                     for batch in translator.requests:
                         self.assertEqual([item['input'] for item in batch], ['R. Lake', 'A. J. Reed'])
                     for path in [result.mono_pdf_path, result.dual_pdf_path]:
@@ -568,7 +645,10 @@ class TranslationLayoutTest(unittest.TestCase):
                     with pymupdf.open(result.mono_pdf_path) as pdf:
                         page = pdf[0]
                         text = page.get_text()
-                        self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+                        failed = user_target is None and expected == "Lena Vale"
+                        self.assertEqual(result.quality, {"outcome": "partial" if failed else "complete",
+                                                          "translated": 1, "unresolved": int(failed),
+                                                          "pages": [1] if failed else []})
                         self.assertIn(expected, text)
                         self.assertLess(text.index("诺拉·贝尔"), text.index(expected))
                         self.assertLess(text.index(expected), text.index("保罗·芬奇"))
@@ -704,6 +784,52 @@ class TranslationLayoutTest(unittest.TestCase):
                 self.assertTrue(title, page.get_text())
                 self.assertTrue(any(link.get("uri") == uri and link["from"].intersects(title[0])
                                     for link in page.get_links()))
+
+    def test_missing_glyph_reflows_reference_lines_with_word_spaces_and_links(self):
+        class ReferenceLayout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "reference_entry:1:0"}, boxes=[
+                        YoloBox(xyxy=np.array([15., 20., 405., 85.]), conf=np.float64(1), cls=0)
+                    ])
+
+        replies = []
+
+        class MissingGlyphReply(LocalTranslator):
+            def translate(self, text, **kwargs):
+                reply = text.replace("Optical fibers", "光\U00031350纤")
+                replies.append(reply)
+                return reply
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "references.pdf"
+            uri = "https://example.test/paper"
+            titles = ("Optical fibers", "image processing", "neural networks")
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=430, height=180)
+                for y, line in [(39, "[1] A. Chen, Optical fibers"), (52, "image processing"),
+                                (65, "neural networks, Journal 9 (2022).")]:
+                    page.insert_text((20, y), line, fontsize=10)
+                for title in titles:
+                    page.insert_link({"kind": pymupdf.LINK_URI, "from": page.search_for(title)[0], "uri": uri})
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                MissingGlyphReply(), source, "en", "zh-CN", ReferenceLayout(),
+                output_dir=directory, working_dir=Path(directory) / "work", no_dual=True,
+                auto_extract_glossary=False, skip_scanned_detection=True, use_rich_pbar=False,
+                pool_max_workers=1, disable_same_text_fallback=True, skip_clean=True,
+            ))
+            self.assertTrue(any("光\U00031350纤" in reply for reply in replies), replies)
+            self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 1, "pages": [1]})
+            with pymupdf.open(result.mono_pdf_path) as pdf:
+                page = pdf[0]
+                self.assertIn(" ".join(titles), " ".join(page.get_text().split()))
+                links = page.get_links()
+                boxes = [page.search_for(title)[0] for title in titles]
+                for left, right in zip(boxes, boxes[1:], strict=False):
+                    self.assertGreater(right.x0 - left.x1, 1)
+                for box in boxes:
+                    self.assertEqual({link["uri"] for link in links if (box.tl + box.br) / 2 in link["from"]}, {uri})
 
     def test_translated_reference_keeps_each_linked_title_line_and_its_target(self):
         class BibliographyLayout:

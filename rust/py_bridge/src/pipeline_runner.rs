@@ -160,8 +160,9 @@ impl PipelineSession {
                     continue;
                 }
                 match paragraph.translation_outcome() {
-                    Translation::Translated { path: TranslationPath::AuthorNames, .. } => {}
-                    Translation::Translated { .. } => match paragraph.typesetting_outcome() {
+                    Translation::Translated { path: TranslationPath::PartialAuthorNames, .. } => unresolved += 1,
+                    Translation::Translated { path, .. } => match paragraph.typesetting_outcome() {
+                        Layout::Fitted { .. } if *path == TranslationPath::AuthorNames => {}
                         Layout::Fitted { .. } => translated += 1,
                         Layout::MissingBoxFallback { .. } | Layout::ExhaustedNoFit { .. }
                         | Layout::PartialRenderFailed { .. } | Layout::MissingStyleSkipped
@@ -1819,13 +1820,32 @@ mod coverage_tests {
 
     #[test]
     fn only_fitted_translations_count_when_layout_restores_source_content() {
-        let paragraphs = [
+        let layouts = [
             Layout::Fitted { scale: 0.75, expanded_box: true },
             Layout::MissingBoxFallback { scale: 1.0 },
             Layout::ExhaustedNoFit { fallback_scale: 0.5 },
             Layout::PartialRenderFailed { scale: 1.0 },
             Layout::MissingStyleSkipped,
-        ].into_iter().enumerate().map(|(index, layout)| {
+        ];
+        let cases = layouts.map(|layout| (TranslationPath::Ordinary, layout));
+        assert_eq!(summary(cases), (1, 4, vec![5]));
+    }
+
+    #[test]
+    fn failed_author_rows_count_once_even_when_layout_also_fails() {
+        let fitted = Layout::Fitted { scale: 1.0, expanded_box: false };
+        let failed = Layout::ExhaustedNoFit { fallback_scale: 0.5 };
+        let cases = [
+            (TranslationPath::AuthorNames, fitted.clone()),
+            (TranslationPath::AuthorNames, failed.clone()),
+            (TranslationPath::PartialAuthorNames, fitted),
+            (TranslationPath::PartialAuthorNames, failed),
+        ];
+        assert_eq!(summary(cases), (0, 3, vec![5]));
+    }
+
+    fn summary(cases: impl IntoIterator<Item = (TranslationPath, Layout)>) -> (usize, usize, Vec<u32>) {
+        let paragraphs = cases.into_iter().enumerate().map(|(index, (path, layout))| {
             WriterParagraph::new(
                 vec![], ParagraphId(index as u32),
                 ParagraphOrigin::DocumentText {
@@ -1835,7 +1855,7 @@ mod coverage_tests {
                 None, None, None, vec![], RenderScope::PageMainStream, None, None,
                 ParagraphOcrState::VisibleVector, None,
                 ParagraphTranslationOutcome::Translated {
-                    path: TranslationPath::Ordinary, formulas: FormulaReport::empty(),
+                    path, formulas: FormulaReport::empty(),
                 },
                 layout,
             )
@@ -1854,6 +1874,6 @@ mod coverage_tests {
             state: Some(PipelineSessionState::Writer(document)), page_count: 1,
             diagnostics: Default::default(), track_links: false,
         };
-        assert_eq!(session.translation_summary().unwrap(), (1, 4, vec![5]));
+        session.translation_summary().unwrap()
     }
 }

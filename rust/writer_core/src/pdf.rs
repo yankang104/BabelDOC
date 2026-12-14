@@ -112,7 +112,35 @@ pub fn legacy_page_objects(doc: &Document) -> PageObjectMap {
 pub struct ApplyCounts {
     pub gs_added: usize,
     pub sh_added: usize,
-    pub form_failures: Vec<(i64, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use babeldoc_ir::XrefId;
+
+    #[test]
+    fn failed_form_write_aborts_before_replacing_page_contents() {
+        let mut doc = Document::new();
+        let original = doc.add_object(Stream::new(Dictionary::new(), b"q Q".to_vec()));
+        let page = doc.add_object(lopdf::dictionary! { "Type" => "Page", "Contents" => original });
+        let invalid_form = doc.add_object(Object::Integer(42));
+        let output = PageOutput {
+            stream: b"/Fm Do".to_vec(),
+            forms: vec![FormOutput {
+                xref_id: XrefId(invalid_form.0),
+                stream: b"q Q".to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let result = apply_page_output_with_ir(&mut doc, &output, &[PageObjectId(page.0)]);
+
+        assert!(result.is_err(), "Form XObject write reported success: {result:?}");
+        let contents = doc.get_dictionary(page).unwrap().get(b"Contents").unwrap();
+        assert_eq!(contents.as_reference().unwrap(), original);
+    }
 }
 /// Standalone convenience helper.
 ///
@@ -632,12 +660,6 @@ fn apply_page_output_at(
             .filter_map(|f| xref(doc, i64::from(f.xref_id.0)).ok()),
     );
     let mut counts = ApplyCounts::default();
-    babeldoc_ir::known_wrong!(
-        id = "H52",
-        stage = "Writer",
-        summary = "Logs and swallows Form XObject stream update errors (form_failures) while proceeding to overwrite page Contents",
-        stage2_note = "Surface or structure form stream failures explicitly in M4",
-    );
 
     let mut work_forms: Vec<FormOutput> = output.forms.clone();
     let mut page_stream = output.stream.clone();
@@ -897,18 +919,12 @@ fn apply_page_output_at(
                 }
                 Ok(())
             };
-            if let Err(e) = update() {
-                log::warn!("update xref {} stream fail, continue", form.xref_id.0);
-                counts
-                    .form_failures
-                    .push((i64::from(form.xref_id.0), e.to_string()));
-                if form.call_name != form.source_name && !form.source_name.is_empty() {
-                    pending_do_renames
-                        .entry(form.parent_xobj_id)
-                        .or_default()
-                        .push((form.xobj_id, form.source_name.clone()));
-                }
-            }
+            update().map_err(|error| {
+                WriterError::Invalid(format!(
+                    "Failed to write Form XObject at xref {}: {error}",
+                    form.xref_id.0
+                ))
+            })?;
         }
     }
 

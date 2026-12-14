@@ -26,6 +26,7 @@ from babeldoc.format.pdf.document_il.backend.pdf_assembler import SUBSET_FONT_ST
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import reproduce_cmap
 from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
+from babeldoc.format.pdf.page_geometry import original_crops
 from babeldoc.format.pdf.pdf_links import PdfLinks
 from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.split_manager import SplitManager
@@ -520,26 +521,14 @@ def fix_null_page_content(doc: Document) -> list[int]:
 
 
 def fix_null_xref(doc: Document) -> None:
-    """Fix null xref in PDF file by replacing them with empty arrays.
-
-    Args:
-        doc: PyMuPDF Document object to fix
-    """
-    for i in range(1, doc.xref_length()):
-        try:
-            obj = doc.xref_object(i)
-            if obj == "null":
-                doc.update_object(i, "[]")
-            elif obj and "/ASCII85Decode" in obj:  # make pdfminer happy
-                data = doc.xref_stream(i)
-                doc.update_stream(i, data)
-            elif obj and "/LZWDecode" in obj:
-                data = doc.xref_stream(i)
-                doc.update_stream(i, data)
-            elif obj and "/Annots" in obj:
-                doc.xref_set_key(i, "Annots", "null")
-        except Exception:
-            doc.update_object(i, "[]")
+    """Only replace explicit null objects. Stream decoding belongs to the parser."""
+    pdf = pymupdf.mupdf.pdf_document_from_fz_document(doc.this)
+    for xref in range(1, doc.xref_length()):
+        # xref_object() also returns "null" for free slots in the xref table.
+        if not pdf.pdf_object_exists(xref) or doc.xref_is_stream(xref):
+            continue
+        if doc.xref_object(xref) == "null":
+            doc.update_object(xref, "[]")
 
 
 def fix_filter(doc):
@@ -964,7 +953,7 @@ def migrate_toc(
 
 
 # mediabox -> '[0 nul 792]'
-def fix_media_box(doc: Document) -> None:
+def fix_media_box(doc: Document) -> dict[int, dict[str, str]]:
     mediabox_data = {}
     for x in range(1, doc.xref_length()):
         t = doc.xref_get_key(x, "Type")
@@ -1175,6 +1164,7 @@ def _do_translate_single(
     except Exception:
         logger.exception("auto fix failed, please check the pdf file")
 
+    crops = original_crops(doc_pdf2zh) if not translation_config.only_parse_generate_pdf else {}
     mediabox_data = fix_media_box(doc_pdf2zh)
 
     # for page in doc_pdf2zh:
@@ -1232,6 +1222,8 @@ def _do_translate_single(
                 if translation_config.only_parse_generate_pdf
                 else _rust_stage_configs(translation_config, run_context, page_offset)
             )
+            if crops:
+                stage_config["paragraph"]["original_crops"] = crops
             writer_config, writer_assets, debug_paths = _rust_writer_inputs(
                 translation_config, run_context, temp_pdf_path
             )
@@ -1279,10 +1271,9 @@ def _do_translate_single(
                     WriterFileService(
                         translation_config,
                         mediabox_data,
-                        temp_pdf_path,
-                        links,
-                        page_offset,
-                        doc_pdf2zh.page_count,
+                        links=links,
+                        page_offset=page_offset,
+                        page_count=doc_pdf2zh.page_count,
                     ),
                     1,
                 )

@@ -271,7 +271,7 @@ pub(super) fn page_plans(
         };
         let size = p.style().and_then(|id| page.styles().get(id).font_size).filter(|s| s.is_finite() && *s > 0.);
         let byline = matches!(p.translation_outcome(), babeldoc_ir::ParagraphTranslationOutcome::Translated {
-            path: babeldoc_ir::TranslationPath::AuthorNames, ..
+            path: babeldoc_ir::TranslationPath::AuthorNames | babeldoc_ir::TranslationPath::PartialAuthorNames, ..
         });
         if !byline && body_label(label) && let Some(s) = size { sizes.push(s); }
         (label, size, p.bounding_box().as_ref().map(rect), *p.vertical(), byline)

@@ -263,7 +263,7 @@ fn pages_and_jobs(
 }
 
 fn author_args(py: Python<'_>, group: &Byline, lang: &str, glossaries: &[Glossary],
-               auto_name: &str) -> PyResult<Py<PyTuple>> {
+               auto_name: &str) -> PyResult<(Py<PyTuple>, HashSet<String>)> {
     let names = group.rows.iter().flat_map(|(_, row)| row.iter().map(|name| name.source.clone()))
         .collect::<Vec<_>>();
     let mut manual = HashMap::new();
@@ -281,7 +281,10 @@ fn author_args(py: Python<'_>, group: &Byline, lang: &str, glossaries: &[Glossar
             }
         }
     }
-    Ok((names, &group.title, &group.affiliation, lang, manual, hints).into_pyobject(py)?.unbind())
+    let keep_original = manual.iter().filter(|(source, target)| source == target)
+        .map(|(source, _)| source.clone()).collect();
+    let args = (names, &group.title, &group.affiliation, lang, manual, hints).into_pyobject(py)?.unbind();
+    Ok((args, keep_original))
 }
 
 async fn translate_byline(
@@ -445,9 +448,9 @@ pub fn process(
         root.ignore_author_echoes(group.rows.iter().flat_map(|(_, row)| row.iter().map(|n| n.source.as_str())));
     }
     let glossaries = root.get_glossaries_for_translation(auto_extract);
-    let author_request = byline.as_ref().filter(|_| translate_authors)
+    let (author_request, keep_original) = byline.as_ref().filter(|_| translate_authors)
         .map(|group| author_args(py, group, &lang, &glossaries, &root.unique_name()))
-        .transpose()?;
+        .transpose()?.map(|(args, keep)| (Some(args), keep)).unwrap_or_default();
     let author_count = if author_request.is_some() { byline.as_ref().map_or(0, |g| g.rows.len()) } else { 0 };
     let roles = role_block(custom.as_deref(), &lang);
     let mut by_id = HashMap::new();
@@ -977,20 +980,31 @@ pub fn process(
             let key = (0, index);
             let source = &document.pages()[0].paragraphs()[index];
             let slot = &mut result_tracking.page[0].paragraph[index];
-            let Some(targets) = author_results.get(range) else { continue };
-            let input = by_id[&key].input.as_ref().expect("byline input");
+            // Rows without safe name spans, or explicitly preserved by the user,
+            // never require a translation and retain the ordinary AuthorLine outcome.
+            if names.iter().all(|name| keep_original.contains(&name.source)) {
+                continue;
+            }
+            let row = by_id[&key].input.as_ref().and_then(|input| {
+                let targets = author_results.get(range)?;
+                let row = author_names::reconstruct(&input.text, &names, targets, &keep_original)?;
+                Some((input, row))
+            });
+            let Some((input, row)) = row else {
+                applied_by_id.insert(key, AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText));
+                continue;
+            };
             slot.pdf_unicode = source.unicode().clone();
             slot.input = Some(input.text.clone());
             slot.placeholders = ordinary::tracking_placeholders(input);
-            let Some(text) = author_names::reconstruct(&input.text, &names, targets) else { continue };
-            let mut applied = apply_llm_output(source, input, &text, false, None,
+            let mut applied = apply_llm_output(source, input, &row.text, false, None,
                 translator_for_regex.bind(py), &hallucination_ids, slot)?;
             if let AppliedLlmParagraph::Translated {
                 outcome: ParagraphTranslationOutcome::Translated { path, .. }, ..
             } = &mut applied {
-                *path = TranslationPath::AuthorNames;
-                applied_by_id.insert(key, applied);
+                *path = if row.unresolved { TranslationPath::PartialAuthorNames } else { TranslationPath::AuthorNames };
             }
+            applied_by_id.insert(key, applied);
         }
     }
     for group in outputs {

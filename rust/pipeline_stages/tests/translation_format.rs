@@ -152,7 +152,14 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
     let group = detect(&page, |_| Some(&input)).unwrap();
     let names = &group.rows[0].1;
     assert_eq!(names.len(), 2);
-    assert_eq!(reconstruct(&input.text, names, &["甲甲".into(), "乙乙".into()]).unwrap(), "甲甲 {v2}乙乙 a,†");
+    let row = reconstruct(
+        &input.text,
+        names,
+        &["甲甲".into(), "乙乙".into()],
+        &Default::default(),
+    ).unwrap();
+    assert_eq!(row.text, "甲甲 {v2}乙乙 a,†");
+    assert!(!row.unresolved);
 }
 
 #[test]

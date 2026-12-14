@@ -253,11 +253,23 @@ pub fn detect<'a>(
     })
 }
 
-pub fn reconstruct(text: &str, names: &[Name], replacements: &[String]) -> Option<String> {
+#[derive(Debug, PartialEq)]
+pub struct ReconstructedRow {
+    pub text: String,
+    pub unresolved: bool,
+}
+
+pub fn reconstruct(
+    text: &str,
+    names: &[Name],
+    replacements: &[String],
+    keep_original: &HashSet<String>,
+) -> Option<ReconstructedRow> {
     if names.len() != replacements.len() {
         return None;
     }
     let mut out = String::new();
+    let mut unresolved = false;
     let mut pos = 0;
     for (name, target) in names.iter().zip(replacements) {
         out.push_str(text.get(pos..name.range.start)?);
@@ -266,11 +278,33 @@ pub fn reconstruct(text: &str, names: &[Name], replacements: &[String]) -> Optio
             || target.contains(['<', '>', '{', '}', '\n', '\r'])
         {
             out.push_str(text.get(name.range.clone())?);
+            unresolved |= !keep_original.contains(&name.source);
         } else {
             out.push_str(target);
         }
         pos = name.range.end;
     }
     out.push_str(text.get(pos..)?);
-    Some(out)
+    Some(ReconstructedRow { text: out, unresolved })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_exact_source_spans_and_distinguish_manual_retention_from_failed_names() {
+        let source = "Nora Bell*, Alex  Finch [2]";
+        let names = parse_row(source, source).unwrap();
+        let targets = ["诺拉".to_owned(), "Alex Finch".to_owned()];
+        let row = reconstruct(source, &names, &targets, &HashSet::new()).unwrap();
+        assert_eq!(row.text, "诺拉*, Alex  Finch [2]");
+        assert!(row.unresolved);
+        let kept = HashSet::from(["Alex Finch".to_owned()]);
+        let manual = reconstruct(source, &names, &targets, &kept).unwrap();
+        assert_eq!(manual.text, row.text);
+        assert!(!manual.unresolved);
+        assert!(reconstruct(source, &names, &targets[..1], &kept).is_none());
+        assert!(reconstruct("Nora Bell", &names, &targets, &kept).is_none());
+    }
 }

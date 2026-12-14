@@ -4,6 +4,7 @@ import os
 import re
 import time
 import unicodedata
+from io import BytesIO
 from multiprocessing import Process
 from pathlib import Path
 
@@ -434,6 +435,47 @@ class PdfAssembler:
             usage_re=_SHADING_USAGE_RE,
         )
 
+    @staticmethod
+    def _draw_annotation_layer(panel: pymupdf.Page, source: pymupdf.Page) -> None:
+        """Draw the screen appearances, including NoRotate, as a vector PDF layer."""
+        buffer = BytesIO()
+        mupdf = pymupdf.mupdf
+        with pymupdf.DocumentWriter(buffer) as writer:
+            device = writer.begin_page(source.rect)
+            for draw in (mupdf.fz_run_page_annots, mupdf.fz_run_page_widgets):
+                draw(source.this, device.this, mupdf.FzMatrix(), mupdf.FzCookie())
+            writer.end_page()
+
+        # The layer is already in display coordinates. Undo its rotation before
+        # the outer panel applies the page transform shared with PdfLinks.
+        with pymupdf.open(stream=buffer, filetype="pdf") as layer:
+            panel.show_pdf_page(panel.rect, layer, 0, rotate=source.rotation)
+
+    @staticmethod
+    def _embed_panel(target: pymupdf.Page, page: pymupdf.Page, x: float) -> None:
+        """Embed the visible page at its displayed size, including its own rotation."""
+        rect = page.rect + (x, 0, x, 0)
+        annotated = any(kind != pymupdf.PDF_ANNOT_LINK for _, kind, _ in page.annot_xrefs())
+        if not annotated and not page.rotation:
+            target.show_pdf_page(rect, page.parent, page.number)
+            return
+
+        # Copy only the page content. Copying annotations can detach source
+        # popups, and baking them directly also paints print-only appearances.
+        with pymupdf.open() as copy:
+            copy.insert_pdf(
+                page.parent,
+                from_page=page.number,
+                to_page=page.number,
+                rotate=0,
+                links=False,
+                annots=False,
+                widgets=False,
+            )
+            if annotated:
+                PdfAssembler._draw_annotation_layer(copy[0], page)
+            target.show_pdf_page(rect, copy, 0, rotate=-page.rotation)
+
     def create_side_by_side_dual_pdf(
         self,
         original_pdf: pymupdf.Document,
@@ -441,81 +483,26 @@ class PdfAssembler:
         dual_out_path: str,
         translation_config: TranslationConfig,
     ) -> pymupdf.Document:
-        """Create a dual PDF with side-by-side pages (original and translation).
-
-        Args:
-            original_pdf: Original PDF document
-            translated_pdf: Translated PDF document
-            dual_out_path: Output path for the dual PDF
-            translation_config: Translation configuration
-
-        Returns:
-            The created dual PDF document
-        """
-        # Create a new PDF for side-by-side pages
+        """Pair pages in reading order, reserving a blank panel for unmatched pages."""
+        documents = (original_pdf, translated_pdf)
+        if translation_config.dual_translate_first:
+            documents = documents[::-1]
         dual = pymupdf.open()
-        page_count = min(original_pdf.page_count, translated_pdf.page_count)
-
-        for page_id in range(page_count):
-            # Get pages from both PDFs
-            orig_page = original_pdf[page_id]
-            trans_page = translated_pdf[page_id]
-            rotate_angle = orig_page.rotation
-            total_width = orig_page.rect.width + trans_page.rect.width
-            max_height = max(orig_page.rect.height, trans_page.rect.height)
-            left_width = (
-                orig_page.rect.width
-                if not translation_config.dual_translate_first
-                else trans_page.rect.width
-            )
-
-            orig_page.set_rotation(0)
-            trans_page.set_rotation(0)
-
-            # Create new page with combined width
-            dual_page = dual.new_page(width=total_width, height=max_height)
-
-            # Define rectangles for left and right sides
-            rect_left = pymupdf.Rect(0, 0, left_width, max_height)
-            rect_right = pymupdf.Rect(left_width, 0, total_width, max_height)
-
-            # Show pages according to dual_translate_first setting
-            if translation_config.dual_translate_first:
-                # Show translated page on left and original on right
-                rect_left, rect_right = rect_right, rect_left
-            try:
-                # Show original page on left and translated on right (default)
-                dual_page.show_pdf_page(
-                    rect_left,
-                    original_pdf,
-                    page_id,
-                    keep_proportion=True,
-                    rotate=-rotate_angle,
+        try:
+            for left, right in itertools.zip_longest(*documents):
+                left_size = (left if left is not None else right).rect
+                right_size = (right if right is not None else left).rect
+                spread = dual.new_page(
+                    width=left_size.width + right_size.width,
+                    height=max(left_size.height, right_size.height),
                 )
-            except Exception as e:
-                logger.warning(
-                    f"Failed to show original page on left and translated on right (default). "
-                    f"Page ID: {page_id}. "
-                    f"Original PDF: {self.original_pdf_path}. "
-                    f"Translated PDF: {translation_config.input_file}. ",
-                    exc_info=e,
-                )
-            try:
-                dual_page.show_pdf_page(
-                    rect_right,
-                    translated_pdf,
-                    page_id,
-                    keep_proportion=True,
-                    rotate=-rotate_angle,
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Failed to show translated page on left and original on right. "
-                    f"Page ID: {page_id}. "
-                    f"Original PDF: {self.original_pdf_path}. "
-                    f"Translated PDF: {translation_config.input_file}. ",
-                    exc_info=e,
-                )
+                if left is not None:
+                    self._embed_panel(spread, left, 0)
+                if right is not None:
+                    self._embed_panel(spread, right, left_size.width)
+        except BaseException:
+            dual.close()
+            raise
         return dual
 
     def create_alternating_pages_dual_pdf(
@@ -787,7 +774,4 @@ class PdfAssembler:
     def restore_media_box(self, doc: pymupdf.Document, mediabox_data: dict) -> None:
         for xref, page_box_data in mediabox_data.items():
             for name, box in page_box_data.items():
-                try:
-                    doc.xref_set_key(xref, name, box)
-                except Exception:
-                    logger.debug(f"Error restoring media box {name} from PDF")
+                doc.xref_set_key(xref, name, box)

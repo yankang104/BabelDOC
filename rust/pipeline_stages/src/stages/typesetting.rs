@@ -1,5 +1,5 @@
 //! Serial typesetting over `babeldoc-ir`. Geometry trials use private numeric caches.
-use crate::shared::layout_helper::{decode_status_text, reference_entry_label};
+use crate::shared::layout_helper::{CharacterLike, Layout, decode_status_text, reference_entry_label};
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
 use crate::{StageContext, StageError};
@@ -85,6 +85,17 @@ struct LocalCharacter {
     advance: f64,
     is_debug_overlay: bool,
     is_passthrough_unit: bool,
+}
+
+impl CharacterLike for LocalCharacter {
+    fn char_bounding_box(&self) -> Option<BoundingBox> { Some(self.r#box) }
+    fn char_visual_bbox(&self) -> Option<BoundingBox> { self.visual_bbox }
+    fn char_unicode_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.char_unicode.as_deref().map(std::borrow::Cow::Borrowed)
+    }
+    fn is_synthetic_space(&self) -> bool {
+        matches!(self.source, LocalCharSource::Synthetic { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -392,12 +403,10 @@ impl TypesettingUnit {
     }
 
     pub fn calc_is_cjk_char(&self) -> bool {
-        if self.formula.is_some() {
-            return false;
-        }
-        let Some(text) = self.try_get_unicode() else {
-            return false;
-        };
+        self.try_get_unicode().is_some_and(Self::is_cjk_text)
+    }
+
+    fn is_cjk_text(text: &str) -> bool {
         if text.contains("(cid") || text.chars().count() != 1 {
             return false;
         }
@@ -948,9 +957,15 @@ fn bounds<'a>(
     }
 }
 
+fn reference_entry(origin: &ParagraphOrigin) -> Option<(u64, u64)> {
+    match origin {
+        ParagraphOrigin::DocumentText { raw_layout_label, .. } => reference_entry_label(Some(raw_layout_label)),
+        ParagraphOrigin::ContentFilterHint { .. } => None,
+    }
+}
+
 fn is_reference(p: &TypesettingParagraph) -> bool {
-    matches!(p.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. }
-        if reference_entry_label(Some(raw_layout_label)).is_some())
+    reference_entry(p.origin()).is_some()
 }
 
 fn reference_marker_end(units: &[TypesettingUnit]) -> Option<usize> {
@@ -1082,22 +1097,25 @@ pub struct Typesetting {
     page_offset: u64,
 }
 
+#[derive(Clone, Copy)]
+enum SourceFallback {
+    MissingStyle,
+    MissingGlyph,
+}
+
 struct PreparedParagraphUnits {
     units: Vec<TypesettingUnit>,
     fallback_source_content: Vec<AddDebugInformationParagraphContent>,
-    missing_style_skipped: bool,
-    missing_glyph: bool,
+    fallback: Option<SourceFallback>,
     is_non_retryable: bool,
 }
 
 impl PreparedParagraphUnits {
     fn fitted_outcome(&self, scale: f64, expanded_box: bool) -> ParagraphTypesettingOutcome {
-        if self.missing_style_skipped {
-            ParagraphTypesettingOutcome::MissingStyleSkipped
-        } else if self.missing_glyph {
-            ParagraphTypesettingOutcome::PartialRenderFailed { scale }
-        } else {
-            ParagraphTypesettingOutcome::Fitted { scale, expanded_box }
+        match self.fallback {
+            Some(SourceFallback::MissingStyle) => ParagraphTypesettingOutcome::MissingStyleSkipped,
+            Some(SourceFallback::MissingGlyph) => ParagraphTypesettingOutcome::PartialRenderFailed { scale },
+            None => ParagraphTypesettingOutcome::Fitted { scale, expanded_box },
         }
     }
 }
@@ -1251,22 +1269,17 @@ impl Typesetting {
         Ok((out, missing_glyph))
     }
 
-    fn prepare_paragraph_units(
+    fn map_paragraph_content(
         &self,
         p: &AddDebugInformationParagraph,
+        content: &[AddDebugInformationParagraphContent],
         formulas: &FormulaPool,
         styles: &StylePool,
         fonts: &FontTable,
         plan: ParagraphPlan,
-    ) -> Result<PreparedParagraphUnits, StageError> {
+    ) -> Result<(Vec<TypesettingUnit>, Option<SourceFallback>), StageError> {
         let is_debug_overlay = matches!(p.origin(), ParagraphOrigin::ContentFilterHint { .. });
-        let is_non_retryable = match p.origin() {
-            ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
-            ParagraphOrigin::ContentFilterHint { .. } => true,
-        };
         let mut out = Vec::new();
-        let mut missing_style_skipped = false;
-        let mut missing_glyph = false;
         // Rich-text superscripts are ordinary glyphs. Preserve their source rise
         // relative to the closest full-size character on the same physical line.
         // The paragraph's most frequent *style* may be the marker style when
@@ -1289,7 +1302,7 @@ impl Typesetting {
                 }
             }
         }
-        for comp in p.content() {
+        for comp in content {
             match comp {
                 AddDebugInformationParagraphContent::StyledSourceText { value } => {
                     for ch in value.characters() {
@@ -1311,17 +1324,12 @@ impl Typesetting {
                     }
                 }
                 AddDebugInformationParagraphContent::TranslatedText { value } => {
-                    let Some(style_id) = value.style() else {
-                        missing_style_skipped = true;
-                        continue;
+                    let Some(style_id) = value.style().filter(|id| styles.get(*id).font_key.is_some()) else {
+                        return Ok((Vec::new(), Some(SourceFallback::MissingStyle)));
                     };
-                    if styles.get(*style_id).font_key.is_none() {
-                        missing_style_skipped = true;
-                        continue;
-                    }
                     let (units, missing) = self.map_unicode_units(
                         value.unicode(),
-                        *style_id,
+                        style_id,
                         p.scope(),
                         styles,
                         fonts,
@@ -1329,7 +1337,9 @@ impl Typesetting {
                         plan.role,
                         *value.link_anchor_id(),
                     )?;
-                    missing_glyph |= missing;
+                    if missing {
+                        return Ok((Vec::new(), Some(SourceFallback::MissingGlyph)));
+                    }
                     out.extend(units);
                 }
                 AddDebugInformationParagraphContent::Formula { id } => {
@@ -1343,17 +1353,65 @@ impl Typesetting {
                 }
             }
         }
-        if plan.byline && (missing_style_skipped || missing_glyph) { out.clear(); }
-        if plan.role.is_some() { mark_short_spans(&mut out); }
+        Ok((out, None))
+    }
+
+    // Original line breaks are geometry, not glyphs. When the bibliography
+    // flows into new columns, preserve word boundaries between whole units.
+    fn reference_line_space(&self, left: &TypesettingUnit, right: &TypesettingUnit) -> Option<TypesettingUnit> {
+        let last = left.character.as_ref().or_else(|| left.formula.as_ref()?.pdf_character.last())?;
+        let first = right.character.as_ref().or_else(|| right.formula.as_ref()?.pdf_character.first())?;
+        if !Layout::is_newline(Some(last), first) {
+            return None;
+        }
+        let before = last.char_unicode.as_deref()?;
+        let after = first.char_unicode.as_deref()?;
+        if before.ends_with(char::is_whitespace) || after.starts_with(char::is_whitespace)
+            || before.ends_with(['-', '\u{ad}', '‐', '‑', '(', '[', '{'])
+            || after.starts_with([',', '.', ';', ':', ')', ']', '}'])
+            || TypesettingUnit::is_cjk_text(before) || TypesettingUnit::is_cjk_text(after)
+        {
+            return None;
+        }
+        Some(TypesettingUnit::from_unicode(
+            " ".into(), self.mapper.base_font(), last.pdf_style.font_size?,
+            last.pdf_style.clone(), left.scope.clone(), false,
+        ))
+    }
+
+    fn prepare_paragraph_units(
+        &self,
+        p: &AddDebugInformationParagraph,
+        formulas: &FormulaPool,
+        styles: &StylePool,
+        fonts: &FontTable,
+        plan: ParagraphPlan,
+    ) -> Result<PreparedParagraphUnits, StageError> {
+        let is_non_retryable = match p.origin() {
+            ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
+            ParagraphOrigin::ContentFilterHint { .. } => true,
+        };
+        let map = |content| self.map_paragraph_content(p, content, formulas, styles, fonts, plan);
+        let (mut units, fallback) = map(p.content())?;
+        // References flow together across columns. Measure and place the complete
+        // source entry in that flow when its translation cannot be rendered.
+        if fallback.is_some() && reference_entry(p.origin()).is_some() {
+            for unit in map(p.source_content())?.0 {
+                if let Some(space) = units.last().and_then(|last| self.reference_line_space(last, &unit)) {
+                    units.push(space);
+                }
+                units.push(unit);
+            }
+        }
+        if plan.role.is_some() { mark_short_spans(&mut units); }
         let fallback_source_content = match p.translation_outcome() {
             ParagraphTranslationOutcome::Translated { .. } => p.source_content().clone(),
             ParagraphTranslationOutcome::Passthrough { .. } => Vec::new(),
         };
         Ok(PreparedParagraphUnits {
-            units: out,
+            units,
             fallback_source_content,
-            missing_style_skipped,
-            missing_glyph,
+            fallback,
             is_non_retryable,
         })
     }
@@ -1820,7 +1878,7 @@ impl Typesetting {
         if !has_translated_unicode_unit(&prepared.units) {
             Self::restore_source_content(page, index, prepared);
             page.paragraphs_mut()[index].set_typesetting_outcome(
-                if prepared.missing_style_skipped {
+                if matches!(prepared.fallback, Some(SourceFallback::MissingStyle)) {
                     ParagraphTypesettingOutcome::MissingStyleSkipped
                 } else {
                     ParagraphTypesettingOutcome::PartialRenderFailed { scale: initial }
@@ -1970,14 +2028,7 @@ impl Typesetting {
             let Some(bounds) = paragraph.bounding_box() else {
                 continue;
             };
-            if let Some((entry, fragment)) = reference_entry_label(
-                match paragraph.origin() {
-                    ParagraphOrigin::DocumentText {
-                        raw_layout_label, ..
-                    } => Some(raw_layout_label),
-                    _ => None,
-                },
-            ) {
+            if let Some((entry, fragment)) = reference_entry(paragraph.origin()) {
                 entries.push((entry, fragment, index, *bounds));
             } else {
                 obstacles.push(*bounds);
@@ -2670,8 +2721,7 @@ impl Typesetting {
                     Err(_) if page_plan[index].byline => PreparedParagraphUnits {
                         units: Vec::new(),
                         fallback_source_content: adi_p.source_content().clone(),
-                        missing_style_skipped: true,
-                        missing_glyph: false,
+                        fallback: Some(SourceFallback::MissingStyle),
                         is_non_retryable: true,
                     },
                     Err(error) => return Err(error),
@@ -3000,7 +3050,7 @@ mod tests {
                     path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
                 ParagraphTypesettingOutcome::PassthroughPreserved));
             prepared.push(PreparedParagraphUnits { units, fallback_source_content: vec![],
-                missing_style_skipped: false, missing_glyph: false, is_non_retryable: false });
+                fallback: None, is_non_retryable: false });
         }
         typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
         let mut marker_starts = Vec::new();

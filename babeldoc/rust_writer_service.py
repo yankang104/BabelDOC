@@ -4,7 +4,6 @@ The document objects persist between calls. Branches and retry belong to Rust;
 PDF operations retain the existing writer's subprocess and fallback behavior.
 """
 
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,20 +11,16 @@ import pymupdf
 
 from babeldoc.format.pdf.document_il.backend.pdf_assembler import PdfAssembler
 
-logger = logging.getLogger(__name__)
-
 
 class WriterFileService:
     cleanup_methods = frozenset({"close"})
 
     def __init__(
-        self, config, mediabox_data, original_path, links=None, page_offset=0, page_count=0
+        self, config, mediabox_data, *, links=None, page_offset=0, page_count=0
     ):
         self.config = config
         self.mediabox_data = mediabox_data
-        self.creator = PdfAssembler.__new__(PdfAssembler)
-        self.creator.original_pdf_path = original_path
-        self.creator.translation_config = config
+        self.creator = PdfAssembler()
         self.documents = []
         self.translated = self.original = self.dual = None
         self.glossary_path = None
@@ -46,6 +41,7 @@ class WriterFileService:
 
     def open_original(self, path):
         self.original = self._own(pymupdf.open(path))
+        self.creator.restore_media_box(self.original, self.mediabox_data)
 
     def subset_mono(self):
         self.translated = self._own(
@@ -62,10 +58,7 @@ class WriterFileService:
         )
 
     def restore_media_box(self):
-        try:
-            self.creator.restore_media_box(self.translated, self.mediabox_data)
-        except Exception:
-            logger.exception("restore media box failed")
+        self.creator.restore_media_box(self.translated, self.mediabox_data)
 
     def keep_translated(self, pages):
         self.translated.delete_pages(

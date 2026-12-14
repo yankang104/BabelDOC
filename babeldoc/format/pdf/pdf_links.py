@@ -16,6 +16,8 @@ from urllib.parse import urljoin
 
 import pymupdf as pdf
 
+from babeldoc.format.pdf.page_geometry import visible_page_box
+
 logger = logging.getLogger(__name__)
 _DEST = re.compile(r"^\[\s*(\d+)(?:\s+\d+\s+R)?\s*/(\w+)(.*?)\]\s*$", re.S)
 
@@ -213,12 +215,6 @@ def _number(value):
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
 
-def _visible_box(page):
-    crop = page.cropbox
-    top = page.mediabox.y1
-    return pdf.Rect(crop.x0, top - crop.y1, crop.x1, top - crop.y0) & page.mediabox
-
-
 class PdfLinks:
     def __init__(self):
         self.page_count = 0
@@ -254,7 +250,7 @@ class PdfLinks:
                     area = _array(doc, doc.xref_get_key(xref, "Rect"))
                     if action is None or len(area) != 4:
                         continue
-                    rect = pdf.Rect(area).normalize() & _visible_box(page)
+                    rect = pdf.Rect(area).normalize() & visible_page_box(page)
                     if rect.is_empty:
                         continue
                     state.links[page.number][next_id] = Link(rect, action)
@@ -368,7 +364,7 @@ class PdfLinks:
             annotations = defaultdict(dict)
             missing = 0
             for (number, translated), (page, matrix, clip) in panels.items():
-                visible = clip if clip is not None else _visible_box(doc[page])
+                visible = clip if clip is not None else visible_page_box(doc[page])
                 centers = None
                 for anchor_id, link in self.links.get(number, {}).items():
                     action = link.action

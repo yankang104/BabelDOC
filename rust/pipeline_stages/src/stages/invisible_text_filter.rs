@@ -182,6 +182,13 @@ fn char_box(ch: &LayoutParserCharacter) -> Option<[f64; 4]> {
     })
 }
 
+/// Keep fully clipped glyphs for source replay, outside the translation input.
+pub(crate) fn outside_crop(ch: &LayoutParserCharacter, crop: [f64; 4]) -> bool {
+    char_box(ch).is_some_and(|[x, y, x2, y2]| {
+        x2 <= crop[0] || y2 <= crop[1] || x >= crop[2] || y >= crop[3]
+    })
+}
+
 fn decode_text_key<'a>(
     page: &'a LayoutParserIrPage,
     ch: &'a LayoutParserCharacter,

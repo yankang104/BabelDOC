@@ -1,7 +1,7 @@
 //! Inputs and debug-ID sources for paragraph finding.
 use crate::StageError;
 pub use babeldoc_font_core::{FontFace, FontFamily, FontMapper, PrimaryFontFamily};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 const BASE58_ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 /// ID source supplied by the differential harness or production random source.
 pub trait DebugIdSource {
@@ -25,6 +25,8 @@ impl DebugIdSource for RandomDebugIdSource {
 #[derive(Clone, Debug, Default)]
 pub struct ParagraphFinderConfig {
     pub page_offset: u64,
+    /// Original PDF clipping bounds by local page number, before box normalization.
+    pub original_crops: HashMap<u32, [f64; 4]>,
     pub split_byline: bool,
     pub preserve_table_text: bool,
     pub formula_matcher:

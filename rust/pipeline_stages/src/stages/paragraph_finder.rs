@@ -1,5 +1,6 @@
 //! Serial paragraph construction over `babeldoc-ir`.
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
+use super::invisible_text_filter::outside_crop;
 use super::tree_metrics::*;
 use crate::shared::layout_helper::{
     self as lh, CharacterLike, HEIGHT_NOT_USFUL_CHAR_IN_CHAR, Layout, LayoutIndex, SPACE_REGEX,
@@ -693,16 +694,19 @@ pub fn process_with(
         colors: HashMap::new(),
     };
     let mut pf_pages = Vec::with_capacity(raw_pages.len());
+    let mut has_cropped_text = false;
     for page in raw_pages {
         context.check_cancelled()?;
-        pf_pages.push(process_page(
+        let (page, cropped) = process_page(
             page,
             document.fonts(),
             &mut graphic_ops,
             &mut graphic_states,
             inputs,
             &mut palette,
-        )?);
+        )?;
+        has_cropped_text |= cropped;
+        pf_pages.push(page);
         context.report_progress(1, Some(total))?;
     }
     document.set_graphic_ops(graphic_ops);
@@ -738,6 +742,9 @@ pub fn process_with(
         }
     }
     if count == 0 {
+        if has_cropped_text {
+            return Ok(document.into_paragraph_finder(pf_pages));
+        }
         return Err(StageError::ExtractText(
             "The document contains no paragraphs.".into(),
         ));
@@ -770,7 +777,7 @@ fn process_page(
     graphic_states: &mut GraphicStatePool,
     inputs: &mut ParagraphFinderInputs<'_>,
     palette: &mut Palette,
-) -> Result<ParagraphFinderIrPage, StageError> {
+) -> Result<(ParagraphFinderIrPage, bool), StageError> {
     let mut pf_layouts: Vec<ParagraphFinderLayoutRegion> = std::mem::take(lp_page.layouts_mut())
         .into_iter()
         .map(babeldoc_ir::LayoutParserLayoutRegion::into_paragraph_finder)
@@ -822,6 +829,14 @@ fn process_page(
         );
     pre_skipped.extend(companion_tr3_skip);
     let raw_chars = lp_page.ungrouped_characters();
+    let mut cropped = false;
+    if let Some(&crop) = inputs.config.original_crops.get(&lp_page.page_number().0) {
+        for (index, ch) in raw_chars.iter().enumerate() {
+            if outside_crop(ch, crop) {
+                cropped |= pre_skipped.insert(index);
+            }
+        }
+    }
     let mut areas = raw_chars
         .iter()
         .enumerate()
@@ -1189,7 +1204,7 @@ fn process_page(
         .map(babeldoc_ir::LayoutParserFormInstance::into_paragraph_finder)
         .collect();
 
-    Ok(lp_page.into_paragraph_finder(
+    let page = lp_page.into_paragraph_finder(
         xobjects,
         pf_layouts,
         debug_rects,
@@ -1198,7 +1213,8 @@ fn process_page(
         final_skipped,
         curves,
         forms,
-    ))
+    );
+    Ok((page, cropped))
 }
 
 fn fix_overlap(
