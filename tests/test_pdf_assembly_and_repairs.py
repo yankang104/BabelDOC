@@ -13,6 +13,32 @@ from babeldoc.rust_writer_service import WriterFileService
 
 
 class PdfRepairTest(unittest.TestCase):
+    def test_fix_media_box_skips_xref_slots_without_objects(self):
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=240, height=200)
+            page.set_cropbox(pymupdf.Rect(50, 50, 200, 190))
+            missing_xref = pdf.get_new_xref()
+            pdf.update_object(missing_xref, "null")
+            self.assertFalse(
+                pymupdf.mupdf.pdf_document_from_fz_document(
+                    pdf.this
+                ).pdf_object_exists(missing_xref)
+            )
+            original_xref_get_key = pymupdf.Document.xref_get_key
+
+            def reject_missing_xref(doc, xref, key):
+                if xref == missing_xref:
+                    raise RuntimeError(f"cannot find object in xref ({xref} 0 R)")
+                return original_xref_get_key(doc, xref, key)
+
+            with patch.object(
+                pymupdf.Document, "xref_get_key", reject_missing_xref
+            ):
+                boxes = fix_media_box(pdf)
+
+            self.assertIn(page.xref, boxes)
+            self.assertIn("CropBox", boxes[page.xref])
+
     def test_fix_null_xref_preserves_valid_page_annotations(self):
         with pymupdf.open() as pdf:
             page = pdf.new_page()

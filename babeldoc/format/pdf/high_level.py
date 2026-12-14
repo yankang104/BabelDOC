@@ -955,7 +955,10 @@ def migrate_toc(
 # mediabox -> '[0 nul 792]'
 def fix_media_box(doc: Document) -> dict[int, dict[str, str]]:
     mediabox_data = {}
+    pdf = pymupdf.mupdf.pdf_document_from_fz_document(doc.this)
     for x in range(1, doc.xref_length()):
+        if not pdf.pdf_object_exists(x):
+            continue
         t = doc.xref_get_key(x, "Type")
         box_set = {}
         if t[1] in ["/Pages", "/Page"]:
