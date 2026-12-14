@@ -253,6 +253,7 @@ fn rect(b: &babeldoc_ir::BoundingBox) -> Rect { (b.x, b.y, b.x2, b.y2) }
 
 pub(super) fn page_plans(
     page: &TypesettingIrPage,
+    visible_bounds: babeldoc_ir::BoundingBox,
     page_offset: u64,
     styles: &HashMap<Role, RoleStyle>,
 ) -> Vec<ParagraphPlan> {
@@ -279,7 +280,7 @@ pub(super) fn page_plans(
     sizes.sort_by(f64::total_cmp);
     let body_size = sizes.get(sizes.len() / 2).copied().unwrap_or(f64::INFINITY);
     let first_page = page_offset == 0 && page.page_number().0 == 0;
-    let crop = rect(page.cropbox());
+    let crop = rect(&visible_bounds);
     records.into_iter().map(|(label, size, area, vertical, byline)| {
         let size = size.unwrap_or(10.);
         if byline {

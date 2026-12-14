@@ -3,7 +3,7 @@
 
 use crate::stages::ocr_classification::is_space_or_empty;
 use babeldoc_ir::{
-    LayoutParserCharacter, LayoutParserCharacterPayload, LayoutParserIrPage, RenderOrder,
+    BoundingBox, LayoutParserCharacter, LayoutParserCharacterPayload, LayoutParserIrPage, RenderOrder,
     RenderScope, SourceRenderMode, UnicodeDecodeStatus,
 };
 use std::collections::{HashMap, HashSet};
@@ -176,15 +176,17 @@ pub(crate) fn normalize_box(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<[f64; 
 
 fn char_box(ch: &LayoutParserCharacter) -> Option<[f64; 4]> {
     let LayoutParserCharacterPayload::SourceGlyph { visual_bbox, .. } = ch.payload();
-    normalize_box(visual_bbox.x, visual_bbox.y, visual_bbox.x2, visual_bbox.y2).or_else(|| {
-        let b = ch.bounding_box();
-        normalize_box(b.x, b.y, b.x2, b.y2)
-    })
+    glyph_box(visual_bbox, ch.bounding_box())
+}
+
+fn glyph_box(visual: &BoundingBox, bounds: &BoundingBox) -> Option<[f64; 4]> {
+    normalize_box(visual.x, visual.y, visual.x2, visual.y2)
+        .or_else(|| normalize_box(bounds.x, bounds.y, bounds.x2, bounds.y2))
 }
 
 /// Keep fully clipped glyphs for source replay, outside the translation input.
-pub(crate) fn outside_crop(ch: &LayoutParserCharacter, crop: [f64; 4]) -> bool {
-    char_box(ch).is_some_and(|[x, y, x2, y2]| {
+pub(crate) fn outside_crop(visual: &BoundingBox, bounds: &BoundingBox, crop: [f64; 4]) -> bool {
+    glyph_box(visual, bounds).is_some_and(|[x, y, x2, y2]| {
         x2 <= crop[0] || y2 <= crop[1] || x >= crop[2] || y >= crop[3]
     })
 }

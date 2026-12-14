@@ -328,6 +328,17 @@ impl FontFace {
         self.cmap.get(&codepoint).copied().unwrap_or(0)
     }
 
+    /// Ink extents relative to the horizontal writing origin, in PDF points.
+    /// Measure in font units first so fractional point sizes are not rounded.
+    pub fn glyph_bounds(&self, ch: char, size: f64) -> Option<[f64; 4]> {
+        let font = FontRef::new(&self.data).ok()?;
+        let scale = size / f64::from(font.head().ok()?.units_per_em());
+        let bounds = font
+            .glyph_metrics(Size::unscaled(), &[][..])
+            .bounds(GlyphId::new(self.has_glyph(ch as u32)))?;
+        Some([bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max].map(|v| f64::from(v) * scale))
+    }
+
     /// PyMuPDF `char_lengths` returns one advance per Unicode scalar, without
     /// shaping or kerning. Asset-font misses use the PyMuPDF fallback-width
     /// profile; non-asset fonts use their own .notdef advance.

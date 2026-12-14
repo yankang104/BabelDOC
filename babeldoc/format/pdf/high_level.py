@@ -1224,6 +1224,7 @@ def _do_translate_single(
             )
             if crops:
                 stage_config["paragraph"]["original_crops"] = crops
+                stage_config["typesetting"]["original_crops"] = crops
             writer_config, writer_assets, debug_paths = _rust_writer_inputs(
                 translation_config, run_context, temp_pdf_path
             )

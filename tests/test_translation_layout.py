@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pymupdf
+from babeldoc.babeldoc_exception.BabelDOCException import ExtractTextError
 from babeldoc.docvision.base_doclayout import YoloBox
 from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.high_level import translate
@@ -23,6 +24,16 @@ class FixedLayout:
                 YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=0)
                 for area in ([20., 25., 300., 45.], [20., 75., 300., 100.])
             ])
+
+
+class ReferenceEntries:
+    def handle_document(self, pages, pdf, config, save_debug_image):
+        for page in pages:
+            yield page, YoloResult(
+                {0: "reference_entry:1:0", 1: "reference_entry:2:0"},
+                boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                       for kind, area in enumerate(([20., 25., 300., 45.], [20., 75., 300., 100.]))],
+            )
 
 
 class LocalTranslator:
@@ -203,6 +214,129 @@ class BodyQualityTest(unittest.TestCase):
                         self.assertIn("Apples are red.", doc[0].get_text())
                         self.assertIn("海洋是蓝色的。", doc[0].get_text())
 
+    def translate_cropped_pages(self, translator, layout, crops, *, missing_font=False,
+                                first_baselines=None, second_line="Oceans are blue."):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        source = Path(temp.name) / "cropped.pdf"
+        with pymupdf.open() as doc:
+            for index, crop in enumerate(crops):
+                page = doc.new_page(width=340, height=180)
+                first_y = first_baselines[index] if first_baselines else 40
+                page.insert_text((25, first_y), "Apples are red.", fontsize=10)
+                page.insert_text((25, 90), second_line, fontsize=10)
+                if missing_font:
+                    stream = page.get_contents()[0]
+                    doc.update_stream(stream, doc.xref_stream(stream).replace(b"/helv ", b"/Missing "))
+                if crop is not None:
+                    page.set_cropbox(pymupdf.Rect(crop))
+            doc.save(source)
+        return translate(TranslationConfig(
+            translator, source, "en", "zh-CN", layout, no_dual=False, translate_table_text=False,
+            output_dir=temp.name, working_dir=Path(temp.name) / "work", pool_max_workers=1,
+            auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+            skip_clean=True, watermark_output_mode=WatermarkOutputMode.NoWatermark,
+        ))
+
+    def test_complete_translation_is_visible_within_the_original_crop(self):
+        replies = {"Apples are red.": "苹果成熟以后，果皮会逐渐变成红色。",
+                   "Oceans are blue.": "晴朗的日子里，远处的海面看上去是蓝色的。"}
+
+        class Expanded(BodyTranslator):
+            def translate(self, text, **kwargs):
+                for source, target in replies.items():
+                    text = text.replace(source, target)
+                return text
+
+        for layout, bottom in [(FixedLayout(), 95), (ReferenceEntries(), 115)]:
+            with self.subTest(layout=type(layout).__name__):
+                result = self.translate_cropped_pages(Expanded(2, plain=True), layout, [(15, 15, 160, bottom)])
+                self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+                for path in (result.mono_pdf_path, result.dual_pdf_path):
+                    with pymupdf.open(path) as doc:
+                        text = "".join(doc[0].get_text().split())
+                        for reply in replies.values():
+                            self.assertIn(reply, text)
+
+    def assert_bottom_ink_visible(self, page):
+        def ink_pixels():
+            image = page.get_pixmap(matrix=pymupdf.Matrix(10, 10), colorspace=pymupdf.csGRAY)
+            return np.count_nonzero(np.frombuffer(image.samples, dtype=np.uint8) < 128)
+
+        visible = ink_pixels()
+        self.assertGreater(visible, 0)
+        crop = page.cropbox
+        crop.y1 += 10
+        page.set_cropbox(crop)
+        self.assertEqual(visible, ink_pixels())
+
+    def test_crop_does_not_clip_glyphs_below_the_translation_baseline(self):
+        for layout in (FixedLayout(), ReferenceEntries()):
+            with self.subTest(layout=type(layout).__name__):
+                result = self.translate_cropped_pages(
+                    BodyTranslator(2, plain=True), layout, [(15, 15, 315, 92.4)],
+                )
+                self.assertEqual(result.quality["outcome"], "complete")
+                with pymupdf.open(result.mono_pdf_path) as doc:
+                    page = doc[0]
+                    self.assertIn("海洋是蓝色的。", page.get_text())
+                    self.assert_bottom_ink_visible(page)
+
+    def test_wrapped_reference_does_not_clip_missing_glyph_source_below_it(self):
+        source = "Puppies enjoy playing."
+        translated = "果实在阳光下逐渐成熟" * 4 + "。"
+
+        class MissingGlyph(BodyTranslator):
+            def translate(self, text, **kwargs):
+                return text.replace("Apples are red.", translated).replace(source, "海洋\U00031350蓝。")
+
+        result = self.translate_cropped_pages(
+            MissingGlyph(2, plain=True), ReferenceEntries(), [(15, 15, 160, 92.3)] * 2,
+            first_baselines=(39, 42), second_line=source,
+        )
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 2, "unresolved": 2, "pages": [1, 2]})
+        with pymupdf.open(result.mono_pdf_path) as doc:
+            for page in doc:
+                text = page.get_text()
+                self.assertIn(translated, "".join(text.split()))
+                self.assertIn(source, text)
+                self.assert_bottom_ink_visible(page)
+
+    def test_reference_that_cannot_fit_the_crop_preserves_source_and_reports_unresolved(self):
+        class Expanded(BodyTranslator):
+            def translate(self, text, **kwargs):
+                return text.replace("Apples are red.", "苹果是红色的。").replace(
+                    "Oceans are blue.", "这是一段用于检查页底裁切的较长译文。" * 3,
+                )
+
+        result = self.translate_cropped_pages(Expanded(2, plain=True), ReferenceEntries(), [(15, 15, 160, 95)])
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        with pymupdf.open(result.mono_pdf_path) as doc:
+            text = doc[0].get_text()
+            self.assertIn("苹果是红色的。", text)
+            self.assertIn("Oceans are blue.", text)
+            self.assertNotIn("较长译文", text)
+
+    def test_cropping_some_text_does_not_mask_visible_extraction_failures(self):
+        class ProtectedTable:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "table"}, boxes=[
+                        YoloBox(xyxy=np.array([0., 0., 340., 180.]), conf=np.float64(1), cls=0)
+                    ])
+
+        for crops in [[(15, 15, 315, 60)], [None, (0, 0, 12, 12)]]:
+            with self.subTest(crops=crops), self.assertRaises(ExtractTextError):
+                self.translate_cropped_pages(BodyTranslator(2), ProtectedTable(), crops)
+
+    def test_cropped_missing_font_run_is_excluded_from_coverage(self):
+        result = self.translate_cropped_pages(
+            BodyTranslator(2, plain=True), FixedLayout(), [(15, 60, 315, 145)], missing_font=True,
+        )
+        self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+        with pymupdf.open(result.mono_pdf_path) as doc:
+            self.assertIn("海洋是蓝色的。", doc[0].get_text())
+
     def test_out_of_range_selection_returns_no_content_without_a_pdf(self):
         split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
         for strategy in (None, split):
@@ -252,20 +386,11 @@ class BodyQualityTest(unittest.TestCase):
         self.assertNotIn("苹果红", text)
 
     def test_missing_reference_glyph_preserves_the_entry_and_translates_its_neighbor(self):
-        class References:
-            def handle_document(self, pages, pdf, config, save_debug_image):
-                for page in pages:
-                    yield page, YoloResult(
-                        {0: "reference_entry:1:0", 1: "reference_entry:2:0"},
-                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
-                               for kind, area in enumerate(([20., 25., 300., 45.], [20., 75., 300., 100.]))],
-                    )
-
         class MissingGlyphReply(BodyTranslator):
             def translate(self, text, **kwargs):
                 return text.replace("Apples are red.", "苹果\U00031350红。").replace("Oceans are blue.", "海洋是蓝色的。")
 
-        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), layout=References())
+        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), layout=ReferenceEntries())
         self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
         self.assertIn("Apples are red.", text)
         self.assertNotIn("苹果红", text)

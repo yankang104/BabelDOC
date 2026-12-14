@@ -694,18 +694,18 @@ pub fn process_with(
         colors: HashMap::new(),
     };
     let mut pf_pages = Vec::with_capacity(raw_pages.len());
-    let mut has_cropped_text = false;
+    let mut coverage = CropCoverage::default();
     for page in raw_pages {
         context.check_cancelled()?;
-        let (page, cropped) = process_page(
+        let page = process_page(
             page,
             document.fonts(),
             &mut graphic_ops,
             &mut graphic_states,
             inputs,
             &mut palette,
+            &mut coverage,
         )?;
-        has_cropped_text |= cropped;
         pf_pages.push(page);
         context.report_progress(1, Some(total))?;
     }
@@ -742,7 +742,7 @@ pub fn process_with(
         }
     }
     if count == 0 {
-        if has_cropped_text {
+        if coverage.cropped && !coverage.visible {
             return Ok(document.into_paragraph_finder(pf_pages));
         }
         return Err(StageError::ExtractText(
@@ -770,6 +770,12 @@ fn clipped_line_layouts(layouts:&[ParagraphFinderLayoutRegion])->HashMap<LayoutI
     }).collect()
 }
 
+#[derive(Default)]
+struct CropCoverage {
+    cropped: bool,
+    visible: bool,
+}
+
 fn process_page(
     mut lp_page: LayoutParserIrPage,
     fonts: &FontPool,
@@ -777,7 +783,8 @@ fn process_page(
     graphic_states: &mut GraphicStatePool,
     inputs: &mut ParagraphFinderInputs<'_>,
     palette: &mut Palette,
-) -> Result<(ParagraphFinderIrPage, bool), StageError> {
+    coverage: &mut CropCoverage,
+) -> Result<ParagraphFinderIrPage, StageError> {
     let mut pf_layouts: Vec<ParagraphFinderLayoutRegion> = std::mem::take(lp_page.layouts_mut())
         .into_iter()
         .map(babeldoc_ir::LayoutParserLayoutRegion::into_paragraph_finder)
@@ -828,41 +835,12 @@ fn process_page(
             &pre_skipped,
         );
     pre_skipped.extend(companion_tr3_skip);
-    let raw_chars = lp_page.ungrouped_characters();
-    let mut cropped = false;
-    if let Some(&crop) = inputs.config.original_crops.get(&lp_page.page_number().0) {
-        for (index, ch) in raw_chars.iter().enumerate() {
-            if outside_crop(ch, crop) {
-                cropped |= pre_skipped.insert(index);
-            }
-        }
-    }
-    let mut areas = raw_chars
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !pre_skipped.contains(idx))
-        .map(|(_, c)| {
-            let babeldoc_ir::LayoutParserCharacterPayload::SourceGlyph { visual_bbox: b, .. } =
-                c.payload();
-            (b.x2 - b.x) * (b.y2 - b.y)
-        })
-        .collect::<Vec<_>>();
-    areas.sort_by(f64::total_cmp);
-    let med = median(&areas);
-
-    babeldoc_ir::known_wrong!(
-        id = "H4",
-        stage = "ParagraphFinder",
-        summary = "Assigns characters to paragraphs using a single DEFAULT_LAYOUT_PRIORITY ordering and hard-coded TEXT layout whitelist",
-        stage2_note = "Review multi-class layout priority and translatability policy in M4",
-    );
-
-    let mut paras: Vec<WorkingParagraph> = Vec::new();
-    let mut active = HashMap::<Option<u32>, (usize, Layout)>::new();
-    let mut reference_fragments=HashMap::<(u64,u64),usize>::new();
-    let mut skipped = Vec::new();
+    let crop = inputs.config.original_crops.get(&lp_page.page_number().0);
+    let raw_chars = std::mem::take(lp_page.ungrouped_characters_mut());
+    let mut characters = Vec::with_capacity(raw_chars.len());
+    let mut areas = Vec::with_capacity(raw_chars.len());
     let mut missing_run = None;
-    for (idx, raw_ch) in raw_chars.iter().cloned().enumerate() {
+    for (idx, raw_ch) in raw_chars.into_iter().enumerate() {
         let ch_temp_payload = match raw_ch.payload().clone() {
             babeldoc_ir::LayoutParserCharacterPayload::SourceGlyph {
                 cid,
@@ -906,6 +884,35 @@ fn process_page(
                 *visual_bbox = bounds;
             }
         }
+        // Measure before clipping. A zero-width missing-font run has no usable
+        // visual bounds until its replay advances have been reconstructed.
+        if !pre_skipped.contains(&idx) {
+            let b = char_visual(&ch)?;
+            if crop.is_some_and(|&crop| outside_crop(&b, ch.bounding_box(), crop)) {
+                coverage.cropped = true;
+                pre_skipped.insert(idx);
+            } else {
+                coverage.visible = true;
+                areas.push((b.x2 - b.x) * (b.y2 - b.y));
+            }
+        }
+        characters.push(ch);
+    }
+    areas.sort_by(f64::total_cmp);
+    let med = median(&areas);
+
+    babeldoc_ir::known_wrong!(
+        id = "H4",
+        stage = "ParagraphFinder",
+        summary = "Assigns characters to paragraphs using a single DEFAULT_LAYOUT_PRIORITY ordering and hard-coded TEXT layout whitelist",
+        stage2_note = "Review multi-class layout priority and translatability policy in M4",
+    );
+
+    let mut paras: Vec<WorkingParagraph> = Vec::new();
+    let mut active = HashMap::<Option<u32>, (usize, Layout)>::new();
+    let mut reference_fragments=HashMap::<(u64,u64),usize>::new();
+    let mut skipped = Vec::new();
+    for (idx, mut ch) in characters.into_iter().enumerate() {
         let layout = lh::get_character_layout(&ch, &index, &map)?;
         if !protected_tables.is_empty() && !matches!(layout.as_ref().map(|l| l.name.as_str()),
             Some("table_caption" | "table_title" | "table_footnote" | "caption" | "caption_hybrid")) {
@@ -1214,7 +1221,7 @@ fn process_page(
         curves,
         forms,
     );
-    Ok((page, cropped))
+    Ok(page)
 }
 
 fn fix_overlap(

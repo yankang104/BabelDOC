@@ -589,6 +589,21 @@ impl TypesettingUnit {
         Ok(b)
     }
 
+    fn visible_box(&mut self) -> Result<BoundingBox, StageError> {
+        let mut b = self.box_value()?;
+        // The writer places target glyphs at (x, baseline), so their ink may
+        // extend below the line box or beyond either side of the advance.
+        if let (Some(font), Some(text), Some(size)) = (&self.font, &self.unicode, self.font_size)
+            && let Some([left, bottom, right, top]) = text.chars().next().and_then(|ch| font.glyph_bounds(ch, size))
+        {
+            b.x2 = b.x2.max(b.x + right);
+            b.y2 = b.y2.max(b.y + top);
+            b.x = b.x.min(b.x + left);
+            b.y = b.y.min(b.y + bottom);
+        }
+        Ok(b)
+    }
+
     pub fn width(&mut self) -> Result<f64, StageError> {
         if let Some(v) = self.width_cache {
             return Ok(v);
@@ -1095,6 +1110,7 @@ pub struct Typesetting {
     font_source_styles: HashMap<String, SourceFontStyle>,
     typography: HashMap<Role, RoleStyle>,
     page_offset: u64,
+    original_crops: HashMap<u32, [f64; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -1137,6 +1153,7 @@ impl Typesetting {
             font_source_styles,
             typography: HashMap::new(),
             page_offset: 0,
+            original_crops: HashMap::new(),
         }
     }
 
@@ -1148,6 +1165,22 @@ impl Typesetting {
     pub fn with_page_offset(mut self, page_offset: u64) -> Self {
         self.page_offset = page_offset;
         self
+    }
+
+    pub fn with_original_crops(mut self, crops: HashMap<u32, [f64; 4]>) -> Self {
+        self.original_crops = crops;
+        self
+    }
+
+    // The writer uses the normalized IR cropbox as its coordinate origin.
+    // Only layout should use the clip that will be restored after writing.
+    fn original_crop(&self, page: &TypesettingIrPage) -> Option<BoundingBox> {
+        self.original_crops.get(&page.page_number().0)
+            .map(|&[x, y, x2, y2]| BoundingBox { x, y, x2, y2 })
+    }
+
+    fn visible_bounds(&self, page: &TypesettingIrPage) -> BoundingBox {
+        self.original_crop(page).unwrap_or(*page.cropbox())
     }
 
     fn style_for(&self, role: Option<Role>) -> RoleStyle {
@@ -1420,6 +1453,7 @@ impl Typesetting {
         &self,
         units: &mut [TypesettingUnit],
         b: &BoundingBox,
+        clip: Option<BoundingBox>,
         scale: f64,
         line_skip: f64,
         indent: LineIndent,
@@ -1526,7 +1560,7 @@ impl Typesetting {
                 let width = width_before(&mut units[i..], scale)?;
                 if width <= right - continuation_left { width } else { 0. }
             } else { 0. };
-            if !units[i].is_hung_punctuation()
+            if (!units[i].is_hung_punctuation() || clip.is_some_and(|crop| x + w > crop.x2))
                 && (x + w > right
                     || (english && x + before > right)
                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
@@ -1581,12 +1615,23 @@ impl Typesetting {
                 }
             }
         }
+        // Alignment, superscripts and hanging punctuation can move ink past
+        // the nominal line box even when wrapping succeeded.
+        if fit && let Some(crop) = clip {
+            for unit in &mut out {
+                if unit.is_space() { continue; }
+                let r = unit.visible_box()?;
+                if r.x < crop.x || r.y < crop.y || r.x2 > crop.x2 || r.y2 > crop.y2 {
+                    return Ok((Vec::new(), false));
+                }
+            }
+        }
         Ok((out, fit))
     }
 
     fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
-        let crop = page.cropbox();
-        let mut limit = if bottom { crop.y * 1.1 } else { crop.x2 * 0.9 };
+        let crop = self.visible_bounds(page);
+        let mut limit = if bottom { crop.y } else { crop.x2 - (crop.x2 - crop.x) * 0.1 };
         let mut boxes = Vec::new();
         for (i, p) in page.paragraphs().iter().enumerate() {
             if i == exclude_para_idx {
@@ -1691,6 +1736,13 @@ impl Typesetting {
         let Some(mut b) = initial_box else {
             return Ok((initial, Vec::new(), false));
         };
+        let clip = self.original_crop(page);
+        if let Some(crop) = clip {
+            b.x = b.x.max(crop.x);
+            b.y = b.y.max(crop.y);
+            b.x2 = b.x2.min(crop.x2);
+            b.y2 = b.y2.min(crop.y2);
+        }
         let mut scale = initial;
         let skip = if self.is_cjk { 1.5 } else { 1.3 };
         let mut expand = 0;
@@ -1705,14 +1757,14 @@ impl Typesetting {
                 let mut placed = Vec::new();
                 let mut start = 0;
                 for &(end, area, alignment) in &segments {
-                    let Ok((part, true)) = self.layout(&mut units[start..end], &area, scale, skip,
+                    let Ok((part, true)) = self.layout(&mut units[start..end], &area, clip, scale, skip,
                         LineIndent::None, english, alignment, false) else { break; };
                     start = end;
                     placed.extend(part);
                 }
                 Ok((placed, start == units.len()))
             } else {
-                self.layout(units, &b, scale,
+                self.layout(units, &b, clip, scale,
                     if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip },
                     if !plan.byline && plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
                     if apply { plan.alignment } else { Alignment::Left }, !plan.single_line)
@@ -2068,7 +2120,8 @@ impl Typesetting {
             }
         }
 
-        let crop = *page.cropbox();
+        let clip = self.original_crop(page);
+        let crop = clip.unwrap_or(*page.cropbox());
         let margin_bottom = crop.y + (crop.y2 - crop.y) * 0.05;
         let margin_right = crop.x2 - (crop.x2 - crop.x) * 0.05;
         entries.sort_by(|a, b| a.3.x.total_cmp(&b.3.x));
@@ -2188,13 +2241,40 @@ impl Typesetting {
                 .filter(|&scale| scale <= scale_limit)
                 .collect()
         };
-        for scale in scales {
+        // Try normal column flow first. If the restored crop leaves too little
+        // room, reserve each source slot so an oversized translation cannot
+        // displace the next entry. A failed slot can then replay in place.
+        let mut slot_bottoms = HashMap::new();
+        if clip.is_some() {
+            let mut next_top = vec![None; columns.len()];
+            for &(_, _, index, source) in entries.iter().rev() {
+                let column = column_by_index[&index];
+                if let Some(top) = next_top[column] {
+                    slot_bottoms.insert(index, top);
+                }
+                next_top[column] = Some(source.y2);
+            }
+        }
+        let slot_scale = clip.and_then(|_| scales.last().copied());
+        let trials = scales.into_iter().map(|s| (s, false))
+            .chain(slot_scale.map(|s| (s, true)));
+        for (scale, reserve_slots) in trials {
             let mut tops = columns.iter().map(|column| column.top).collect::<Vec<_>>();
             let mut current_column = 0;
             let mut placements = Vec::with_capacity(entries.len());
             for &(_, fragment, index, source) in &entries {
                 let original_column = column_by_index[&index];
-                current_column = current_column.max(original_column);
+                current_column = if reserve_slots { original_column } else { current_column.max(original_column) };
+                // Source fonts have no target-font ink metrics. Keep their original
+                // baselines inside a crop, retrying if earlier entries used the slot.
+                if clip.is_some() && prepared[index].fallback.is_some() {
+                    if !reserve_slots && (current_column != original_column || tops[original_column] < source.y2) {
+                        break;
+                    }
+                    placements.push((index, source, None));
+                    tops[original_column] = source.y - 2.;
+                    continue;
+                }
                 let units = &mut prepared[index].units;
                 let mut placement = None;
                 while let Some(column) = columns.get(current_column) {
@@ -2216,16 +2296,26 @@ impl Typesetting {
                         }
                         None => (column.left + (source.x - columns[original_column].left), LineIndent::None),
                     };
-                    let bounds = BoundingBox {
+                    let mut bounds = BoundingBox {
                         x: left,
                         y: column.bottom,
                         x2: column.right + 1.0,
                         y2: top,
                     };
-                    if top > column.bottom && !units.is_empty() {
+                    if let Some(crop) = clip {
+                        bounds.x = bounds.x.max(crop.x);
+                        bounds.y = bounds.y.max(crop.y);
+                        bounds.x2 = bounds.x2.min(crop.x2);
+                        bounds.y2 = bounds.y2.min(crop.y2);
+                    }
+                    if reserve_slots && let Some(&next_top) = slot_bottoms.get(&index) {
+                        bounds.y = bounds.y.max(next_top);
+                    }
+                    if bounds.y2 > bounds.y && !units.is_empty() {
                         let (placed, fits) = self.layout(
                             units,
                             &bounds,
+                            clip,
                             scale,
                             line_skip,
                             indent,
@@ -2239,6 +2329,7 @@ impl Typesetting {
                             self.layout(
                                 units,
                                 &bounds,
+                                clip,
                                 scale,
                                 line_skip,
                                 indent,
@@ -2252,19 +2343,23 @@ impl Typesetting {
                             for unit in &mut placed {
                                 bottom = bottom.min(unit.box_value()?.y);
                             }
-                            if bottom >= column.bottom {
+                            if bottom >= bounds.y {
                                 let mut placed_bounds = bounds;
                                 placed_bounds.y = bottom;
-                                placement = Some((index, placed_bounds, placed));
+                                placement = Some((index, placed_bounds, Some(placed)));
                                 tops[current_column] = bottom - 2.0;
                                 break;
                             }
                         }
                     }
+                    if reserve_slots { break; }
                     current_column += 1;
                 }
                 if let Some(placement) = placement {
                     placements.push(placement);
+                } else if reserve_slots {
+                    placements.push((index, source, None));
+                    tops[original_column] = source.y - 2.;
                 } else if current_column >= columns.len() {
                     break;
                 }
@@ -2278,6 +2373,18 @@ impl Typesetting {
             }
 
             for (index, mut bounds, placed) in placements {
+                let Some(placed) = placed else {
+                    if matches!(page.paragraphs()[index].translation_outcome(), ParagraphTranslationOutcome::Translated { .. }) {
+                        Self::restore_source_content(page, index, &prepared[index]);
+                        let outcome = if prepared[index].fallback.is_some() {
+                            prepared[index].fitted_outcome(1., false)
+                        } else {
+                            ParagraphTypesettingOutcome::ExhaustedNoFit { fallback_scale: scale }
+                        };
+                        page.paragraphs_mut()[index].set_typesetting_outcome(outcome);
+                    }
+                    continue;
+                };
                 let mut content = Vec::new();
                 let mut bottom = bounds.y2;
                 for mut unit in placed {
@@ -2706,7 +2813,7 @@ impl Typesetting {
             let fonts = self.font_map(&ts_page.page, document.fonts());
             let preview_paragraphs = ts_page.source_paragraphs.iter().cloned().map(into_typesetting_paragraph).collect();
             ts_page.page.set_paragraphs(preview_paragraphs);
-            let page_plan = page_plans(&ts_page.page, self.page_offset, &self.typography);
+            let page_plan = page_plans(&ts_page.page, self.visible_bounds(&ts_page.page), self.page_offset, &self.typography);
             let mut page_prepared = Vec::with_capacity(ts_page.source_paragraphs.len());
             let mut ts_paragraphs = Vec::with_capacity(ts_page.source_paragraphs.len());
             for (index, adi_p) in std::mem::take(&mut ts_page.source_paragraphs).into_iter().enumerate() {
@@ -2744,7 +2851,7 @@ impl Typesetting {
 
         let plans = ts_pages
             .iter()
-            .map(|page| page_plans(page, self.page_offset, &self.typography))
+            .map(|page| page_plans(page, self.visible_bounds(page), self.page_offset, &self.typography))
             .collect::<Vec<_>>();
         let font_tables = self.preprocess(&mut ts_pages, &mut prepared_pages, document.fonts(), &plans, ctx)?;
         let reference_sizes = ts_pages

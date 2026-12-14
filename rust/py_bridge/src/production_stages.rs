@@ -69,6 +69,13 @@ fn finish_pattern_stage<T>(
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.get(name)
 }
+fn original_crops(config: &Value) -> PyResult<HashMap<u32, [f64; 4]>> {
+    field(config, "original_crops")
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(format!("invalid original_crops: {error}")))
+        .map(Option::unwrap_or_default)
+}
 fn bool_field(value: &Value, name: &str, default: bool) -> bool {
     field(value, name)
         .and_then(Value::as_bool)
@@ -121,11 +128,7 @@ pub fn paragraph_finder(
     let matcher = crate::formula_patterns::PythonFormulaMatcher::from_config(config);
     let cfg = ParagraphFinderConfig {
         page_offset: field(config, "page_offset").and_then(Value::as_u64).unwrap_or(0),
-        original_crops: field(config, "original_crops")
-            .map(serde::Deserialize::deserialize)
-            .transpose()
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(format!("invalid original_crops: {error}")))?
-            .unwrap_or_default(),
+        original_crops: original_crops(config)?,
         split_byline: field(config, "lang_out").and_then(Value::as_str)
             .is_some_and(babeldoc_pipeline_stages::translation::author_names::chinese),
         preserve_table_text: !bool_field(config, "translate_table_text", true),
@@ -264,6 +267,7 @@ fn build_typesetting_stage(
         .transpose()?
         .unwrap_or(0);
     Typesetting::new(lang, mapper.mapper.clone(), has_progress, styles)
+        .with_original_crops(original_crops(config)?)
         .with_typography(field(fields, "typography"))
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
         .map(|stage| stage.with_page_offset(page_offset))
