@@ -10,9 +10,13 @@
 
 ## 在 Zotero 中使用
 
-从同一份 YK 正式发布下载 `zotero-pdf-2-zh.xpi` 和 `server.zip`。Windows x64 用户安装 uv 和 Python 3.12，完整解压服务包并启动 `server/Start-Server-Windows.cmd`。在 Zotero 中从文件安装 XPI，打开 PDF2zh 设置，填写终端显示的地址并检查连接。默认地址为 `http://127.0.0.1:8891`，端口被旧版占用时新版会另选端口。首次启动需要联网准备依赖，首次翻译还会下载模型和字体。
+Windows x64 用户只需下载同一份 [YK 正式发布](https://github.com/yankang104/zotero-pdf2zh/releases/latest)中的两个文件。
 
-YK Server 4.2.6 已配套以下两个引擎，使用插件时无需单独安装。旧环境请保留在原目录，避免混用不同版本。在线翻译会将待译文本发给所选服务商。
+1. 在 Zotero 的「工具 → 插件」中，点齿轮，选择「从文件安装插件」，打开 `zotero-pdf-2-zh.xpi`。
+2. 完整解压 `server.zip`，双击 `server/Start-Server-Windows.cmd`，等待「翻译环境已就绪」。翻译期间保持窗口开启。
+3. 在 Zotero 中右键原文 PDF，选择双语对照或单语翻译。译文会保存到同一条目下。
+
+YK Server 4.2.7 首次启动会按依赖清单自动下载 Python、下列引擎及依赖、字体和版面模型，以后复用。在线翻译会将待译内容发给所选服务商。
 
 | 组件 | 配套版本 | 负责的工作 |
 | --- | --- | --- |
@@ -24,7 +28,9 @@ YK Server 4.2.6 已配套以下两个引擎，使用插件时无需单独安装�
 在 Windows x64 的独立 CPython 3.12 环境中，从解压后的 `server` 目录运行以下命令。其他平台需要 Rust、Cargo 和系统编译工具来构建配套 BabelDOC。
 
 ```powershell
-python -m pip install --find-links wheels "BabelDOC==0.8.2+yk.2" "pdf2zh-next==2.10.2+yk.4" "PyMuPDF==1.28.2"
+$packages = @(python utils/engine_sources.py)
+if ($LASTEXITCODE -ne 0) { throw "Cannot resolve the YK engine versions" }
+python -m pip install -r requirements.txt @packages
 python -c "import babeldoc, pdf2zh_next; print(babeldoc.__version__, pdf2zh_next.__version__)"
 ```
 
