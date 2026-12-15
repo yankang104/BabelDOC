@@ -290,23 +290,26 @@ pub fn translate_with_drafts(
     let worker = std::thread::Builder::new().name("babeldoc-draft".into()).spawn(move || {
         let start = Instant::now();
         let mut busy = Duration::ZERO;
-        let mut first = true;
+        let mut measured = 0;
         for (page, index, paragraph) in rx {
             if flag.is_cancelled() { break; }
             let before = Instant::now();
             let result = stage.draft_paragraph(&mut context, page, index, paragraph);
             busy += before.elapsed();
-            if let Err(error) = result {
-                // No draft is cached on failure. Final layout handles this paragraph normally.
-                log::warn!(target: TARGET, "草排推迟至定稿，页 {} 段 {}，{error}", page + 1, index + 1);
-            } else if first && context.measured_count() > 0 {
-                first = false;
-                log::info!(target: TARGET, "draft_first page={} paragraph={} elapsed_ms={}",
-                    page + 1, index + 1, start.elapsed().as_millis());
+            match result {
+                Ok(true) => {
+                    measured += 1;
+                    if measured == 1 {
+                        log::info!(target: TARGET, "draft_first page={} paragraph={} elapsed_ms={}",
+                            page + 1, index + 1, start.elapsed().as_millis());
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!(target: TARGET, "草排推迟至定稿，页 {} 段 {}，{error}", page + 1, index + 1),
             }
         }
         log::info!(target: TARGET, "draft_done count={} elapsed_ms={} busy_us={}",
-            context.measured_count(), start.elapsed().as_millis(), busy.as_micros());
+            measured, start.elapsed().as_millis(), busy.as_micros());
         stage.with_drafts(context)
     })?;
 

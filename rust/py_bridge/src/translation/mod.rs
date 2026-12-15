@@ -7,22 +7,21 @@ use babeldoc_pipeline_stages::translation::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-/// The exact request key travels with its raw response until all target
-/// paragraphs have passed the translation parser.
+/// Cache the original request and reply after their paragraphs are applied.
 struct BodyRequest {
     kind: &'static str,
     text: String,
 }
 
 impl BodyRequest {
-    fn args(&self, count: usize, bypass_read: bool) -> PyResult<Py<pyo3::types::PyTuple>> {
+    fn args(&self, count: usize) -> PyResult<Py<pyo3::types::PyTuple>> {
         Python::attach(|py| {
             let params = pyo3::types::PyDict::new(py);
             params.set_item("paragraph_token_count", count)?;
             if self.kind == "batch" {
                 params.set_item("request_json_mode", true)?;
             }
-            Ok((self.kind, &self.text, params, bypass_read).into_pyobject(py)?.unbind())
+            Ok((self.kind, &self.text, params).into_pyobject(py)?.unbind())
         })
     }
 
@@ -40,9 +39,7 @@ struct BodyResponse {
 
 impl BodyResponse {
     fn commit(self, service: &Bound<'_, PyAny>) -> PyResult<()> {
-        if !self.hit {
-            service.call_method1("commit_body", (self.request.kind, self.request.text, self.raw))?;
-        }
+        service.call_method1("commit_body", (self.request.kind, self.request.text, self.raw))?;
         Ok(())
     }
 }

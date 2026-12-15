@@ -100,20 +100,13 @@ fn bibliography_fragments_require_consecutive_paired_markers() {
 }
 
 #[test]
-fn bibliography_response_must_keep_every_fragment_and_its_text() {
+fn ordinary_text_parser_leaves_bibliography_fragments_for_local_expansion() {
+    use babeldoc_pipeline_stages::translation::ordinary::ParsedPart;
     let input = TranslateInput {
-        text: "<ref-part-0><ref-0/> Paper title</ref-part-0><ref-part-1>Journal <ref-1/></ref-part-1>".into(),
+        text: "<ref-part-0><ref-0/> Paper title</ref-part-0>".into(),
         placeholders: Vec::new(),
         original_tokens: Vec::new(),
     };
-    let valid = "<ref-part-0><ref-0/> 论文标题</ref-part-0>\n<ref-part-1>期刊 <ref-1/></ref-part-1>";
-    assert!(parse_output(&input, valid).is_some());
-    assert!(parse_output(&input, &format!("译文：{valid}")).is_none());
-    assert!(
-        parse_output(
-            &input,
-            "<ref-part-0><ref-0/></ref-part-0><ref-part-1>期刊 <ref-1/></ref-part-1>",
-        )
-        .is_none()
-    );
+    let output = "<ref-part-0><ref-0/></ref-part-0>";
+    assert_eq!(parse_output(&input, output), Some(vec![ParsedPart::Text(output.into())]));
 }

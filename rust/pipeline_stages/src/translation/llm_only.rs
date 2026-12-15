@@ -10,9 +10,7 @@ use super::ordinary::{PageTracking, ParagraphTracking};
 use super::paragraph_helpers::{
     is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
 };
-use super::python_semantics::{
-    PythonJsonValue as V, clean_json_output, json_dumps, levenshtein_distance_at_most,
-};
+use super::python_semantics::{PythonJsonValue as V, clean_json_output, json_dumps, json_loads_pairs};
 use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
@@ -467,24 +465,6 @@ pub fn batch_json(
     json_dumps(&V::Array(items))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct InterpretedItem {
-    pub id: usize,
-    pub output: String,
-    pub input_index: usize,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct InterpretResult {
-    pub items: Vec<InterpretedItem>,
-    pub fallback_indices: Vec<usize>,
-    pub fallback_errors: Vec<(usize, String, bool)>,
-    pub processed: usize,
-    pub ok_count: usize,
-    pub fallback_count: usize,
-    pub error: Option<String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DocumentTracking {
     pub cross_page: Vec<PageTracking>,
@@ -604,56 +584,16 @@ impl DocumentTracking {
     }
 }
 
-/// Only unique in-range integer IDs can identify a translation. Never pair by position.
-pub fn interpret_response(
-    response: &str,
-    inputs: &[String],
-    disable_same_text_fallback: bool,
-) -> InterpretResult {
-    let parsed = match super::python_semantics::json_loads_pairs(clean_json_output(response).trim())
-    {
-        Ok(value) => value,
-        Err(error) => {
-            return InterpretResult {
-                items: vec![],
-                fallback_indices: (0..inputs.len()).collect(),
-                fallback_errors: vec![],
-                processed: 0,
-                ok_count: 0,
-                fallback_count: inputs.len(),
-                error: Some(python_json_error(response, &error.to_string())),
-            };
-        }
+/// Assign each returned string to its input slot. Conflicting IDs leave that slot empty.
+pub fn interpret_response(response: &str, input_count: usize) -> Vec<Option<String>> {
+    let mut outputs = vec![None; input_count];
+    let items = match json_loads_pairs(&clean_json_output(response)) {
+        Ok(V::Array(items)) => items,
+        Ok(item @ V::Object(_)) => vec![item],
+        _ => return outputs,
     };
-    let parsed = match parsed {
-        V::Object(fields)
-            if fields
-                .iter()
-                .rfind(|(k, _)| k == "output")
-                .or_else(|| fields.iter().rfind(|(k, _)| k == "input"))
-                .is_some_and(|(_, value)| truthy(value)) =>
-        {
-            V::Array(vec![V::Object(fields)])
-        }
-        value => value,
-    };
-    let values = match parsed {
-        V::Array(values) => values,
-        _ => {
-            return InterpretResult {
-                items: vec![],
-                fallback_indices: (0..inputs.len()).collect(),
-                fallback_errors: vec![],
-                processed: 0,
-                ok_count: 0,
-                fallback_count: inputs.len(),
-                error: Some("'{}' object is not iterable".into()),
-            };
-        }
-    };
-    let mut results = Vec::with_capacity(inputs.len());
-    let mut occurrences = vec![0usize; inputs.len()];
-    for item in values {
+    let mut seen = vec![false; input_count];
+    for item in items {
         let V::Object(fields) = item else { continue };
         let mut index = None;
         let mut id_count = 0;
@@ -661,180 +601,25 @@ pub fn interpret_response(
             id_count += 1;
             if let V::Integer(raw) = value
                 && let Ok(id) = raw.parse::<usize>()
-                && id < inputs.len()
+                && id < input_count
             {
-                occurrences[id] += 1;
-                index = Some(id);
+                if seen[id] {
+                    outputs[id] = None;
+                } else {
+                    seen[id] = true;
+                    index = Some(id);
+                }
             }
         }
-        let Some(index) = index else { continue };
-        if id_count != 1 || fields.iter().filter(|(k, _)| k == "output").count() != 1 {
-            continue;
-        }
-        let output = fields
-            .into_iter()
-            .find(|(key, _)| key == "output")
-            .map(|(_, v)| v);
-        results.push((index, output));
-    }
-    let mut items = Vec::new();
-    let mut fallback_errors = Vec::new();
-    let mut fallback_indices = Vec::new();
-    let mut processed = 0;
-    let mut ok_count = 0;
-    let mut fallback_count = 0;
-    for (index, output) in results {
-        if occurrences[index] != 1 {
-            continue;
-        }
-        processed += 1;
-        let Some(V::String(translated)) = output else {
-            fallback_count += 1;
-            fallback_indices.push(index);
-            continue;
-        };
-        let translated = collapse_punctuation(&translated);
-        let source = collapse_punctuation(&inputs[index]);
-        if !super::ordinary::preserves_values(&source, &translated) {
-            fallback_count += 1;
-            fallback_indices.push(index);
-            fallback_errors.push((
-                index,
-                "Numeric value, unit or citation changed.".into(),
-                true,
-            ));
-            continue;
-        }
-        let in_tokens = count_tokens(&source);
-        let out_tokens = count_tokens(&translated);
-        let same_as_input = !disable_same_text_fallback && source.trim() == translated.trim();
-        let reference = inputs[index].starts_with("<ref-part-0>");
-        // One common English word can be a single token and several CJK tokens.
-        // Allow a bounded margin for short headings, and require independent
-        // character-length evidence before accepting unusually dense output.
-        let dense_translation = out_tokens <= in_tokens.saturating_mul(4).saturating_add(6)
-            && translated.chars().count() <= source.chars().count()
-            && translated.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}'));
-        let too_long_or_short = translated.trim().is_empty()
-            || !reference
-                && (in_tokens == 0
-                    || out_tokens * 10 <= in_tokens * 3
-                    || out_tokens >= in_tokens * 3 && !dense_translation);
-        let edit_distance = if !reference
-            && !disable_same_text_fallback
-            && !same_as_input
-            && !too_long_or_short
-            && in_tokens > 20
+        let Some(id) = index else { continue };
+        let mut values = fields.into_iter().filter(|(key, _)| key == "output");
+        if id_count == 1
+            && let (Some((_, V::String(text))), None) = (values.next(), values.next())
         {
-            levenshtein_distance_at_most(&inputs[index], &translated, 4)
-        } else {
-            None
-        };
-        let too_similar = edit_distance.is_some();
-        let valid = !same_as_input && !too_long_or_short && !too_similar;
-        if valid {
-            ok_count += 1;
-            items.push(InterpretedItem {
-                id: index,
-                output: translated,
-                input_index: index,
-            });
-        } else if same_as_input {
-            fallback_count += 1;
-            fallback_indices.push(index);
-            fallback_errors.push((
-                index,
-                "Translation result is the same as input, fallback.".into(),
-                true,
-            ));
-        } else if too_long_or_short {
-            fallback_count += 1;
-            fallback_indices.push(index);
-            fallback_errors.push((index, format!("Translation result is too long or too short. Input: {in_tokens}, Output: {out_tokens}"), true));
-        } else if let Some(distance) = edit_distance {
-            fallback_count += 1;
-            fallback_indices.push(index);
-            fallback_errors.push((index, format!("Translation result edit distance is too small. distance: {distance}, input: {}, output: {translated}", inputs[index]), true));
+            outputs[id] = Some(text);
         }
     }
-    let mut accounted = vec![false; inputs.len()];
-    for index in items
-        .iter()
-        .map(|i| i.id)
-        .chain(fallback_indices.iter().copied())
-    {
-        accounted[index] = true;
-    }
-    for (index, seen) in accounted.into_iter().enumerate() {
-        if !seen {
-            processed += 1;
-            fallback_count += 1;
-            fallback_indices.push(index);
-            fallback_errors.push((
-                index,
-                "Missing or ambiguous paragraph ID or output.".into(),
-                true,
-            ));
-        }
-    }
-    fallback_indices.sort_unstable();
-    InterpretResult {
-        items,
-        fallback_indices,
-        fallback_errors,
-        processed,
-        ok_count,
-        fallback_count,
-        error: None,
-    }
-}
-
-fn python_json_error(response: &str, parser_error: &str) -> String {
-    if parser_error.starts_with("invalid literal at byte") {
-        let column = response
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .count()
-            + 1;
-        let offset = column - 1;
-        return format!("Expecting value: line 1 column {column} (char {offset})");
-    }
-    parser_error.to_owned()
-}
-
-fn truthy(value: &V) -> bool {
-    match value {
-        V::Null => false,
-        V::Bool(v) => *v,
-        V::Integer(v) => v != "0",
-        V::Float(v) => *v != 0.0,
-        V::String(v) => !v.is_empty(),
-        V::Array(v) => !v.is_empty(),
-        V::Object(v) => !v.is_empty(),
-    }
-}
-
-fn collapse_punctuation(value: &str) -> String {
-    let chars = value.chars().collect::<Vec<_>>();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if matches!(chars[index], '.' | ' ' | '。' | '…' | '，') {
-            let start = index;
-            while index < chars.len() && matches!(chars[index], '.' | ' ' | '。' | '…' | '，') {
-                index += 1;
-            }
-            if index - start >= 20 {
-                out.push('.');
-            } else {
-                out.extend(&chars[start..index]);
-            }
-        } else {
-            out.push(chars[index]);
-            index += 1;
-        }
-    }
-    out
+    outputs
 }
 
 #[cfg(test)]
@@ -850,37 +635,6 @@ mod cross_column_tests {
             box_y2: Some(y2),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn keeps_unique_results_when_one_id_is_missing_or_ambiguous() {
-        let inputs = ["Left side".into(), "Middle".into(), "Right side".into()];
-        for response in [
-            r#"[{"id":2,"output":"右侧"},{"id":0,"output":"左侧"}]"#,
-            r#"[{"id":2,"output":"右侧"},{"id":1,"output":"中间"},{"id":0,"output":"左侧"},{"id":1,"output":"中央"},{"id":99,"output":"多余"}]"#,
-        ] {
-            let result = interpret_response(response, &inputs, false);
-            assert_eq!(result.fallback_indices, [1]);
-            assert_eq!(
-                result
-                    .items
-                    .iter()
-                    .map(|item| (item.id, item.output.as_str()))
-                    .collect::<Vec<_>>(),
-                [(2, "右侧"), (0, "左侧")]
-            );
-        }
-    }
-
-    #[test]
-    fn formula_or_style_wrappers_cannot_hide_corrupted_values() {
-        let inputs = ["The readout fidelity is 99<b3002>.</b3002>63%, compared with 87%.".into()];
-        let result = interpret_response(
-            r#"[{"id":0,"output":"读出保真度为89<b3002>.</b3002>63%，而对照值为87%。"}]"#,
-            &inputs,
-            false,
-        );
-        assert_eq!(result.fallback_indices, [0]);
     }
 
     #[test]

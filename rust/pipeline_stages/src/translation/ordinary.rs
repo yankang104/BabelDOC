@@ -173,209 +173,37 @@ pub enum ParsedPart {
     },
 }
 
-/// Grammar shared by the response validator and source glyph grouping.
-pub(crate) const LITERAL_TAG_PATTERN: &str = r#"(?is:<!--.*?-->|</?[a-z][a-z0-9:_-]*(?:\s+[a-z_:][a-z0-9:_.-]*\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'=<>]+))*\s*/?>)"#;
-const FORMULA_PLACEHOLDER_PATTERN: &str = r"(?i:\{\s*v\s*[0-9]+\s*\})";
-
-fn marker_pattern(input: &TranslateInput) -> regex::Regex {
-    static STANDARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!(
-            "{LITERAL_TAG_PATTERN}|{FORMULA_PLACEHOLDER_PATTERN}"
-        ))
-        .expect("literal regex")
-    });
-    let custom = input
-        .placeholders
-        .iter()
-        .flat_map(|placeholder| match placeholder {
-            InputPlaceholder::Formula(formula) => [Some(formula.token.as_str()), None],
-            InputPlaceholder::Rich(rich) => [Some(rich.left.as_str()), Some(rich.right.as_str())],
-        })
-        .flatten()
-        .filter(|token| STANDARD.find(token).is_none_or(|m| m.as_str() != *token))
-        .map(regex::escape)
-        .collect::<Vec<_>>();
-    let custom_pattern = (!custom.is_empty()).then(|| {
-        regex::Regex::new(&format!("{}|{}", custom.join("|"), STANDARD.as_str()))
-            .expect("escaped placeholders")
-    });
-    custom_pattern.unwrap_or_else(|| STANDARD.clone())
-}
-
-// Share boundaries with the glyph protector. In particular a slash in nm/RIU
-// belongs to the measurement, but a following English word does not.
+// The source glyph protector keeps compound units such as nm/RIU together.
 pub(crate) fn measurement_unit_pattern() -> String {
     let symbol = r"(?:[fpnµμumckMGT]?Ω|(?:[fpnµμumckMGT]?(?:mol|Hz|Pa|eV|[smWVAFgJKBL])|dB[mW]?|rad|rpm|ppm|RIU)(?-u:\b))(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^[+−-]?\d+)?";
     format!(r"(?:mol\.?\s*%|[%％‰]|°\s*[CF]?|{symbol})(?:\s*/\s*{symbol})*")
 }
 
-// Strip markup before comparison so tag IDs are ignored and split decimals stay intact.
-fn scientific_values(text: &str) -> Vec<String> {
-    use std::sync::LazyLock;
-    static MARKERS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(&format!(
-            "{LITERAL_TAG_PATTERN}|{FORMULA_PLACEHOLDER_PATTERN}"
-        ))
-        .unwrap()
-    });
-    static VALUES: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let citation = r"\[\s*\d+(?:\s*[,–—-]\s*\d+)*\s*\]";
-        let number =
-            r"[+±−-]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+−-]?\d+|\s*×\s*10\s*\^?\s*[+−-]?\d+)?";
-        let unit = measurement_unit_pattern();
-        regex::Regex::new(&format!(
-            r"{citation}|{number}(?:\s*{unit})?|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
-        ))
-        .unwrap()
-    });
-    let clean = MARKERS.replace_all(
-        text,
-        |m: &regex::Captures<'_>| if m[0].starts_with('{') { " " } else { "" },
-    );
-    VALUES
-        .find_iter(&clean)
-        .map(|m| {
-            m.as_str()
-                .replace(char::is_whitespace, "")
-                .replace('−', "-")
-                .replace('％', "%")
-        })
-        .collect()
-}
-
-pub(crate) fn preserves_values(source: &str, translated: &str) -> bool {
-    scientific_values(source) == scientific_values(translated)
-}
-
-fn preserves_structure(input: &TranslateInput, output: &str, pattern: &regex::Regex) -> bool {
-    // Unlike algebraic expressions, measurements with the same unit and citation
-    // ranges must keep their relative order. Different kinds can move with a clause.
-    static MEASURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        let number = r"[+±−-]?\d+(?:,\d{3})*(?:\.\d+)?(?:[Ee][+−-]?\d+)?";
-        let unit = measurement_unit_pattern();
-        regex::Regex::new(&format!(
-            r"^\s*{number}(?:\s*±\s*{number})?\s*({unit})?\s*$"
-        ))
-        .unwrap()
-    });
-    let formulas: std::collections::HashMap<_, _> = input
-        .placeholders
-        .iter()
-        .filter_map(|p| match p {
-            InputPlaceholder::Formula(f) => {
-                let value = f.source_chars.trim();
-                let kind = if value.starts_with('[')
-                    && value.ends_with(']')
-                    && value.contains(char::is_numeric)
-                {
-                    Some("citation".to_owned())
-                } else if value.len() > 1 {
-                    MEASURE.captures(value).map(|captures| {
-                        captures
-                            .get(1)
-                            .map_or("number", |m| m.as_str())
-                            .replace(char::is_whitespace, "")
-                    })
-                } else {
-                    None
-                };
-                Some((f.token.as_str(), kind))
-            }
-            InputPlaceholder::Rich(_) => None,
-        })
-        .collect();
-    let reference = input.text.starts_with("<ref-part-0>");
-    let structure = |text: &str| {
-        let mut ordered = std::collections::HashMap::<_, Vec<String>>::new();
-        let (mut movable, fixed): (Vec<_>, Vec<_>) = pattern
-            .find_iter(text)
-            .map(|m| m.as_str().to_owned())
-            .partition(|token| {
-                if let Some(Some(kind)) = formulas.get(token.as_str()) {
-                    ordered
-                        .entry(kind.as_str())
-                        .or_default()
-                        .push(token.clone());
-                }
-                !reference && formulas.contains_key(token.as_str())
-            });
-        movable.sort_unstable();
-        (movable, fixed, ordered)
-    };
-    let valid_tokens = structure(&input.text) == structure(output);
-    if !valid_tokens || !reference {
-        return valid_tokens;
-    }
-    let Some(source) = super::reference::reference_parts(&input.text) else {
-        return false;
-    };
-    let Some(target) = super::reference::reference_parts(output) else {
-        return false;
-    };
-    source.len() == target.len()
-        && source.iter().zip(target).all(|(source, target)| {
-            let has_source_text = pattern
-                .replace_all(source, "")
-                .chars()
-                .any(char::is_alphabetic);
-            (!has_source_text
-                || pattern
-                    .replace_all(target, "")
-                    .chars()
-                    .any(char::is_alphabetic))
-                && pattern
-                    .split(source)
-                    .zip(pattern.split(target))
-                    .all(|(source, target)| {
-                        !source.chars().any(char::is_alphabetic) || !target.trim().is_empty()
-                    })
-        })
-}
-
-/// Resolve protected source compositions in translated reading order.
+/// Resolve the positions of local objects in translated reading order.
 pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
-    if output.trim().is_empty() && !input.text.trim().is_empty() {
-        return None;
+    let mut markers = Vec::with_capacity(input.placeholders.len());
+    for placeholder in &input.placeholders {
+        let token = match placeholder {
+            InputPlaceholder::Formula(f) => &f.token,
+            InputPlaceholder::Rich(r) => &r.left,
+        };
+        markers.push((output.find(token)?, token.len(), placeholder));
     }
-    let pattern = marker_pattern(input);
-    if !preserves_structure(input, output, &pattern) || !preserves_values(&input.text, output) {
-        return None;
-    }
-    let mut pending: std::collections::HashMap<_, _> = input
-        .placeholders
-        .iter()
-        .map(|p| {
-            let start = match p {
-                InputPlaceholder::Formula(f) => f.token.as_str(),
-                InputPlaceholder::Rich(r) => r.left.as_str(),
-            };
-            (start, p)
-        })
-        .collect();
+    markers.sort_unstable_by_key(|&(start, _, _)| start);
     let mut parts = Vec::new();
     let mut cursor = 0;
-    for marker in pattern.find_iter(output) {
-        let Some(placeholder) = pending.remove(marker.as_str()) else {
-            continue;
-        };
-        // A source formula is a separate composition and cannot be embedded
-        // in the translated text of a rich span.
-        if marker.start() < cursor {
-            return None;
+    for (start, len, placeholder) in markers {
+        let preceding = output.get(cursor..start)?;
+        if !preceding.is_empty() {
+            parts.push(ParsedPart::Text(preceding.to_owned()));
         }
-        if marker.start() > cursor {
-            parts.push(ParsedPart::Text(output[cursor..marker.start()].to_owned()));
-        }
-        cursor = marker.end();
+        cursor = start + len;
         parts.push(match placeholder {
             InputPlaceholder::Formula(f) => ParsedPart::Formula {
                 composition_index: f.composition_index,
             },
             InputPlaceholder::Rich(r) => {
                 let (text, _) = output[cursor..].split_once(&r.right)?;
-                if !r.source_text.trim().is_empty() && text.trim().is_empty() {
-                    return None;
-                }
                 cursor += text.len() + r.right.len();
                 ParsedPart::Rich {
                     composition_index: r.composition_index,
@@ -384,9 +212,6 @@ pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPa
                 }
             }
         });
-    }
-    if !pending.is_empty() {
-        return None;
     }
     if cursor < output.len() {
         parts.push(ParsedPart::Text(output[cursor..].to_owned()));
@@ -718,12 +543,6 @@ fn pairs_to_object(values: &[(String, usize)]) -> PythonJsonValue {
 
 pub fn request_priority(text: &str) -> i64 {
     1_048_576 - count_tokens(text) as i64
-}
-
-pub fn normalize_response_punctuation(text: &str) -> String {
-    static RUN: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"[. 。…，]{20,}").expect("literal regex"));
-    RUN.replace_all(text, ".").into_owned()
 }
 
 pub fn render_prompt(

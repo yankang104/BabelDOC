@@ -113,15 +113,15 @@ class RustTranslatorService:
         return self.translator.llm_translate(prompt, rate_limit_params=rate_limit_params)
 
     def request_body(
-        self, kind: str, text: str, params: dict, bypass_read: bool
+        self, kind: str, text: str, params: dict
     ) -> tuple[str, bool]:
         cache = self.translation_config.body_cache
-        if cache is not None and not bypass_read:
+        if cache is not None:
             response = cache.get(kind, text)
             if response is not None:
                 return response, True
         request = self.translate if kind == "plain" else self.llm_translate
-        return request(text, params, ignore_cache=cache is not None or bypass_read), False
+        return request(text, params, ignore_cache=cache is not None), False
 
     def commit_body(self, kind: str, text: str, accepted_response: str) -> None:
         cache = self.translation_config.body_cache

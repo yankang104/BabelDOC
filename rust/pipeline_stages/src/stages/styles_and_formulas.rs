@@ -95,7 +95,8 @@ fn extend_inline_protection(
     offsets.push(text.len());
     let quantities = INLINE_PROTECTED_RUN.find_iter(&text).map(|m| m.range());
     let references = crate::translation::reference::inline_references(&text).map(|r| r.identifier);
-    for run in quantities.chain(references) {
+    let name = crate::translation::author_names::biography_name(&text);
+    for run in quantities.chain(references).chain(name) {
         let start = offsets.partition_point(|offset| *offset < run.start);
         let end = offsets.partition_point(|offset| *offset < run.end);
         is_formula[start..end].fill(true);

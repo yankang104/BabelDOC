@@ -250,140 +250,72 @@ fn author_continuations_and_markers_do_not_leak_into_body_batches() {
 }
 
 #[test]
-fn a_translated_reference_can_move_words_across_unchanged_style_boundaries() {
+fn prose_is_used_verbatim_without_comparing_source_values_or_length() {
+    use babeldoc_pipeline_stages::translation::ordinary::ParsedPart;
     let input = TranslateInput {
-        text: "<ref-part-0><style id='1'>neural</style> <style id='2'>network, J.</style> <style id='3'>Alloys Compd.</style> <ref-0/></ref-part-0>".into(),
-        placeholders: vec![], original_tokens: vec![],
+        text: "Resistance is 50 kΩ [21–23].".into(),
+        placeholders: vec![],
+        original_tokens: vec![],
     };
-    let output = "<ref-part-0><style id='1'>神经网络</style> <style id='2'>，《</style> <style id='3'>合金与化合物杂志》</style> <ref-0/></ref-part-0>";
-    assert!(parse_output(&input, output).is_some());
-    let missing = "<ref-part-0><style id='1'></style> <style id='2'></style> <style id='3'></style> <ref-0/></ref-part-0>";
-    assert!(parse_output(&input, missing).is_none());
-}
-
-#[test]
-fn marker_validation_rejects_loss_duplicates_and_invented_html_but_allows_formula_reordering() {
-    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput,InputPlaceholder};
-    let input=TranslateInput {
-        text:"A {v1} then {v2}.".into(),
-        placeholders:(1..=2).map(|id|InputPlaceholder::Formula(FormulaInput {
-            id,composition_index:id as usize,token:format!("{{v{id}}}"),pattern:format!("{{v{id}}}"),
-            source_chars:id.to_string(),hint_source:true,
-        })).collect(),original_tokens:vec![],
-    };
-    assert!(parse_output(&input,"甲 {v1} 接着 {v2}。").is_some());
-    assert!(parse_output(&input,"甲 {v2} 接着 {v1}。").is_some());
-    for broken in ["甲 {v1}。","甲 {v1} {v1} {v2}。","甲 <sup>1</sup> {v1} {v2}。"] {
-        assert!(parse_output(&input,broken).is_none(),"{broken}");
+    for output in [input.text.as_str(), "1", "测量结果为 40 V [24]。", ".........................", "  "] {
+        assert_eq!(parse_output(&input, output), Some(vec![ParsedPart::Text(output.into())]));
+        let reply = format!(r#"{{"id":0,"output":"{output}"}}"#);
+        assert_eq!(interpret_response(&reply, 1), [Some(output.into())]);
     }
+    assert_eq!(interpret_response(r#"{"id":0,"output":""}"#, 1), [Some(String::new())]);
 }
 
 #[test]
-fn empty_unmarked_reply_is_not_a_successful_translation() {
-    use babeldoc_ir::{TranslationPath,PassthroughReason,TranslationFailureKind};
-    use babeldoc_pipeline_stages::translation::ordinary::classify_passthrough_reason;
-    let input=TranslateInput{text:"The source paragraph.".into(),placeholders:vec![],original_tokens:vec![]};
-    assert!(parse_output(&input,"").is_none());
-    assert!(parse_output(&input," \n\t").is_none());
-    assert!(matches!(classify_passthrough_reason(&[],false,TranslationPath::Ordinary),
-        Some(PassthroughReason::Failed{failure:TranslationFailureKind::EmptyResponse{..}})));
-}
-
-#[test]
-fn invalid_ids_only_invalidate_ambiguous_or_missing_items() {
-    let inputs = ["Apples are red.".into(), "Oceans are blue.".into()];
-    for id in ["-1", "1.5", "true", "\"1\"", "0", "2", "null"] {
-        let reply = format!(r#"[{{"id":0,"output":"苹果是红色的。"}},{{"id":{id},"output":"海洋是蓝色的。"}}]"#);
-        let result = interpret_response(&reply, &inputs, false);
-        let duplicate = id == "0";
-        assert_eq!(result.items.len(), usize::from(!duplicate), "{id}");
-        assert_eq!(result.fallback_indices, if duplicate { vec![0, 1] } else { vec![1] }, "{id}");
-    }
-    let reordered = interpret_response(r#"[{"id":1,"output":"海洋是蓝色的。"},{"id":0,"output":"苹果是红色的。"}]"#, &inputs, false);
-    assert_eq!(reordered.ok_count, 2);
-    assert!(reordered.items.iter().any(|i| i.id == 0 && i.output == "苹果是红色的。"));
-}
-
-#[test]
-fn missing_outputs_and_short_echoes_only_retry_the_affected_items() {
-    let inputs = ["Apples are red.".into(), "Oceans are blue.".into()];
-    for field in [r#""input":"Apples are red.""#, r#""output":"Apples are red.""#, r#""output":"  ""#] {
-        let reply = format!(r#"[{{"id":0,{field}}},{{"id":1,"output":"海洋是蓝色的。"}}]"#);
-        let result = interpret_response(&reply, &inputs, false);
-        assert_eq!(result.fallback_indices, vec![0], "{field}");
-        assert_eq!(result.ok_count, 1);
-    }
-    let reply = r#"[{"id":0,"output":"Apples are red."}]"#;
-    assert_eq!(interpret_response(reply, &inputs[..1], true).ok_count, 1);
-}
-
-#[test]
-fn protected_measurements_cannot_swap_between_metrics() {
-    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+fn local_objects_follow_their_markers_in_translated_order() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, ParsedPart};
     let input = TranslateInput {
-        text: "A {v1}, B {v2} after {v3}.".into(),
-        placeholders: ["99.63%", "89.63%", "380 ns"].into_iter().enumerate().map(|(i, value)| {
+        text: "A {v1} and B {v2}.".into(),
+        placeholders: ["99.63%", "89.63%"].into_iter().enumerate().map(|(i, value)| {
             let id = i as i64 + 1;
             InputPlaceholder::Formula(FormulaInput {
-                id, composition_index: i, token: format!("{{v{id}}}"), pattern: format!("{{v{id}}}"),
+                id, composition_index: i, token: format!("{{v{id}}}"), pattern: String::new(),
                 source_chars: value.into(), hint_source: true,
             })
         }).collect(),
         original_tokens: vec![],
     };
-    assert!(parse_output(&input, "经过{v3}后，甲为{v1}，乙为{v2}。").is_some());
-    assert!(parse_output(&input, "经过{v3}后，甲为{v2}，乙为{v1}。").is_none());
+    assert_eq!(parse_output(&input, "{v2} 和 {v1}"), Some(vec![
+        ParsedPart::Formula { composition_index: 1 },
+        ParsedPart::Text(" 和 ".into()),
+        ParsedPart::Formula { composition_index: 0 },
+    ]));
+    assert!(parse_output(&input, "仅有 {v1}").is_none());
 }
 
 #[test]
-fn fallback_checks_sign_unit_exponent_and_citation_even_without_markup() {
-    let input = TranslateInput { text: "Measured −3.1e-2 mV [21–23].".into(),
-        placeholders: vec![], original_tokens: vec![] };
-    assert!(parse_output(&input, "测得 -3.1e-2 mV[21–23]。").is_some());
-    for text in ["3.1e-2 mV [21–23]", "−3.1e-3 mV [21–23]", "−3.1e-2 V [21–23]", "−3.1e-2 mV [21–24]"] {
-        assert!(parse_output(&input, text).is_none(), "{text}");
+fn rich_text_is_bound_to_the_local_style_by_its_delimiters() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, RichInput};
+    let input = TranslateInput {
+        text: "<b1>Title</b1>".into(),
+        placeholders: vec![InputPlaceholder::Rich(RichInput {
+            id: 1, composition_index: 7, left: "<b1>".into(), right: "</b1>".into(),
+            left_pattern: String::new(), right_pattern: String::new(), source_text: "Title".into(),
+        })],
+        original_tokens: vec![],
+    };
+    assert_eq!(parse_output(&input, "<b1>标题</b1>"), Some(vec![ParsedPart::Rich {
+        composition_index: 7, text: "标题".into(), matches_source: false,
+    }]));
+    assert!(parse_output(&input, "<b1>标题").is_none());
+}
+
+#[test]
+fn missing_or_ambiguous_ids_leave_only_their_slots_unassigned() {
+    for bad in [
+        "", r#",{"id":1,"input":"a"}"#, r#",{"id":1,"output":false}"#,
+        r#",{"id":1,"id":1,"output":"a"}"#, r#",{"id":1,"output":"a","output":"b"}"#,
+        r#",{"id":1,"output":"a"},{"id":1,"output":"b"}"#, r#",{"id":"1","output":"a"}"#,
+        r#",{"id":999,"output":"a"}"#, r#",{"id":-1,"output":"a"}"#,
+    ] {
+        let reply = format!(r#"[{{"id":2,"output":"右"}},{{"id":0,"output":"左"}}{bad}]"#);
+        assert_eq!(interpret_response(&reply, 3), [Some("左".into()), None, Some("右".into())], "{bad}");
     }
-}
-
-#[test]
-fn six_paragraph_batch_keeps_five_good_results_when_one_is_missing_or_damaged() {
-    let inputs = vec!["Apples are red.".to_string(); 6];
-    let good = [5, 0, 3, 1, 4].map(|id| format!(r#"{{"id":{id},"output":"苹果是红色的。"}}"#)).join(",");
-    for bad in ["", r#",{"id":2,"output":""}"#, r#",{"id":2,"output":"错误","output":"正常"}"#,
-        r#",{"id":2,"id":2,"output":"译文"}"#, r#",{"id":2,"output":"译文"},{"id":2,"output":"译文"}"#] {
-        let result = interpret_response(&format!("[{good}{bad}]"), &inputs, false);
-        assert_eq!(result.fallback_indices, [2], "{bad}");
-        assert_eq!((result.ok_count, result.fallback_count, result.processed), (5, 1, 6));
-    }
-    let broken = interpret_response("[", &inputs, false);
-    assert_eq!(broken.fallback_count, 6);
-    assert_eq!(broken.fallback_indices, [0, 1, 2, 3, 4, 5]);
-}
-
-#[test]
-fn short_cjk_headings_allow_token_expansion_but_not_runaway_text() {
-    let inputs = ["Abstract".into(), "Introduction".into(), "Scope".into()];
-    let reply = r#"[{"id":0,"output":"研究内容摘要"},{"id":1,"output":"研究背景与介绍"},{"id":2,"output":"这是一段很长的内容，模型在标题之外编写了许多原文没有的说明文字。"}]"#;
-    let result = interpret_response(reply, &inputs, false);
-    assert_eq!(result.fallback_indices, [2]);
-}
-
-#[test]
-fn compound_measurements_cannot_lose_or_change_a_denominator() {
-    let input = TranslateInput { text: "Measured 5,100.5 nm/RIU at 140 g / L and 3 ps/nm/km.".into(),
-        placeholders: vec![], original_tokens: vec![] };
-    let good = "测得5,100.5 nm/RIU，浓度140 g/L和3 ps/nm/km。";
-    assert!(parse_output(&input, good).is_some());
-    for unit in ["/RIU", "/L", "/km"] {
-        assert!(parse_output(&input, &good.replace(unit, "")).is_none(), "{unit}");
-    }
-}
-
-#[test]
-fn resistance_unit_is_checked_alongside_chinese_text() {
-    let input = TranslateInput { text: "Resistance is 50 kΩ.".into(),
-        placeholders: vec![], original_tokens: vec![] };
-    assert!(parse_output(&input, "电阻为50 kΩ。").is_some());
-    assert!(parse_output(&input, "电阻为50 Ω。").is_none());
-    assert!(parse_output(&input, "电阻为50。").is_none());
+    let conflict = r#"[{"id":0,"output":"a"},{"id":1,"id":0,"output":"b"}]"#;
+    assert_eq!(interpret_response(conflict, 2), [None, None]);
+    assert_eq!(interpret_response("[", 2), [None, None]);
 }

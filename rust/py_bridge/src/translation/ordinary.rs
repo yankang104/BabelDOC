@@ -1,5 +1,5 @@
 //! Ordinary paragraph translation over `StylesAndFormulasIrDocument -> TranslationIrDocument`.
-use super::{BodyRequest, BodyResponse, llm_only::{AppliedLlmParagraph, materialize_applied_paragraph}};
+use super::{BodyRequest, BodyResponse, llm_only::{AppliedLlmParagraph, apply_output, materialize_applied_paragraph}};
 use crate::{
     callbacks::{self, CancelFlag, ProgressError, PythonProgress, PythonService, Recorder},
     font_mapper::FontMapperHandle,
@@ -19,8 +19,7 @@ use babeldoc_pipeline_stages::shared::layout_helper::reference_entry_label;
 use babeldoc_pipeline_stages::translation::reference;
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, build_content_filter_hint_paragraph,
-    build_passthrough_outcome, build_skipped_translation_outcome, build_translated_outcome,
-    classify_passthrough_reason,
+    build_passthrough_outcome, build_skipped_translation_outcome,
 };
 use babeldoc_pipeline_stages::translation::paragraph_helpers::{is_pure_numeric_text, preserve_source_text, preserve_symbol_paragraph};
 use babeldoc_pipeline_stages::translation::python_semantics::python_isspace;
@@ -31,6 +30,7 @@ use pyo3::{
     types::PyTuple,
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -658,43 +658,6 @@ pub(crate) fn build_translated_paragraph_content(
     Ok(compositions)
 }
 
-pub(crate) struct BuiltParagraphOutput {
-    pub(crate) content: Vec<TranslationParagraphContent>,
-    pub(crate) normalized_text: String,
-    pub(crate) full_match: bool,
-    pub(crate) removed: Vec<(String, usize)>,
-}
-
-pub(crate) fn response_matches_input(response: &str, input: &str) -> bool {
-    stage::normalize_response_punctuation(response.trim()) == stage::normalize_response_punctuation(input.trim())
-}
-
-pub(crate) fn parse_and_build_llm_output(
-    source_content: &[StylesAndFormulasParagraphContent],
-    paragraph_style: Option<StyleId>,
-    input: &stage::TranslateInput,
-    output: &str,
-) -> PyResult<BuiltParagraphOutput> {
-    let text = stage::normalize_response_punctuation(output);
-    let parsed=stage::parse_output(input,&text).ok_or_else(|| PyRuntimeError::new_err("Invalid translation structure: formula, citation or formatting markers differ from source"))?;
-    build_output(source_content, paragraph_style, parsed, text)
-}
-
-fn build_output(
-    source_content: &[StylesAndFormulasParagraphContent],
-    paragraph_style: Option<StyleId>,
-    parsed: Vec<stage::ParsedPart>,
-    text: String,
-) -> PyResult<BuiltParagraphOutput> {
-    let content = build_translated_paragraph_content(source_content, paragraph_style, parsed)?;
-    Ok(BuiltParagraphOutput {
-        content,
-        normalized_text: text,
-        full_match: true,
-        removed: Vec::new(),
-    })
-}
-
 fn add_page_font_styles(
     styles: &mut HashMap<String, SourceFontStyle>,
     font_ids: &[babeldoc_ir::FontId],
@@ -976,8 +939,7 @@ fn combine_reference_jobs(jobs: &mut [Job]) {
                 if start >= end {
                     continue;
                 }
-                // Preserve each text range around native glyph anchors without
-                // hiding any of those anchors from the response validator.
+                // Keep glyph anchors separate from bibliographic metadata.
                 for &(anchor_start, anchor_end) in &anchors {
                     if anchor_start >= end {
                         break;
@@ -1050,36 +1012,31 @@ fn combine_reference_jobs(jobs: &mut [Job]) {
 
 fn reference_outputs<'a>(
     fragments: &'a [ReferenceFragment],
-    output: &str,
-) -> Option<Vec<(&'a ReferenceFragment, String)>> {
-    let parts = reference::reference_parts(output).filter(|parts| parts.len() == fragments.len())?;
-    Some(fragments.iter().zip(parts)
-        .filter(|(fragment, _)| !fragment.metadata_only)
-        .map(|(fragment, text)| {
-            let mut text = text.to_owned();
+    output: &'a str,
+) -> Vec<(usize, usize, &'a stage::TranslateInput, Cow<'a, str>)> {
+    let parts = reference::reference_parts(output).unwrap_or_default();
+    fragments.iter().enumerate()
+        .filter(|(_, fragment)| !fragment.metadata_only)
+        .map(|(index, fragment)| {
+            let mut text = Cow::Borrowed(parts.get(index).copied().unwrap_or(&fragment.input.text));
             for (token, value) in &fragment.protected {
-                text = text.replacen(token, value, 1);
+                let Some((before, after)) = text.split_once(token) else {
+                    text = Cow::Borrowed(&fragment.input.text);
+                    break;
+                };
+                text = Cow::Owned(format!("{before}{value}{after}"));
             }
-            (fragment, text)
-        }).collect())
-}
-
-pub(crate) fn expanded_job_output(job: &Job, input: &stage::TranslateInput, output: &str) -> PyResult<Vec<(usize,usize,stage::TranslateInput,String)>> {
-    let Some(fragments) = &job.reference else {
-        return Ok(vec![(job.page, job.paragraph, input.clone(), output.to_owned())]);
-    };
-    reference_outputs(fragments, output)
-        .ok_or_else(|| translation_structure_error(job.page, job.paragraph))?
-        .into_iter().map(|(fragment, text)| {
-            if stage::parse_output(&fragment.input, &stage::normalize_response_punctuation(&text)).is_none() {
-                return Err(translation_structure_error(fragment.page, fragment.paragraph));
-            }
-            Ok((fragment.page, fragment.paragraph, fragment.input.clone(), text))
+            (fragment.page, fragment.paragraph, &fragment.input, text)
         }).collect()
 }
 
-pub(crate) fn translation_structure_error(page:usize,paragraph:usize)->PyErr {
-    PyRuntimeError::new_err(format!("Invalid translation structure on page {} (paragraph {}): formula, citation or formatting markers differ from the source",page+1,paragraph+1))
+pub(crate) fn expanded_job_output<'a>(
+    job: &'a Job, input: &'a stage::TranslateInput, output: &'a str,
+) -> Vec<(usize, usize, &'a stage::TranslateInput, Cow<'a, str>)> {
+    match &job.reference {
+        Some(fragments) => reference_outputs(fragments, output),
+        None => vec![(job.page, job.paragraph, input, Cow::Borrowed(output))],
+    }
 }
 
 fn rebuild_job_inputs(
@@ -1778,60 +1735,19 @@ pub fn process(
                 slot.input = Some(input.text.clone());
                 slot.original_placeholders = input.original_tokens.clone();
                 slot.placeholders = tracking_placeholders(input);
-                let (response, paragraphs) = match result {
+                let response = match result {
                     RequestOutcome::ContentFilter => {
                         response_by_id.insert((job.page, job.paragraph), AppliedOutcome::ContentFilter);
                         continue;
                     }
-                    RequestOutcome::Invalid => {
-                        let mut mark_invalid = |page: usize, paragraph: usize| {
-                            let slot = &mut tracking.page[page].paragraph[paragraph];
-                            let reason = invalid_response(slot);
-                            response_by_id.insert((page, paragraph), AppliedOutcome::Response(
-                                AppliedLlmParagraph::Passthrough(reason),
-                            ));
-                        };
-                        if let Some(fragments) = &job.reference {
-                            for fragment in fragments.iter().filter(|part| !part.metadata_only) {
-                                mark_invalid(fragment.page, fragment.paragraph);
-                            }
-                        } else {
-                            mark_invalid(job.page, job.paragraph);
-                        }
-                        continue;
-                    }
-                    RequestOutcome::Valid(response, paragraphs) => (response, paragraphs),
+                    RequestOutcome::Response(response) => response,
                 };
                 let mut accepted = true;
-                for ValidatedParagraph { page, paragraph, text, parsed, unchanged } in paragraphs {
+                for (page, paragraph, input, text) in expanded_job_output(&job, input, &response.raw) {
                     let src = &source_document.pages()[page].paragraphs()[paragraph];
-                    let built = build_output(src.content(), *src.style(), parsed, text)?;
                     let slot = &mut tracking.page[page].paragraph[paragraph];
-                    slot.output = Some(built.normalized_text.clone());
-                    slot.removed_hallucinated_placeholders = built.removed;
-                    if let Some(last) = slot.llm_translate_trackers.last_mut() {
-                        if supports_llm {
-                            last.output = built.normalized_text.clone();
-                        }
-                        last.placeholder_full_match = built.full_match || unchanged;
-                    }
-                    let applied = if let Some(reason) = classify_passthrough_reason(
-                        &built.content, unchanged, TranslationPath::Ordinary,
-                    ) {
-                        accepted = false;
-                        AppliedLlmParagraph::Passthrough(reason)
-                    } else {
-                        let outcome = build_translated_outcome(src.content(), &built.content, TranslationPath::Ordinary);
-                        let applied = AppliedLlmParagraph::Translated {
-                            content: built.content, normalized_text: built.normalized_text, outcome,
-                        };
-                        if let Some(sender) = &drafts {
-                            let draft = materialize_applied_paragraph(src.clone(), applied.clone());
-                            sender.send((page, paragraph, draft))
-                                .map_err(|_| PyRuntimeError::new_err("Draft typesetting worker stopped"))?;
-                        }
-                        applied
-                    };
+                    let applied = apply_output(src, input, &text, TranslationPath::Ordinary, None, slot)?;
+                    accepted &= applied.send_draft(drafts.as_ref(), page, paragraph, src)?;
                     response_by_id.insert((page, paragraph), AppliedOutcome::Response(applied));
                 }
                 if accepted && !response.hit {
@@ -2035,65 +1951,9 @@ pub fn process(
 }
 
 
-struct ValidatedParagraph {
-    page: usize,
-    paragraph: usize,
-    text: String,
-    parsed: Vec<stage::ParsedPart>,
-    unchanged: bool,
-}
-
 enum RequestOutcome {
     ContentFilter,
-    Invalid,
-    Valid(BodyResponse, Vec<ValidatedParagraph>),
-}
-
-fn invalid_response(slot: &mut stage::ParagraphTracking) -> PassthroughReason {
-    let error = "Source data or formatting markers changed after retry";
-    if let Some(last) = slot.llm_translate_trackers.last_mut() {
-        last.has_error = true;
-        last.error_message = error.to_owned();
-    }
-    PassthroughReason::Failed {
-        failure: babeldoc_ir::TranslationFailureKind::TranslatorError {
-            path: TranslationPath::Ordinary,
-            error: error.to_owned(),
-        },
-    }
-}
-
-fn validate_paragraph(
-    page: usize, paragraph: usize, input: &stage::TranslateInput, raw: &str,
-) -> Option<ValidatedParagraph> {
-    let text = stage::normalize_response_punctuation(raw);
-    let parsed = stage::parse_output(input, &text)?;
-    let unchanged = response_matches_input(&text, &input.text);
-    Some(ValidatedParagraph { page, paragraph, text, parsed, unchanged })
-}
-
-fn validate_response(
-    page: usize, paragraph: usize, input: &stage::TranslateInput,
-    fragments: Option<&[ReferenceFragment]>, raw: &str,
-) -> Option<Vec<ValidatedParagraph>> {
-    let validated = validate_paragraph(page, paragraph, input, raw)?;
-    let Some(fragments) = fragments else { return Some(vec![validated]) };
-    reference_outputs(fragments, raw)?.into_iter().map(|(part, text)| {
-        validate_paragraph(part.page, part.paragraph, &part.input, &text)
-    }).collect()
-}
-
-// A rejected response cannot reach either the cache writer or draft typesetter.
-// Only the original request survives the first failure for a cache-bypassing retry.
-fn checked_response(
-    output: BodyResponse, page: usize, paragraph: usize, input: &stage::TranslateInput,
-    fragments: Option<&[ReferenceFragment]>, retry: bool,
-) -> Result<RequestOutcome, BodyRequest> {
-    match validate_response(page, paragraph, input, fragments, &output.raw) {
-        Some(parts) => Ok(RequestOutcome::Valid(output, parts)),
-        None if retry => Ok(RequestOutcome::Invalid),
-        None => Err(output.request),
-    }
+    Response(BodyResponse),
 }
 
 fn spawn_request(
@@ -2107,43 +1967,27 @@ fn spawn_request(
 ) -> oneshot::Receiver<()> {
     let (admitted_tx, admitted_rx) = oneshot::channel();
     tasks.spawn(async move {
-        let mut request = BodyRequest { kind: if llm { "llm-single" } else { "plain" }, text: input };
+        let request = BodyRequest { kind: if llm { "llm-single" } else { "plain" }, text: input };
         let priority = 1_048_576 - job.token_count as i64;
         let request_id = format!("translate:{}:{}", job.page, job.paragraph);
-        let mut admitted = Some(admitted_tx);
-        let result = loop {
-            let retry = admitted.is_none();
-            let args = request.args(job.token_count, retry)?;
-            let response = pool.request("request_body", request_id.clone(), args, None, priority, || {
-                if let Some(sender) = admitted.take() {
-                    let _ = sender.send(());
-                }
-                !flag.is_cancelled()
-            }).await;
-            match response {
-                Ok(Some(value)) => {
-                    let output = request.response(value)?;
-                    let source = job.input.as_ref().expect("eligible job has a translate input");
-                    match checked_response(
-                        output, job.page, job.paragraph, source, job.reference.as_deref().map(Vec::as_slice), retry,
-                    ) {
-                        Ok(outcome) => break outcome,
-                        Err(retry_request) => request = retry_request,
-                    }
-                }
-                Ok(None) => return Ok(None),
-                Err(crate::callbacks::CallbackError::Python(error)) => {
-                    let is_content_filter = Python::attach(|py| -> PyResult<bool> {
-                        let class = py.import("babeldoc.babeldoc_exception.BabelDOCException")?
-                            .getattr("ContentFilterError")?;
-                        Ok(error.is_instance(py, &class))
-                    })?;
-                    if !is_content_filter { return Err(error); }
-                    break RequestOutcome::ContentFilter;
-                }
-                Err(crate::callbacks::CallbackError::Bridge(message)) => {
-                    return Err(crate::callbacks::BridgeError::new_err(message));
-                }
+        let args = request.args(job.token_count)?;
+        let result = match pool.request("request_body", request_id, args, None, priority, || {
+            let _ = admitted_tx.send(());
+            !flag.is_cancelled()
+        }).await {
+            Ok(Some(value)) => RequestOutcome::Response(request.response(value)?),
+            Ok(None) => return Ok(None),
+            Err(crate::callbacks::CallbackError::Python(error)) => {
+                let is_content_filter = Python::attach(|py| -> PyResult<bool> {
+                    let class = py.import("babeldoc.babeldoc_exception.BabelDOCException")?
+                        .getattr("ContentFilterError")?;
+                    Ok(error.is_instance(py, &class))
+                })?;
+                if !is_content_filter { return Err(error); }
+                RequestOutcome::ContentFilter
+            }
+            Err(crate::callbacks::CallbackError::Bridge(message)) => {
+                return Err(crate::callbacks::BridgeError::new_err(message));
             }
         };
         progress.report(1, None).map_err(ProgressError::into_python)?;
@@ -2160,47 +2004,8 @@ mod tests {
         stage::prepare_translated_text(&[text.to_owned()], Vec::new(), Vec::new())
     }
 
-    fn response(text: &str, request: BodyRequest) -> BodyResponse {
-        BodyResponse { request, raw: text.to_owned(), hit: false }
-    }
-
-    #[test]
-    fn corrupt_response_retries_once_then_preserves_source_without_a_cache_candidate() {
-        let source = input("Read {v1} at 3.5 GHz.");
-        let request = BodyRequest { kind: "plain", text: source.text.clone() };
-        let first = response("Read at 3.5 GHz.", request);
-        let Err(request) = checked_response(first, 0, 4, &source, None, false) else {
-            panic!("lost marker must trigger an isolated retry");
-        };
-        assert_eq!(request.text, source.text);
-        let second = response("Read {v1} at 5 GHz.", request);
-        assert!(matches!(checked_response(second, 0, 4, &source, None, true), Ok(RequestOutcome::Invalid)));
-        let mut slot = stage::ParagraphTracking::default();
-        slot.llm_translate_trackers.push(stage::LlmTracking::default());
-        assert!(matches!(invalid_response(&mut slot), PassthroughReason::Failed {
-            failure: babeldoc_ir::TranslationFailureKind::TranslatorError { path: TranslationPath::Ordinary, .. }
-        }));
-        assert!(slot.llm_translate_trackers[0].has_error);
-        assert!(slot.output.is_none());
-    }
-
-    #[test]
-    fn valid_retry_keeps_the_original_paragraph_address_and_protected_values() {
-        let source = input("Read {v1} at 3.5 GHz.");
-        let request = BodyRequest { kind: "plain", text: source.text.clone() };
-        let second = response("Measure {v1} at 3.5 GHz.", request);
-        let Ok(RequestOutcome::Valid(_, parts)) = checked_response(second, 3, 7, &source, None, true) else {
-            panic!("valid repair was rejected");
-        };
-        assert_eq!(parts.len(), 1);
-        assert_eq!((parts[0].page, parts[0].paragraph), (3, 7));
-        assert_eq!(parts[0].text, "Measure {v1} at 3.5 GHz.");
-        assert!(!parts[0].unchanged);
-    }
-
     #[test]
     fn bibliography_restores_metadata_and_only_dispatches_translatable_fragments() {
-        let source = input("<ref-part-0><ref-0/></ref-part-0><ref-part-1>Signals <ref-1/></ref-part-1>");
         let fragments = [
             ReferenceFragment { page: 1, paragraph: 9, input: input("Smith, K."),
                 protected: vec![("<ref-0/>".into(), "Smith, K.".into())], metadata_only: true },
@@ -2208,10 +2013,12 @@ mod tests {
                 protected: vec![("<ref-1/>".into(), "2024".into())], metadata_only: false },
         ];
         let text = "<ref-part-0><ref-0/></ref-part-0><ref-part-1>Signaux <ref-1/></ref-part-1>";
-        let parts = validate_response(2, 0, &source, Some(&fragments), text).unwrap();
+        let parts = reference_outputs(&fragments, text);
         assert_eq!(parts.len(), 1);
-        assert_eq!((parts[0].page, parts[0].paragraph), (2, 0));
-        assert_eq!(parts[0].text, "Signaux 2024");
-        assert!(validate_response(2, 0, &source, Some(&fragments), &text.replace("<ref-1/>", "")).is_none());
+        assert_eq!((parts[0].0, parts[0].1), (2, 0));
+        assert_eq!(parts[0].3, "Signaux 2024");
+        for missing in [text.replace("<ref-1/>", ""), String::new()] {
+            assert_eq!(reference_outputs(&fragments, &missing)[0].3, "Signals 2024");
+        }
     }
 }

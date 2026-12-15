@@ -137,6 +137,15 @@ fn parse_row(text: &str, view: &str) -> Option<Vec<Name>> {
     (!names.is_empty() && (multiword == names.len() || multiword >= 2)).then_some(names)
 }
 
+pub(crate) fn biography_name(text: &str) -> Option<Range<usize>> {
+    static BIO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"received (?:the |a |his |her )(?:[BMD]\.|Ph\.|degree|bachelor|master|doctor)|was born in ").unwrap()
+    });
+    let prefix = text[..BIO.find(text)?.start()].trim_end();
+    let name = PERSON.captures(prefix)?.name("name")?;
+    (name.as_str() == prefix && prefix.contains(' ')).then(|| name.range())
+}
+
 pub(crate) fn affiliation_boundary(previous: &str, next: &str) -> bool {
     (AFFILIATION.is_match(next) || parse_row(next, next).is_some())
         && parse_row(previous, previous).is_some()
@@ -347,6 +356,9 @@ mod tests {
 
     #[test]
     fn leaves_author_biographies_available_for_prose_translation() {
+        assert_eq!(biography_name("J. Mohanrajreceived the B.Tech. degree"), Some(0..11));
+        assert_eq!(biography_name("Sunny Chugh was born in India"), Some(0..11));
+        assert_eq!(biography_name("The receiver received the signal"), None);
         let page = ["A realistic article title", "S. Sridevi, and J. Mohanraj",
             "S. Sridevi received a degree from Anna University, India."]
             .into_iter().enumerate().map(|(index, text)| ParagraphFacts {

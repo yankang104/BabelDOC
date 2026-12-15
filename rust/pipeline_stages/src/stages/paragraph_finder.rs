@@ -760,16 +760,26 @@ pub fn process_with(
     Ok(document.into_paragraph_finder(pf_pages))
 }
 
-fn clipped_line_layouts(layouts:&[ParagraphFinderLayoutRegion])->HashMap<LayoutId,Layout> {
-    let semantic=layouts.iter().filter(|layout|matches!(layout.class_name().as_str(),
-        "figure_caption"|"table_caption"|"caption"|"caption_hybrid"|"title"|"doc_title"|"paragraph_title"|"title_hybrid")).collect::<Vec<_>>();
-    layouts.iter().filter(|layout|layout.class_name()=="fallback_line").filter_map(|line| {
-        let b=line.bounding_box();if b.x2<=b.x||b.y2<=b.y{return None;}
-        let target=semantic.iter().filter_map(|layout| {
-            let a=layout.bounding_box();let width=b.x2.min(a.x2)-b.x.max(a.x);let height=b.y2.min(a.y2)-b.y.max(a.y);
-            (width>0.5*(b.x2-b.x)&&height>=0.85*(b.y2-b.y)).then_some((*layout,width*height))
-        }).max_by(|a,b|a.1.total_cmp(&b.1))?.0;
-        Some((*line.id(),Layout::new(*target.id(),target.class_name().clone())))
+fn clipped_line_layouts(layouts: &[ParagraphFinderLayoutRegion], crop: &BoundingBox) -> HashMap<LayoutId, Layout> {
+    let semantic = layouts.iter().filter(|layout| matches!(layout.class_name().as_str(),
+        "figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "title" | "doc_title" |
+        "paragraph_title" | "title_hybrid" | "abandon" | "header" | "page_header" | "page_header_hybrid" |
+        "footer" | "page_footer" | "page_footer_hybrid")).collect::<Vec<_>>();
+    let margin = (crop.y2 - crop.y) * 0.05;
+    layouts.iter().filter(|layout| layout.class_name() == "fallback_line").filter_map(|line| {
+        let b = line.bounding_box();
+        if b.x2 <= b.x || b.y2 <= b.y { return None; }
+        let target = semantic.iter().filter_map(|layout| {
+            let a = layout.bounding_box();
+            let width = b.x2.min(a.x2) - b.x.max(a.x);
+            let height = b.y2.min(a.y2) - b.y.max(a.y);
+            // A running header may be detected only at the page number on the same row.
+            let margin_row = (b.y > crop.y2 - margin || b.y2 < crop.y + margin)
+                && crate::translation::llm_only::preserve_source_layout(Some(layout.class_name()));
+            ((margin_row || width > 0.5 * (b.x2 - b.x)) && height >= 0.85 * (b.y2 - b.y))
+                .then_some((*layout, width * height))
+        }).max_by(|a,b| a.1.total_cmp(&b.1))?.0;
+        Some((*line.id(), Layout::new(*target.id(), target.class_name().clone())))
     }).collect()
 }
 
@@ -826,7 +836,7 @@ fn process_page(
             "wired_table_cell" | "wireless_table_cell" | "form_or_table_hybrid"
         ))
     }).map(|region| *region.bounding_box()).collect::<Vec<_>>();
-    let clipped_lines=clipped_line_layouts(&pf_layouts);
+    let clipped_lines = clipped_line_layouts(&pf_layouts, lp_page.cropbox());
     let text_boxes = pf_layouts
         .iter()
         .filter(|l| lh::is_text_layout(Some(&Layout::new(*l.id(), l.class_name().clone()))))
@@ -1342,6 +1352,20 @@ fn fix_overlap(
 #[cfg(test)]
 mod masthead_tests {
     use super::*;
+
+    #[test]
+    fn clipped_running_headers_keep_their_edges_without_absorbing_body_lines() {
+        let region = |id, label: &str, x, y, x2| ParagraphFinderLayoutRegion::new(
+            LayoutId(id), BoundingBox { x, y, x2, y2: y + 8. }, label.into(),
+        );
+        let lines = clipped_line_layouts(&[
+            region(1, "abandon", 546., 764., 565.),
+            region(2, "fallback_line", 40., 764., 539.),
+            region(3, "fallback_line", 40., 734., 290.),
+        ], &BoundingBox { x: 0., y: 0., x2: 612., y2: 792. });
+        assert_eq!(lines[&LayoutId(2)].id, LayoutId(1));
+        assert!(!lines.contains_key(&LayoutId(3)));
+    }
 
     #[test]
     fn fractional_word_gaps_do_not_fuse_a_unit_with_the_following_word() {
