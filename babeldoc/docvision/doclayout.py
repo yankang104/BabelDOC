@@ -1,9 +1,13 @@
 import ast
 import logging
+import os
 import platform
 import re
 import threading
+from collections import deque
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import cv2
 import numpy as np
@@ -72,6 +76,7 @@ class OnnxModel(DocLayoutModel):
                 if re.match(r"cpu", provider, re.IGNORECASE):
                     logger.info(f"Available Provider: {provider}")
                     providers.append(provider)
+        self.parallel_pages = not use_coreml and (os.cpu_count() or 1) >= 4
         self.model = onnxruntime.InferenceSession(
             model.SerializeToString(),
             providers=providers,
@@ -265,20 +270,33 @@ class OnnxModel(DocLayoutModel):
     ) -> Generator[
         tuple[babeldoc.format.pdf.document_il.il_version_1.Page, YoloResult], None, None
     ]:
-        for page in pages:
-            translate_config.raise_if_cancelled()
-            with self.lock:
-                geometry = with_target_long_edge(
-                    mupdf_doc[page.page_number],
-                    72,
-                    self._FIXED_IMGSZ,
-                    normalize_rotation=True,
-                )
-            image = geometry.image[:, :, ::-1]
-            predict_result = self.predict(image, geometry=geometry)[0]
-            save_debug_image(
-                image,
-                predict_result,
-                page.page_number + 1,
-            )
-            yield page, predict_result
+        parallel = self.parallel_pages and len(pages) > 1
+        with ThreadPoolExecutor(2) if parallel else nullcontext() as pool:
+            pending = deque()
+            for page in pages:
+                translate_config.raise_if_cancelled()
+                # Only the caller touches MuPDF. Both requests share the ONNX session.
+                with self.lock:
+                    geometry = with_target_long_edge(
+                        mupdf_doc[page.page_number],
+                        72,
+                        self._FIXED_IMGSZ,
+                        normalize_rotation=True,
+                    )
+                image = geometry.image[:, :, ::-1]
+                if pool is None:
+                    result = self.predict(image, geometry=geometry)[0]
+                else:
+                    task = pool.submit(self.predict, image, geometry=geometry)
+                    pending.append((page, image, task))
+                    if len(pending) < 2:
+                        continue
+                    page, image, task = pending.popleft()
+                    result = task.result()[0]
+                save_debug_image(image, result, page.page_number + 1)
+                yield page, result
+            if pending:
+                page, image, task = pending.popleft()
+                result = task.result()[0]
+                save_debug_image(image, result, page.page_number + 1)
+                yield page, result

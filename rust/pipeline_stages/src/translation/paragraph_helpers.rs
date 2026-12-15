@@ -5,6 +5,158 @@ use babeldoc_ir::{
 };
 
 use crate::shared::layout_helper::unicode::is_python_strip_whitespace;
+use std::sync::LazyLock;
+
+/// A paragraph's glyphs can all be copied locally when removing protected
+/// runs leaves no prose. A single Latin or Greek letter beside such a run is
+/// a variable or unit. Single letters in other scripts can carry meaning.
+pub fn preserve_symbol_paragraph(paragraph: &StylesAndFormulasParagraph) -> bool {
+    use crate::shared::layout_helper::CharacterLike;
+    let mut has_protected = false;
+    let mut letter = None;
+    for part in paragraph.content() {
+        match part {
+            StylesAndFormulasParagraphContent::StyledSourceText { value }
+                if !*value.literal_reference() => {
+                    for character in value.characters() {
+                        if let Some(glyph) = character.char_unicode_cow() {
+                            for ch in glyph.chars().filter(|ch| ch.is_alphabetic()) {
+                                if letter.replace(ch).is_some() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            _ => has_protected = true,
+        }
+    }
+    if !has_protected {
+        return paragraph.unicode().as_deref().is_some_and(symbols_only);
+    }
+    letter.is_none_or(|c| {
+        c.is_ascii_alphabetic() || matches!(c, '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}')
+    })
+}
+
+fn symbols_only(text: &str) -> bool {
+    !text.chars().any(char::is_alphabetic)
+}
+
+#[test]
+fn preserve_formula_fragments_without_hiding_prose() {
+    use babeldoc_ir::{
+        BoundingBox, DebugId, FormulaId, LayoutId, ParagraphId, ParagraphLayoutRole,
+        ParagraphOcrState, RenderOrder, RenderScope, SourceRenderMode, SourceVisibilitySignals,
+        StyleId, StylesAndFormulasCharacter, StylesAndFormulasStyledSourceText,
+    };
+    use StylesAndFormulasParagraphContent::{Formula, StyledSourceText};
+
+    let bounds = BoundingBox { x: 0., y: 0., x2: 50., y2: 10. };
+    let text = |s: &str, protected| {
+        let characters = s.chars().map(|ch| StylesAndFormulasCharacter::new(
+            None, None, StyleId(0), bounds, RenderOrder::Original { order: 0, sub: 0 },
+            1., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                cid: ch as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                visual_bbox: bounds, scope: RenderScope::PageMainStream,
+                render_mode: SourceRenderMode::Fill, visibility: SourceVisibilitySignals::default(),
+            },
+        )).collect();
+        StyledSourceText {
+            value: StylesAndFormulasStyledSourceText::new(protected, bounds, StyleId(0), characters),
+        }
+    };
+    let keep = |s: &str| preserve_symbol_paragraph(&StylesAndFormulasParagraph::new(
+        vec![], ParagraphId(0), ParagraphOrigin::DocumentText {
+            debug_id: DebugId("sample".into()), layout_id: LayoutId(0),
+            layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+        }, Some(bounds), Some(StyleId(0)),
+        vec![Formula { id: FormulaId(0) }, text(s, false), text("MHz", true), Formula { id: FormulaId(1) }],
+        RenderScope::PageMainStream, Some(format!("α {s} MHz β")), false, false, None,
+        ParagraphOcrState::VisibleVector, None,
+    ));
+    for fragment in ["Y ", "F ", "–,/", "(/m)", "T", "Δ"] {
+        assert!(keep(fragment), "{fragment}");
+    }
+    for prose in ["rate", "The value is", "图", "図", "표"] {
+        assert!(!keep(prose), "{prose}");
+    }
+}
+
+/// Text-only fallback for unlabelled publication furniture and bibliographies.
+/// Keep prose that merely mentions a URL, an institution or a funding agency.
+pub fn preserve_source_text(text: &str) -> bool {
+    static METADATA: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?i)^(?:(?:doi\s*:?\s*|digital object identifier\s*:?[ ]*)?(?:https?://\S+|www\.\S+|10\.\d{4,9}/\S+)",
+        r"|(?:e-?mail\s*:?\s*)?[^\s@]+@[^\s@]+\.[^\s@]+|references|bibliography)$",
+        r"|^(?:©\s*\d{4}|copyright\s*(?:©|\(c\)|\d{4})|authorized licensed use limited to:|this work is licensed under)",
+        r"|\bUTC from IEEE Xplore\. Restrictions apply\.?$|^\d{4}-\d{3}[\dX].{0,60}©",
+        r"|^\[\s*\d+\s*\].{0,360}(?:\bvol\.\s*\d|\bpp\.\s*\d|\bdoi:\s*10\.|\[\s*\d+\s*\]\s*[A-Z]\.)",
+        r"|^(?:page\s+)?\d+\s+of\s+\d+$|^peer review$|\bfor peer review$",
+        r"|^(?:received\s*:.+\b(?:revised|accepted)\s*:|manuscript received .+\b(?:revised|accepted)\b|academic editor:)",
+        r"|^(?:orcid(?:\s+id)?\s*:\s*)?\d{4}-\d{4}-\d{4}-\d{3}[\dX]$",
+        r"|^(?-i:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(?:19|20)\d{2}$",
+        r"|^citation:\s*(?-i:[\p{Lu}][\p{L}'’.-]+,\s*[\p{Lu}]\.)",
+        r"|^(?:\[\s*\d+\s*\]|\d+[.)])\s*(?-i:[\p{Lu}][\p{L}'’-]+)\s+(?-i:[\p{Lu}]{1,4})\b.{0,145}\((?:19|20)\d{2}\)\s+\p{L}",
+        r"|^(?-i:[\p{Lu}'’.-]+)\s+et\s*al\.\s*:\s*(?-i:[\p{Lu}\d\s.-]+)$",
+        r#"|^```|^#include\s*[<"]|^(?:def|fn)\s+\w+\s*\([^)]*\)\s*[:{]"#,
+    )).unwrap());
+    static AFFILIATION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?i)^(?:.{1,160}\b(?:is|are) with (?:the )?|[\d*†‡,\s]*|.{1,320}[\d†‡∗]\s*)",
+        r"(?:department of|school of|faculty of|(?-i:(?:\p{Lu}[\p{L}.-]+\s+){0,5})(?:university|institute|laboratory|college)\b)",
+        r"|^.{1,260},\s*(?:senior\s*member|member|fellow),\s*IEEE$",
+    )).unwrap());
+    // Some PDFs insert zero-width characters between each glyph of a link.
+    let without_format = text.contains(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'])
+        .then(|| text.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], ""));
+    let text = without_format.as_deref().unwrap_or(text).trim();
+    symbols_only(text) || METADATA.is_match(text) || is_bibliography_block(text)
+        || (text.contains(',') && AFFILIATION.is_match(text)
+            && !text.contains("received the ") && !text.contains("research interests"))
+}
+
+/// Layout detectors sometimes merge a full bibliography column into plain text.
+/// Identify repeated numbered author lists even if the column opens mid-entry.
+pub fn is_bibliography_block(text: &str) -> bool {
+    static ENTRY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?:^|[\s.])(?:\[\s*\d{1,4}\s*\]|\d{1,4}[.)])\s*",
+        r"(?:(?:\p{Lu}\.\s*){1,4}\p{Lu}[\p{L}'’-]+,",
+        r"|\p{Lu}[\p{L}'’-]+,\s*\p{Lu}\.",
+        r"|\p{Lu}[\p{L}'’-]+\s+\p{Lu}{1,4}(?:,|\s+et\s*al\b|\s*\((?:19|20)\d{2}\)))",
+    )).unwrap());
+    static JOURNAL_DOI: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?i)\b\d{1,4}\s*:\s*\d+(?:\s*[–-]\s*\d+)?\s*[.;]\s*",
+        r"h\s*t\s*t\s*p\s*s?\s*:\s*/\s*/\s*d\s*o\s*i\s*\.\s*o\s*r\s*g\s*/\s*1\s*0\s*\.",
+        r"[\d\s]+/[-\w./()\s]+$",
+    )).unwrap());
+    (text.len() >= 90 && ENTRY.find_iter(text).nth(1).is_some()) || JOURNAL_DOI.is_match(text)
+}
+
+#[test]
+fn keep_metadata_without_suppressing_explanations_or_biographies() {
+    for text in ["—,±† .", "14 of 22", "Sensors 2023, 11, x FOR PEER REVIEW", "VARGAS etal.: EXAMPLE PAPER",
+        "4. L. Feng, J. Du, and Y. Li, Optical communication networks, Engineering 19 (2024). 5. K. Yu, Light sources, Photonics, 2023.",
+        "1. Chen, Q. Cardiovascular maintenance. J. Medical Science 2025, 39, 10. 2. Liang, F.; Wang, Y. Animal optics. 2021.",
+        "surface plasmon resonance. Opt Quant Electron 55:1047. https://doi.org/10.1007/s11082-023-05249-y 5. Xu T et al (2025) A sensor. 6. Liu R, Si J (2025) Testing.",
+        "19. Gao CX, Qu QS, Zhao WM et al (2026) Highly Sensitive D-Shaped Photonic Crystal Fiber SPR Sensor",
+        "surface plasmon resonance. Opt Quant Electron 55:1047. h t t p s : / / d o i . o r g / 10.1007/s11082-023-05249-y",
+        "surface plasmon resonance. Opt Quant Electron 55:1047. https://doi.org/10.1007/s11082-023-05249-y",
+        "ORCID iD: 0000-0002-1418-167X", "Citation: Han, F.; He, Y.; Zhu, H.; Zhou, K.",
+        "Academic Editor: Flavio Esposito", "Manuscript received September 3; revised September 5",
+        "doi: 10.1234/path", "https://example.com/a", "© 2020 IEEE.",
+        "19:37 UTC from IEEE Xplore. Restrictions apply.", "def calculate(x):",
+        "J. Lee is with the Department of Physics, Yale University, USA.",
+        "A. Smith,1, † 1Department of Physics, Yale University, USA",
+        "[21] J. Lee, ‘Measurements,’ Phys. Rev., vol. 2, 2024."] {
+        assert!(preserve_source_text(text), "{text}");
+    }
+    for text in ["See https://example.com/a for details.", "The DOI is 10.1234/path.",
+        "A. Smith received the Ph.D. degree from Yale University, USA.",
+        "This work was funded by Yale University, project 1234.", "[21] shows the results.",
+        "The reviewers asked to revise the figures.", "A is the input parameter.", "文", "−ΔT measures temperature."] {
+        assert!(!preserve_source_text(text), "{text}");
+    }
+}
 
 fn is_sf_char_cid(payload: &StylesAndFormulasCharacterPayload) -> bool {
     match payload {

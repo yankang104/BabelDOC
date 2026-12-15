@@ -1,4 +1,4 @@
-//! Serial typesetting over `babeldoc-ir`. Geometry trials use private numeric caches.
+//! Paragraph drafts and document-wide typesetting over `babeldoc-ir`.
 use crate::shared::layout_helper::{CharacterLike, Layout, decode_status_text, reference_entry_label};
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
@@ -11,7 +11,7 @@ use babeldoc_ir::{
     ParagraphTranslationOutcome, ParagraphTypesettingOutcome, RenderOrder, RenderScope, StyleId,
     StylePool, StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload,
     StylesAndFormulasCurve, StylesAndFormulasFormInstance, StylesAndFormulasIrDocument,
-    TranslationIrDocument, TypesettingCharacter, TypesettingCharacterPayload, TypesettingCurve,
+    TranslationIrDocument, TranslationParagraph, TypesettingCharacter, TypesettingCharacterPayload, TypesettingCurve,
     TypesettingFormInstance, TypesettingIrDocument, TypesettingIrPage, TypesettingParagraph,
     TypesettingParagraphContent, push_graphic_op_chain,
 };
@@ -972,7 +972,14 @@ fn bounds<'a>(
     }
 }
 
-fn reference_entry(origin: &ParagraphOrigin) -> Option<(u64, u64)> {
+fn protected_source(outcome: &ParagraphTranslationOutcome) -> bool {
+    matches!(outcome, ParagraphTranslationOutcome::Passthrough {
+        reason: babeldoc_ir::PassthroughReason::ProtectedSource, ..
+    })
+}
+
+fn reference_entry(origin: &ParagraphOrigin, outcome: &ParagraphTranslationOutcome) -> Option<(u64, u64)> {
+    if protected_source(outcome) { return None; }
     match origin {
         ParagraphOrigin::DocumentText { raw_layout_label, .. } => reference_entry_label(Some(raw_layout_label)),
         ParagraphOrigin::ContentFilterHint { .. } => None,
@@ -980,7 +987,7 @@ fn reference_entry(origin: &ParagraphOrigin) -> Option<(u64, u64)> {
 }
 
 fn is_reference(p: &TypesettingParagraph) -> bool {
-    reference_entry(p.origin()).is_some()
+    reference_entry(p.origin(), p.translation_outcome()).is_some()
 }
 
 fn reference_marker_end(units: &[TypesettingUnit]) -> Option<usize> {
@@ -1103,6 +1110,20 @@ struct FontTable {
     xobjects: HashSet<u32>,
 }
 
+// ParagraphFinder allocates paragraph IDs independently on each page.
+type Drafts = HashMap<(babeldoc_ir::PageNumber, ParagraphId), (ParagraphPlan, PreparedParagraphUnits)>;
+
+pub struct DraftContext {
+    pages: Vec<(TypesettingIrPage, FontTable, Vec<ParagraphPlan>)>,
+    prepared: Drafts,
+}
+
+impl DraftContext {
+    pub fn measured_count(&self) -> usize {
+        self.prepared.values().filter(|(_, p)| p.trial.is_some()).count()
+    }
+}
+
 pub struct Typesetting {
     mapper: Arc<FontMapper>,
     is_cjk: bool,
@@ -1111,6 +1132,7 @@ pub struct Typesetting {
     typography: HashMap<Role, RoleStyle>,
     page_offset: u64,
     original_crops: HashMap<u32, [f64; 4]>,
+    drafts: Drafts,
 }
 
 #[derive(Clone, Copy)]
@@ -1119,11 +1141,13 @@ enum SourceFallback {
     MissingGlyph,
 }
 
+#[derive(Default)]
 struct PreparedParagraphUnits {
     units: Vec<TypesettingUnit>,
     fallback_source_content: Vec<AddDebugInformationParagraphContent>,
     fallback: Option<SourceFallback>,
     is_non_retryable: bool,
+    trial: Option<(f64, bool)>,
 }
 
 impl PreparedParagraphUnits {
@@ -1154,6 +1178,7 @@ impl Typesetting {
             typography: HashMap::new(),
             page_offset: 0,
             original_crops: HashMap::new(),
+            drafts: HashMap::new(),
         }
     }
 
@@ -1169,6 +1194,57 @@ impl Typesetting {
 
     pub fn with_original_crops(mut self, crops: HashMap<u32, [f64; 4]>) -> Self {
         self.original_crops = crops;
+        self
+    }
+
+    pub fn draft_context(&self, doc: &StylesAndFormulasIrDocument) -> DraftContext {
+        // Trials need the original obstacles and font/formula pools, but no copy of the body glyphs.
+        let pages = doc.pages().iter().map(|source| {
+            let paragraphs = source.paragraphs().iter().map(|p| TypesettingParagraph::new(
+                vec![], *p.id(), p.origin().clone(), *p.bounding_box(), *p.bounding_box(), *p.style(),
+                vec![], p.scope().clone(), None, None, *p.vertical(), *p.first_line_indent(),
+                *p.render_order(), *p.ocr_state(), *p.bg_rgb(),
+                crate::translation::ordinary::build_skipped_translation_outcome(
+                    &[], babeldoc_ir::SkipTranslationReason::SkipTranslationFlag),
+                ParagraphTypesettingOutcome::PassthroughPreserved,
+            )).collect();
+            let page = TypesettingIrPage::new(
+                *source.page_number(), *source.page_object_id(), *source.cropbox(), *source.ocr_signals(),
+                source.xobjects().iter().cloned().map(|x| x.into_typesetting()).collect(),
+                source.fonts().clone(), source.styles().clone(), source.formulas().clone(),
+                source.layouts().iter().cloned().map(|l| l.into_typesetting()).collect(), vec![],
+                source.debug_labels().iter().cloned().map(|l| l.into_typesetting(None, vec![])).collect(),
+                paragraphs, source.ungrouped_characters().iter().cloned().map(|ch| {
+                    let payload = ch.payload().clone().into_typesetting();
+                    ch.into_typesetting(payload)
+                }).collect(), vec![], vec![],
+            );
+            let fonts = self.font_map(&page, doc.fonts());
+            let plans = page_plans(&page, self.visible_bounds(&page), self.page_offset, &self.typography);
+            (page, fonts, plans)
+        }).collect();
+        DraftContext { pages, prepared: HashMap::new() }
+    }
+
+    pub fn draft_paragraph(&self, context: &mut DraftContext, page: usize, index: usize,
+        paragraph: TranslationParagraph) -> Result<(), StageError> {
+        let paragraph = translation_paragraph_to_adi(paragraph);
+        if !matches!(paragraph.translation_outcome(), ParagraphTranslationOutcome::Translated { .. })
+            || reference_entry(paragraph.origin(), paragraph.translation_outcome()).is_some() {
+            return Ok(());
+        }
+        let (page, fonts, plans) = &mut context.pages[page];
+        let plan = plans[index];
+        let mut prepared = self.prepare_paragraph_units(&paragraph, page.formulas(), page.styles(), fonts, plan)?;
+        if has_translated_unicode_unit(&prepared.units) {
+            prepared.trial = Some(self.measure_paragraph(page, index, &mut prepared, plan)?);
+        }
+        context.prepared.insert((*page.page_number(), *paragraph.id()), (plan, prepared));
+        Ok(())
+    }
+
+    pub fn with_drafts(mut self, context: DraftContext) -> Self {
+        self.drafts = context.prepared;
         self
     }
 
@@ -1420,6 +1496,7 @@ impl Typesetting {
         fonts: &FontTable,
         plan: ParagraphPlan,
     ) -> Result<PreparedParagraphUnits, StageError> {
+        if protected_source(p.translation_outcome()) { return Ok(PreparedParagraphUnits::default()); }
         let is_non_retryable = match p.origin() {
             ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
             ParagraphOrigin::ContentFilterHint { .. } => true,
@@ -1428,7 +1505,7 @@ impl Typesetting {
         let (mut units, fallback) = map(p.content())?;
         // References flow together across columns. Measure and place the complete
         // source entry in that flow when its translation cannot be rendered.
-        if fallback.is_some() && reference_entry(p.origin()).is_some() {
+        if fallback.is_some() && reference_entry(p.origin(), p.translation_outcome()).is_some() {
             for unit in map(p.source_content())?.0 {
                 if let Some(space) = units.last().and_then(|last| self.reference_line_space(last, &unit)) {
                     units.push(space);
@@ -1446,6 +1523,7 @@ impl Typesetting {
             fallback_source_content,
             fallback,
             is_non_retryable,
+            trial: None,
         })
     }
 
@@ -2080,7 +2158,7 @@ impl Typesetting {
             let Some(bounds) = paragraph.bounding_box() else {
                 continue;
             };
-            if let Some((entry, fragment)) = reference_entry(paragraph.origin()) {
+            if let Some((entry, fragment)) = reference_entry(paragraph.origin(), paragraph.translation_outcome()) {
                 entries.push((entry, fragment, index, *bounds));
             } else {
                 obstacles.push(*bounds);
@@ -2414,6 +2492,18 @@ impl Typesetting {
         )))
     }
 
+    fn measure_paragraph(&self, page: &mut TypesettingIrPage, index: usize,
+        prepared: &mut PreparedParagraphUnits, plan: ParagraphPlan) -> Result<(f64, bool), StageError> {
+        if let Some(trial) = prepared.trial { return Ok(trial); }
+        let p = &page.paragraphs()[index];
+        let (scale, _, fitted) = self.optimal_on_box(
+            page, index, *p.bounding_box(), *p.first_line_indent(), prepared.is_non_retryable,
+            &mut prepared.units, plan.preferred_scale.unwrap_or(1.), true, false,
+            &mut false, &mut false, plan,
+        )?;
+        Ok((scale, fitted))
+    }
+
     fn preprocess(
         &self,
         pages: &mut [TypesettingIrPage],
@@ -2459,24 +2549,7 @@ impl Typesetting {
                     let (scale, count, fitted) = if is_passthrough || !has_translated_units {
                         (1., raw_count, false)
                     } else {
-                        let initial_box = *page.paragraphs()[index].bounding_box();
-                        let first_line_indent = *page.paragraphs()[index].first_line_indent();
-                        let mut dummy_expanded = false;
-                        let mut dummy_failed = false;
-                        let (scale, _, fitted) = self.optimal_on_box(
-                            page,
-                            index,
-                            initial_box,
-                            first_line_indent,
-                            prepared.is_non_retryable,
-                            &mut prepared.units,
-                            plan.preferred_scale.unwrap_or(1.),
-                            true,
-                            false,
-                            &mut dummy_expanded,
-                            &mut dummy_failed,
-                            plan,
-                        )?;
+                        let (scale, fitted) = self.measure_paragraph(page, index, prepared, plan)?;
                         (scale, if fitted { raw_count } else { 0 }, fitted)
                     };
                     page.paragraphs_mut()[index].set_optimal_scale(Some(scale));
@@ -2626,7 +2699,8 @@ impl Typesetting {
         }
 
         for &(is_label_i, i, _) in &indexed {
-            if !is_label_i && is_reference(&page.paragraphs()[i]) { continue; }
+            if !is_label_i && (is_reference(&page.paragraphs()[i])
+                || protected_source(page.paragraphs()[i].translation_outcome())) { continue; }
             let upper_box = if is_label_i {
                 *page.debug_labels()[i].bounding_box()
             } else {
@@ -2700,7 +2774,7 @@ impl Typesetting {
     }
 
     pub fn process_from_translation(
-        &self,
+        self,
         mut document: TranslationIrDocument,
         ctx: &mut StageContext<'_>,
     ) -> Result<TypesettingIrDocument, StageError> {
@@ -2734,12 +2808,7 @@ impl Typesetting {
                     .collect();
                 let paragraphs = std::mem::take(page.paragraphs_mut())
                     .into_iter()
-                    .map(|mut p| {
-                        let content = tr_content_to_adi_content(std::mem::take(p.content_mut()));
-                        let source_content =
-                            tr_content_to_adi_content(std::mem::take(p.source_content_mut()));
-                        p.into_add_debug_information(content, source_content)
-                    })
+                    .map(translation_paragraph_to_adi)
                     .collect();
                 let ungrouped_characters = page
                     .ungrouped_characters()
@@ -2779,7 +2848,7 @@ impl Typesetting {
     }
 
     pub fn process_from_styles_and_formulas(
-        &self,
+        self,
         document: StylesAndFormulasIrDocument,
         ctx: &mut StageContext<'_>,
     ) -> Result<TypesettingIrDocument, StageError> {
@@ -2788,7 +2857,7 @@ impl Typesetting {
     }
 
     pub fn process(
-        &self,
+        mut self,
         mut document: AddDebugInformationIrDocument,
         ctx: &mut StageContext<'_>,
     ) -> Result<TypesettingIrDocument, StageError> {
@@ -2814,22 +2883,27 @@ impl Typesetting {
             let preview_paragraphs = ts_page.source_paragraphs.iter().cloned().map(into_typesetting_paragraph).collect();
             ts_page.page.set_paragraphs(preview_paragraphs);
             let page_plan = page_plans(&ts_page.page, self.visible_bounds(&ts_page.page), self.page_offset, &self.typography);
+            // Translation hints and debug labels can add obstacles after the draft was measured.
+            let added_obstacles = !ts_page.page.debug_labels().is_empty() || ts_page.source_paragraphs.iter()
+                .any(|p| matches!(p.origin(), ParagraphOrigin::ContentFilterHint { .. }));
             let mut page_prepared = Vec::with_capacity(ts_page.source_paragraphs.len());
             let mut ts_paragraphs = Vec::with_capacity(ts_page.source_paragraphs.len());
             for (index, adi_p) in std::mem::take(&mut ts_page.source_paragraphs).into_iter().enumerate() {
-                let prepared = match self.prepare_paragraph_units(
-                    &adi_p,
-                    ts_page.page.formulas(),
-                    ts_page.page.styles(),
-                    &fonts,
-                    page_plan[index],
-                ) {
+                let key = (*ts_page.page.page_number(), *adi_p.id());
+                let draft = self.drafts.remove(&key).filter(|(plan, _)| *plan == page_plan[index]);
+                let prepared = match draft.map_or_else(|| self.prepare_paragraph_units(
+                    &adi_p, ts_page.page.formulas(), ts_page.page.styles(), &fonts, page_plan[index],
+                ), |(_, mut prepared)| {
+                    if added_obstacles { prepared.trial = None; }
+                    Ok(prepared)
+                }) {
                     Ok(prepared) => prepared,
                     Err(_) if page_plan[index].byline => PreparedParagraphUnits {
                         units: Vec::new(),
                         fallback_source_content: adi_p.source_content().clone(),
                         fallback: Some(SourceFallback::MissingStyle),
                         is_non_retryable: true,
+                        trial: None,
                     },
                     Err(error) => return Err(error),
                 };
@@ -3019,6 +3093,12 @@ fn adi_content_to_ts_content(
     out
 }
 
+fn translation_paragraph_to_adi(mut p: TranslationParagraph) -> AddDebugInformationParagraph {
+    let content = tr_content_to_adi_content(std::mem::take(p.content_mut()));
+    let source_content = tr_content_to_adi_content(std::mem::take(p.source_content_mut()));
+    p.into_add_debug_information(content, source_content)
+}
+
 fn into_typesetting_paragraph(adi_p: AddDebugInformationParagraph) -> TypesettingParagraph {
     let source_bounding_box = *adi_p.bounding_box();
     let initial_content = match adi_p.translation_outcome() {
@@ -3122,6 +3202,64 @@ mod tests {
     use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
 
     #[test]
+    fn out_of_order_drafts_keep_repeated_paragraph_ids_on_their_own_pages_and_preserve_references() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphLayoutRole, ParagraphOcrState, PassthroughReason, StylesAndFormulasIrPage,
+            StylesAndFormulasParagraph, TranslationParagraphContent, TranslationPath, TranslationStyledUnicodeText};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face], script: vec![], fallback: vec![] };
+        let mapper = Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap());
+        let stage = || Typesetting::new("zh", mapper.clone(), false, HashMap::new());
+        let mut styles = StylePool::new();
+        let style = styles.push(CharacterStyle { graphic_state: GraphicStateId(0),
+            font_key: Some("Test".into()), font_size: Some(10.) });
+        let crop = BoundingBox { x: 0., y: 0., x2: 120., y2: 90. };
+        let reference = BoundingBox { x: 10., y: 20., x2: 110., y2: 50. };
+        let make = |id, label: &str, bounds| StylesAndFormulasParagraph::new(vec![], ParagraphId(id),
+            ParagraphOrigin::DocumentText { debug_id: DebugId(id.to_string()), layout_id: LayoutId(0),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label.into() },
+            Some(bounds), Some(style), vec![], RenderScope::PageMainStream, None, false, false, None,
+            ParagraphOcrState::VisibleVector, None);
+        let body = make(9, "plain text", BoundingBox { x: 10., y: 51., x2: 110., y2: 80. });
+        let entry = make(10, "reference_entry:1:0", reference);
+        let page = |n| StylesAndFormulasIrPage::new(PageNumber(n), PageObjectId(n + 1), crop,
+            PageOcrSignals::default(), vec![], vec![], styles.clone(), FormulaPool::default(), vec![], vec![], vec![],
+            vec![body.clone(), entry.clone()], vec![], vec![], vec![]);
+        let source = StylesAndFormulasIrDocument::new(vec![page(0), page(1)], vec![PageObjectId(1), PageObjectId(2)], Default::default(),
+            Default::default(), Default::default(), Default::default(), Default::default());
+        let translated = |length| body.clone().into_translation(vec![TranslationParagraphContent::TranslatedText {
+            value: TranslationStyledUnicodeText::new(None, Some(style), "中文".repeat(length)),
+        }], vec![], ParagraphTranslationOutcome::Translated { path: TranslationPath::Ordinary,
+            formulas: FormulaReport::empty() });
+        let worker = stage();
+        let mut drafts = worker.draft_context(&source);
+        worker.draft_paragraph(&mut drafts, 1, 0, translated(1)).unwrap();
+        worker.draft_paragraph(&mut drafts, 0, 0, translated(40)).unwrap();
+        assert_eq!(drafts.measured_count(), 2);
+        let (scale, fitted) = drafts.prepared[&(PageNumber(0), ParagraphId(9))].1.trial.unwrap();
+        assert!(fitted && scale < 1., "trial fitted={fitted} scale={scale}");
+        let mut doc = crate::translation::ordinary::skip_translation_to_translation(source);
+        for (page, length) in doc.pages_mut().iter_mut().zip([40, 1]) {
+            page.set_paragraphs(vec![translated(length), entry.clone().into_translation(vec![], vec![],
+                ParagraphTranslationOutcome::Passthrough { reason: PassthroughReason::ProtectedSource,
+                    formulas: FormulaReport::empty() })]);
+        }
+        let mut ctx = StageContext::new(&crate::NoopCancellation, &crate::NoopProgress);
+        let serial = stage().process_from_translation(doc.clone(), &mut ctx).unwrap();
+        let result = worker.with_drafts(drafts).process_from_translation(doc, &mut ctx).unwrap();
+        assert_eq!(serial, result);
+        let paragraphs = result.pages()[0].paragraphs();
+        assert_eq!(paragraphs[0].content().len(), 80);
+        assert_eq!(result.pages()[1].paragraphs()[0].content().len(), 2);
+        assert!(!is_reference(&paragraphs[1]));
+        assert_eq!(*paragraphs[1].bounding_box(), Some(reference));
+        assert_eq!(*paragraphs[1].typesetting_outcome(), ParagraphTypesettingOutcome::PassthroughPreserved);
+    }
+
+    #[test]
     fn numbered_references_share_marker_and_hanging_body_positions_in_each_column() {
         use super::*;
         use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
@@ -3157,7 +3295,7 @@ mod tests {
                     path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
                 ParagraphTypesettingOutcome::PassthroughPreserved));
             prepared.push(PreparedParagraphUnits { units, fallback_source_content: vec![],
-                fallback: None, is_non_retryable: false });
+                ..Default::default() });
         }
         typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
         let mut marker_starts = Vec::new();

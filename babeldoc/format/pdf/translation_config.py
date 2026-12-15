@@ -294,6 +294,8 @@ class TranslationConfig:
         typography: dict | str | None = None,
         translate_table_text: bool = True,
         body_cache: BodyCache | None = None,
+        translate_author_names: bool = False,
+        translate_references: bool = False,
     ):
         self.typography = parse_typography(typography)
         if type(disable_parser_resource_limits) is not bool:
@@ -312,6 +314,8 @@ class TranslationConfig:
         self.adaptive_ocr_mask = adaptive_ocr_mask
         self.translator = translator
         self.body_cache = body_cache
+        self.translate_author_names = translate_author_names
+        self.translate_references = translate_references
         self.term_extraction_translator = term_extraction_translator or translator
         initial_user_glossaries = list(glossaries) if glossaries else []
 

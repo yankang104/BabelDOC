@@ -1,6 +1,6 @@
 //! Serial paragraph construction over `babeldoc-ir`.
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
-use super::invisible_text_filter::outside_crop;
+use super::invisible_text_filter::{normalize_box, outside_crop};
 use super::tree_metrics::*;
 use crate::shared::layout_helper::{
     self as lh, CharacterLike, HEIGHT_NOT_USFUL_CHAR_IN_CHAR, Layout, LayoutIndex, SPACE_REGEX,
@@ -622,7 +622,10 @@ pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), Stag
             if let Some(next) = cs.get(i + 1) {
                 let bb = *ch.bounding_box();
                 let d = next.bounding_box().x - bb.x2;
-                if d >= med || Layout::is_newline(Some(ch), next) {
+                // Fractional glyph advances can make two identical word spaces
+                // differ by hundredths of a point. Keep both sides of "0.37 mm and"
+                // separate without admitting the sub-point gaps inside words.
+                if (d > 1. && d + 0.05 >= med) || Layout::is_newline(Some(ch), next) {
                     let x = bb.x2;
                     out.push(dummy(
                         ch,
@@ -776,6 +779,30 @@ struct CropCoverage {
     visible: bool,
 }
 
+// A publisher can embed a complete page and expose just a figure through a
+// Form's BBox. The parser records instances in parent-first order, with each
+// transformed BBox already in page coordinates. Nested forms inherit the clip.
+fn form_clips(page: &LayoutParserIrPage) -> HashMap<babeldoc_ir::XobjId, [f64; 4]> {
+    let mut clips = HashMap::new();
+    for object in page.xobjects() {
+        if let Some(b) = object.bounding_box()
+            && let Some(bounds) = normalize_box(b.x, b.y, b.x2, b.y2)
+        {
+            clips.insert(*object.xobj_id(), bounds);
+        }
+    }
+    for form in page.forms() {
+        if let RenderScope::FormXobject { xobj_id } = form.scope()
+            && let babeldoc_ir::FormPayload::XobjRef { target_xobj_id: Some(child), .. } = form.payload()
+            && let Some(parent) = clips.get(xobj_id).copied()
+        {
+            let b = clips.entry(*child).or_insert(parent);
+            *b = [b[0].max(parent[0]), b[1].max(parent[1]), b[2].min(parent[2]), b[3].min(parent[3])];
+        }
+    }
+    clips
+}
+
 fn process_page(
     mut lp_page: LayoutParserIrPage,
     fonts: &FontPool,
@@ -790,16 +817,15 @@ fn process_page(
         .map(babeldoc_ir::LayoutParserLayoutRegion::into_paragraph_finder)
         .collect();
     let (index, _) = LayoutIndex::build(&pf_layouts)?;
-    // A table's glyphs may also belong to ordinary text or fallback-line boxes.
-    // Test glyph centers against the actual cells, independent of layout priority.
-    let protected_tables = if inputs.config.preserve_table_text {
-        pf_layouts.iter().filter(|region| matches!(region.class_name().as_str(),
+    // Vector labels and cells can also be classified as ordinary text or fallback lines.
+    let preserved_regions = pf_layouts.iter().filter(|region| {
+        let label = region.class_name().as_str();
+        matches!(label, "figure" | "image" | "figure_text" | "figure_text_hybrid")
+        || (inputs.config.preserve_table_text && matches!(label,
             "table" | "table_text" | "table_cell" | "table_cell_hybrid" |
             "wired_table_cell" | "wireless_table_cell" | "form_or_table_hybrid"
-        )).map(|region| *region.bounding_box()).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+        ))
+    }).map(|region| *region.bounding_box()).collect::<Vec<_>>();
     let clipped_lines=clipped_line_layouts(&pf_layouts);
     let text_boxes = pf_layouts
         .iter()
@@ -836,6 +862,7 @@ fn process_page(
         );
     pre_skipped.extend(companion_tr3_skip);
     let crop = inputs.config.original_crops.get(&lp_page.page_number().0);
+    let clips = form_clips(&lp_page);
     let raw_chars = std::mem::take(lp_page.ungrouped_characters_mut());
     let mut characters = Vec::with_capacity(raw_chars.len());
     let mut areas = Vec::with_capacity(raw_chars.len());
@@ -886,9 +913,18 @@ fn process_page(
         }
         // Measure before clipping. A zero-width missing-font run has no usable
         // visual bounds until its replay advances have been reconstructed.
+        let b = char_visual(&ch)?;
+        let clipped_by_form = matches!(char_scope(&ch), Some(RenderScope::FormXobject { xobj_id })
+            if clips.get(xobj_id).is_some_and(|&r| r[0] >= r[2] || r[1] >= r[3]
+                || outside_crop(&b, ch.bounding_box(), r)));
+        if clipped_by_form {
+            // The parser matches annotations by position. A hidden copy can
+            // share the visible glyph's anchor, but annotations themselves
+            // are drawn on the page and would escape the Form's clipping.
+            ch.set_link_anchor_id(None);
+        }
         if !pre_skipped.contains(&idx) {
-            let b = char_visual(&ch)?;
-            if crop.is_some_and(|&crop| outside_crop(&b, ch.bounding_box(), crop)) {
+            if clipped_by_form || crop.is_some_and(|&crop| outside_crop(&b, ch.bounding_box(), crop)) {
                 coverage.cropped = true;
                 pre_skipped.insert(idx);
             } else {
@@ -914,15 +950,6 @@ fn process_page(
     let mut skipped = Vec::new();
     for (idx, mut ch) in characters.into_iter().enumerate() {
         let layout = lh::get_character_layout(&ch, &index, &map)?;
-        if !protected_tables.is_empty() && !matches!(layout.as_ref().map(|l| l.name.as_str()),
-            Some("table_caption" | "table_title" | "table_footnote" | "caption" | "caption_hybrid")) {
-            let b = char_visual(&ch)?;
-            let (x, y) = ((b.x + b.x2) / 2., (b.y + b.y2) / 2.);
-            if protected_tables.iter().any(|r| r.x <= x && x <= r.x2 && r.y <= y && y <= r.y2) {
-                skipped.push(ch);
-                continue;
-            }
-        }
         let fid = lh::is_character_in_formula_layout(&ch, &index, &map)?;
         ch.set_formula_layout_id(fid);
         if pre_skipped.contains(&idx)
@@ -934,12 +961,22 @@ fn process_page(
         }
         let mut layout = layout.unwrap();
         if !*ch.vertical() && let Some(target)=clipped_lines.get(&layout.id) {layout=target.clone();}
+        let b = char_visual(&ch)?;
+        if !preserved_regions.is_empty() && !matches!(layout.name.as_str(),
+            "table_caption" | "table_title" | "table_footnote" | "figure_caption" |
+            "figure_title" | "chart_title" | "caption" | "caption_hybrid") {
+            let (x, y) = ((b.x + b.x2) / 2., (b.y + b.y2) / 2.);
+            if preserved_regions.iter().any(|r| r.x <= x && x <= r.x2 && r.y <= y && y <= r.y2) {
+                skipped.push(ch);
+                continue;
+            }
+        }
         let scope=char_scope(&ch).cloned().unwrap_or(RenderScope::PageMainStream);
         let xobj=match scope {RenderScope::PageMainStream=>None, RenderScope::FormXobject{xobj_id}=>Some(xobj_id.0)};
         let reference=lh::reference_entry_label(Some(&layout.name));
         let current=if let Some(fragment)=reference {reference_fragments.get(&fragment).copied()}
             else {active.get(&xobj).map(|(index,_)|*index)};
-        let b=char_visual(&ch)?;let area=(b.x2-b.x)*(b.y2-b.y);
+        let area=(b.x2-b.x)*(b.y2-b.y);
         let mut new=current.is_none();
         if reference.is_none() && let Some(index)=current && let Some((_,old))=active.get(&xobj) {
             let p=&paras[index];let comps_len=p.direct_chars.len();
@@ -1305,6 +1342,15 @@ fn fix_overlap(
 #[cfg(test)]
 mod masthead_tests {
     use super::*;
+
+    #[test]
+    fn fractional_word_gaps_do_not_fuse_a_unit_with_the_following_word() {
+        let mut line = row_at("0.37", "", 10., 0., 1.);
+        line.characters_mut().extend(row_at("mm", "", 10., 6.485, 1.).characters().iter().cloned());
+        line.characters_mut().extend(row_at("and", "", 10., 10.96, 1.).characters().iter().cloned());
+        add_spaces_to_lines(std::slice::from_mut(&mut line)).unwrap();
+        assert_eq!(text_chars(line.characters()), "0.37 mm and");
+    }
 
     pub(super) fn row(text: &str, linked_suffix: &str, y: f64) -> ParagraphFinderLine {
         row_at(text, linked_suffix, y, 0., 1.)

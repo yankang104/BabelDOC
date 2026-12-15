@@ -1,10 +1,6 @@
-use babeldoc_ir::{
-    FormulaPool, ParagraphOrigin, StylesAndFormulasIrDocument, StylesAndFormulasParagraph,
-};
-
-use super::paragraph_helpers::{
-    is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
-};
+use babeldoc_ir::{StylesAndFormulasIrDocument, StylesAndFormulasParagraphContent};
+use super::{author_names, llm_only, paragraph_helpers::{preserve_source_text, preserve_symbol_paragraph}};
+use crate::shared::layout_helper::{UnicodePart, get_char_unicode_string};
 use crate::translation::{
     glossary::Glossary,
     python_semantics::{
@@ -27,7 +23,7 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 ### Translation Rules
 1. Translate each term into {target_language}.
 2. If in the reference glossary, use its translation exactly.
-3. {proper_names_rule}
+3. Keep proper names in original language unless a well-known translation exists.
 4. Ensure consistent translations.
 
 {reference_glossary_section}
@@ -51,14 +47,7 @@ Return JSON ONLY. NO OTHER TEXT.
 Result:
 "#;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TermParagraphFacts {
-    pub debug_id: Option<String>,
-    pub unicode: Option<String>,
-    pub cid: bool,
-    pub pure_numeric: bool,
-    pub placeholder_only: bool,
-}
+pub use llm_only::ParagraphFacts as TermParagraphFacts;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackingParagraph {
@@ -178,7 +167,8 @@ pub fn plan_page_actions(
             actions.push(PageAction::Skipped);
             continue;
         };
-        if facts.debug_id.is_none() || facts.cid || facts.pure_numeric || facts.placeholder_only {
+        if facts.debug_id.is_none() || facts.cid || facts.pure_numeric || facts.placeholder_only
+            || !has_term_candidate(text) {
             actions.push(PageAction::Skipped);
             continue;
         }
@@ -210,6 +200,25 @@ pub fn plan_page_actions(
     actions
 }
 
+// A lone Latin or Greek letter, sometimes followed by a period, is typically
+// a list marker or a variable. A single character in other scripts can be a term.
+fn has_term_candidate(text: &str) -> bool {
+    let mut letters = text.chars().filter(|c| c.is_alphabetic());
+    let Some(first) = letters.next() else { return false };
+    !(first.is_ascii_alphabetic() || matches!(first, '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}'))
+        || letters.next().is_some()
+}
+
+#[test]
+fn reject_lone_variable_or_list_marker_as_glossary_input() {
+    for noise in ["i", "d.", "(α)", "—", "1.2"] {
+        assert!(!has_term_candidate(noise), "{noise}");
+    }
+    for term in ["图", "図", "표", "AI", "I. Results", "pH"] {
+        assert!(has_term_candidate(term), "{term}");
+    }
+}
+
 fn make_batch(
     page_index: usize,
     paragraphs: Vec<String>,
@@ -222,12 +231,6 @@ fn make_batch(
     let reference = reference_glossary_section(user_glossaries, &text);
     let values = std::collections::HashMap::from([
         ("target_language", lang_out),
-        ("proper_names_rule", if page_index == 0 && tracking_page.paragraph.is_empty()
-            && super::author_names::chinese(lang_out) {
-            "For article bylines, give Chinese names or transliterations without affiliation markers; do not echo Latin names. For other proper names keep the original unless a well-known translation exists."
-        } else {
-            "Keep proper names in original language unless a well-known translation exists."
-        }),
         ("reference_glossary_section", reference.as_str()),
         (
             "example_output",
@@ -402,34 +405,46 @@ pub fn frequency_json(raw_terms: &[(String, String)]) -> String {
     json_dumps(&PythonJsonValue::Array(values))
 }
 
-pub fn extract_paragraph_facts(
-    paragraph: &StylesAndFormulasParagraph,
-    formulas: &FormulaPool,
-) -> TermParagraphFacts {
-    let debug_id = match paragraph.origin() {
-        ParagraphOrigin::DocumentText { debug_id, .. } => Some(debug_id.0.clone()),
-        ParagraphOrigin::ContentFilterHint { .. } => None,
-    };
-    TermParagraphFacts {
-        debug_id,
-        unicode: paragraph.unicode().clone(),
-        cid: is_cid_paragraph(paragraph, formulas),
-        pure_numeric: is_pure_numeric_paragraph(paragraph),
-        placeholder_only: is_placeholder_only_paragraph(paragraph),
-    }
-}
-
 /// Strictly read-only TermExtraction input extraction from `&StylesAndFormulasIrDocument` (`J1`).
 pub fn extract_document_facts(doc: &StylesAndFormulasIrDocument) -> Vec<Vec<TermParagraphFacts>> {
-    doc.pages()
-        .iter()
-        .map(|page| {
-            page.paragraphs()
-                .iter()
-                .map(|paragraph| extract_paragraph_facts(paragraph, page.formulas()))
-                .collect()
-        })
-        .collect()
+    let mut pages = llm_only::extract_paragraph_facts(doc);
+    for (facts, page) in pages.iter_mut().zip(doc.pages()) {
+        for (f, p) in facts.iter_mut().zip(page.paragraphs()) {
+            if f.invisible_metadata || llm_only::preserve_source_layout(f.layout_label.as_deref())
+                || f.unicode.as_deref().is_none_or(preserve_source_text)
+                || preserve_symbol_paragraph(p) {
+                f.unicode = None;
+                continue;
+            }
+            // Leave a gap where each protected run was, so nearby words cannot fuse.
+            let mut parts = Vec::new();
+            for part in p.content() {
+                match part {
+                    StylesAndFormulasParagraphContent::StyledSourceText { value } if !*value.literal_reference() =>
+                        parts.extend(value.characters().iter().map(UnicodePart::Character)),
+                    _ => parts.push(UnicodePart::Text(" ")),
+                }
+            }
+            if parts.iter().any(|v| matches!(v, UnicodePart::Text(_))) {
+                f.unicode = get_char_unicode_string(&parts).ok().filter(|s| s.chars().any(char::is_alphabetic));
+            }
+        }
+    }
+    if let Some(first) = pages.first_mut().filter(|_| doc.pages()[0].page_number().0 == 0) {
+        let page = &doc.pages()[0];
+        for (facts, p) in first.iter_mut().zip(page.paragraphs()) {
+            (facts.font_size, facts.has_superscript) = llm_only::byline_typography(p.content(), page.styles());
+        }
+        let mut context = first.clone();
+        for (facts, p) in context.iter_mut().zip(page.paragraphs()) {
+            facts.unicode = p.unicode().clone();
+        }
+        if let Some(byline) = author_names::detect(&context, |_| None)
+            .or_else(|| author_names::detect(first, |_| None)) {
+            for (index, _) in byline.rows { first[index].unicode = None; }
+        }
+    }
+    pages
 }
 
 pub fn batch_priority(token_count: usize) -> i64 {

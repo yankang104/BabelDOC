@@ -17,9 +17,81 @@ use pyo3::{
     types::{PyDict, PyTuple},
 };
 use std::{
+    future::{Future, poll_fn},
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+use tokio::{sync::oneshot, task::JoinSet};
+
+/// Keep at most one queued batch per worker, including completed tasks that
+/// have not yet been collected. The translator gate limits actual requests.
+struct TermWindow {
+    tasks: JoinSet<PyResult<()>>,
+    limit: usize,
+}
+
+impl TermWindow {
+    fn new(workers: usize) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            limit: workers.max(1).saturating_mul(2),
+        }
+    }
+
+    async fn join_one(&mut self) -> PyResult<()> {
+        self.tasks
+            .join_next()
+            .await
+            .expect("nonempty term window")
+            .map_err(io_error)?
+    }
+
+    async fn submit(
+        &mut self,
+        request: impl Future<Output = PyResult<()>> + Send + 'static,
+    ) -> PyResult<()> {
+        if self.tasks.len() >= self.limit {
+            self.join_one().await?;
+        }
+        // The request synchronously builds its arguments and enters the gate on
+        // first poll. Acknowledge *registration*, even if the gate is full, to
+        // preserve FIFO ties without polling the gate's entire admission history.
+        let (registered, ready) = oneshot::channel();
+        self.tasks.spawn(async move {
+            let mut request = std::pin::pin!(request);
+            let mut registered = Some(registered);
+            poll_fn(|cx| {
+                let state = request.as_mut().poll(cx);
+                if let Some(registered) = registered.take() {
+                    let _ = registered.send(());
+                }
+                state
+            })
+            .await
+        });
+        // A panic before registration also wakes the receiver. join_one reports it.
+        let _ = ready.await;
+        Ok(())
+    }
+
+    async fn drain(mut self, mut error: Option<PyErr>) -> Option<PyErr> {
+        while !self.tasks.is_empty() {
+            if let Err(next) = self.join_one().await {
+                error.get_or_insert(next);
+            }
+        }
+        error
+    }
+}
+
+fn page_checkpoint(flag: &CancelFlag, page_index: usize) -> PyResult<()> {
+    if let Err(error) = flag.checkpoint() {
+        Python::attach(|py| error.value(py).setattr("_p2_term_page_index", page_index))?;
+        return Err(error);
+    }
+    Ok(())
+}
 
 fn io_error(error: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
@@ -112,14 +184,11 @@ pub fn process(
             root.clone(),
         ));
         let result = runtime.block_on(async {
-            let mut tasks = tokio::task::JoinSet::new();
-            let mut submitted_count = 0;
+            let mut tasks = TermWindow::new(workers);
+            let mut task_error = None;
             let mut page_error = None;
             'pages: for (page_index, page) in pages.iter().enumerate() {
-                if let Err(error) = flag.checkpoint() {
-                    Python::attach(|py| {
-                        error.value(py).setattr("_p2_term_page_index", page_index)
-                    })?;
+                if let Err(error) = page_checkpoint(&flag, page_index) {
                     page_error = Some(error);
                     break 'pages;
                 }
@@ -134,20 +203,22 @@ pub fn process(
                     )
                 };
                 for action in actions {
+                    if let Err(error) = page_checkpoint(&flag, page_index) {
+                        page_error = Some(error);
+                        break 'pages;
+                    }
                     let stage::PageAction::Batch(batch) = action else {
-                        progress
-                            .report(1, None)
-                            .map_err(|error| error.into_python())?;
-                        tokio::task::yield_now().await;
+                        if let Err(error) = progress.report(1, None) {
+                            page_error = Some(error.into_python());
+                            break 'pages;
+                        }
                         continue;
                     };
                     let request_pool = Arc::clone(&pool);
                     let progress = progress.clone();
                     let tracking = Arc::clone(&tracking);
                     let admission_flag = flag.clone();
-                    let admission_tracking = Arc::clone(&tracking);
-                    let admission_batch = batch.clone();
-                    tasks.spawn(async move {
+                    let request = async move {
                         let priority = stage::batch_priority(batch.token_count);
                         let request_args = Python::attach(|py| {
                             let kwargs = PyDict::new(py);
@@ -169,15 +240,15 @@ pub fn process(
                                 request_args,
                                 None,
                                 priority,
-                                move || {
+                                || {
                                     if admission_flag.is_cancelled() {
                                         return false;
                                     }
                                     stage::record_input(
-                                        &mut admission_tracking
+                                        &mut tracking
                                             .lock()
                                             .unwrap_or_else(|error| error.into_inner()),
-                                        &admission_batch,
+                                        &batch,
                                     );
                                     true
                                 },
@@ -235,28 +306,18 @@ pub fn process(
                             .report(batch.paragraphs.len() as u64, None)
                             .map_err(|error| error.into_python())?;
                         Ok::<(), PyErr>(())
-                    });
-                    submitted_count += 1;
-                    while {
-                        let readings = pool.readings();
-                        readings.admission_order.len() + readings.queued < submitted_count
-                    } {
-                        tokio::task::yield_now().await;
+                    };
+                    if let Err(error) = tasks.submit(request).await {
+                        task_error = Some(error);
+                        break 'pages;
                     }
                 }
             }
-            let mut task_error = None;
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        task_error.get_or_insert(error);
-                    }
-                    Err(error) => {
-                        task_error
-                            .get_or_insert_with(|| PyRuntimeError::new_err(error.to_string()));
-                    }
-                };
+            let task_error = tasks.drain(task_error).await;
+            // Cancellation can arrive during the last page or while draining.
+            // In-flight calls have now completed and queued calls never ran.
+            if page_error.is_none() && !pages.is_empty() {
+                page_error = page_checkpoint(&flag, pages.len() - 1).err();
             }
             if let Some(error) = task_error.or(page_error) {
                 let tracking_json = tracking
@@ -316,4 +377,99 @@ pub fn process(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::priority_gate::PriorityGate;
+    use std::task::{Context, Waker};
+
+    fn run_test(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    #[test]
+    fn term_window_waits_for_any_completion_and_preserves_gate_priority_and_fifo() {
+        run_test(async {
+            let gate = PriorityGate::new(2);
+            let mut window = TermWindow::new(2);
+            let mut releases = Vec::new();
+            for priority in [1, 1, 3, 2] {
+                let gate = gate.clone();
+                let (release, wait) = oneshot::channel();
+                releases.push(release);
+                window
+                    .submit(async move {
+                        let _permit = gate.acquire(priority).await;
+                        wait.await.unwrap();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(gate.readings().in_flight, 2);
+            assert_eq!(gate.readings().queued, 2);
+            assert_eq!(window.tasks.len(), 4);
+            {
+                let next_gate = gate.clone();
+                let mut next = std::pin::pin!(window.submit(async move {
+                    let _permit = next_gate.acquire(3).await;
+                    Ok(())
+                }));
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                // Let the second request finish while the first remains in flight.
+                releases.remove(1).send(()).unwrap();
+                next.await.unwrap();
+            }
+            assert_eq!(window.tasks.len(), 4);
+            assert_eq!(gate.readings().admission_order, [(1, 0), (1, 1), (2, 3)]);
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            assert!(window.drain(None).await.is_none());
+            let readings = gate.readings();
+            assert_eq!(
+                readings.admission_order,
+                [(1, 0), (1, 1), (2, 3), (3, 2), (3, 4)]
+            );
+            assert_eq!(readings.peak_in_flight, 2);
+            assert_eq!((readings.in_flight, readings.queued), (0, 0));
+        });
+    }
+
+    #[test]
+    fn error_before_registration_never_stalls_and_other_requests_drain() {
+        run_test(async {
+            let mut window = TermWindow::new(1);
+            let (release, wait) = oneshot::channel();
+            let (done, finished) = oneshot::channel();
+            window
+                .submit(async { Err(PyRuntimeError::new_err("request failed")) })
+                .await
+                .unwrap();
+            window
+                .submit(async move {
+                    wait.await.unwrap();
+                    done.send(()).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = window
+                .submit(async { panic!("no slot after a fatal error") })
+                .await
+                .unwrap_err();
+            release.send(()).unwrap();
+            assert!(window.drain(Some(error)).await.is_some());
+            finished.await.unwrap();
+        });
+    }
 }

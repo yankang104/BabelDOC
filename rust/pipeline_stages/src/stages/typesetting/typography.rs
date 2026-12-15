@@ -184,7 +184,7 @@ fn role(label: &str, first_page: bool, size: f64, body_size: f64) -> Option<Role
 
 type Rect = (f64, f64, f64, f64);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct ParagraphPlan {
     pub byline: bool,
     pub role: Option<Role>,

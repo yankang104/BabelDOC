@@ -2,7 +2,6 @@ import itertools
 import logging
 import os
 import re
-import time
 import unicodedata
 from io import BytesIO
 from multiprocessing import Process
@@ -225,6 +224,14 @@ def reproduce_cmap(doc):
     for font in font_set:
         reproduce_one_font(doc, font[0])
     return doc
+
+
+def _stop_process(process):
+    process.terminate()
+    process.join(5)
+    if process.is_alive():
+        process.kill()
+        process.join(5)
 
 
 def _subset_fonts_process(pdf_path, output_path):
@@ -564,32 +571,11 @@ class PdfAssembler:
         process = Process(target=_subset_fonts_process, args=(temp_input, temp_output))
         process.start()
 
-        # Wait for subprocess with timeout (1 minute)
-        timeout = 60  # 1 minutes in seconds
-        start_time = time.time()
-
-        while process.is_alive():
-            if time.time() - start_time > timeout:
-                logger.warning(
-                    f"Font subsetting timeout after {timeout} seconds, terminating subprocess"
-                )
-                process.terminate()
-                try:
-                    process.join(5)  # Give it 5 seconds to clean up
-                    if process.is_alive():
-                        logger.warning("Subprocess did not terminate, killing it")
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                except Exception as e:
-                    logger.error(f"Error terminating font subsetting process: {e}")
-
-                return original_pdf
-
-            time.sleep(0.5)  # Check every half second
+        process.join(60)
+        if process.is_alive():
+            logger.warning("Font subsetting timed out after 60 seconds")
+            _stop_process(process)
+            return original_pdf
 
         # Process completed, check exit code
         exit_code = process.exitcode
@@ -694,19 +680,7 @@ class PdfAssembler:
             logger.warning(
                 f"PDF save with clean={clean} timeout after {timeout} seconds, terminating subprocess"
             )
-            process.terminate()
-            try:
-                process.join(5)  # Give it 5 seconds to clean up
-                if process.is_alive():
-                    logger.warning("Subprocess did not terminate, killing it")
-                    process.kill()
-                    process.terminate()
-                    process.kill()
-                    process.terminate()
-                    process.kill()
-                    process.terminate()
-            except Exception as e:
-                logger.error(f"Error terminating PDF save process: {e}")
+            _stop_process(process)
 
             # Fallback to save without clean parameter
             logger.info("Falling back to save with clean=False")

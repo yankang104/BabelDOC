@@ -210,6 +210,33 @@ class PdfLinkTests(unittest.TestCase):
                 [[90, 173, 95, 180]],
             )
 
+    def test_vector_badge_grazing_author_name_is_not_a_text_link(self):
+        source = self.directory / "byline.pdf"
+        profile = "https://orcid.org/0000-0002-3234-7469"
+        citation = "https://example.org/paper"
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=180, height=200)
+            page.insert_text((20, 48), "S. Lee", fontsize=11)
+            last = page.search_for("e")[-1]
+            # A superscript icon's annotation clips the last letter. A small
+            # text-only link below it has the same fractional glyph coverage.
+            badge = pymupdf.Rect(last.x1 - 2, last.y0 - 3, last.x1 + 10, last.y0 + 10)
+            page.draw_circle((badge.tl + badge.br) / 2, 4, fill=(0, 1, 0))
+            page.insert_text((20, 98), "S. Lee", fontsize=11)
+            for area, uri in ((badge, profile), (badge + (0, 50, 0, 50), citation)):
+                page.insert_link({"kind": pymupdf.LINK_URI, "from": area, "uri": uri})
+            doc.save(source)
+        links = PdfLinks.capture(source)
+        anchors = links.anchors(0, 1)
+        self.assertEqual(len(anchors), 1)
+        self.assertEqual(links.links[0][anchors[0][1]].action, citation)
+        links.record_boxes(0, [[0, anchors[0][1], 90, 100, 96, 110]])
+        links.write(source, mode="mono", pages=[0], translated_pages={0})
+        with pymupdf.open(source) as doc:
+            areas = {link["uri"]: link["from"] for link in doc[0].get_links()}
+            self.assertLess(abs(areas[profile] - badge), 0.01)
+            self.assertEqual(areas[citation], pymupdf.Rect(90, 90, 96, 100))
+
     def test_hotspots_stay_inside_the_final_visible_crop(self):
         links = self.state()
         row = next(r for r in links.anchors(0, 1) if r[1] > 0)

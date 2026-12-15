@@ -42,10 +42,10 @@ static SECTION: LazyLock<Regex> = LazyLock::new(|| {
 // comma before a star is not an author delimiter followed by a new author.
 static PERSON: LazyLock<Regex> = LazyLock::new(|| {
     let word = r"(?:\p{Lu}[\p{L}\p{M}’'\-‐‑]*\.?|(?:\p{Lu}\.){2,})(?:[-‐‑]\p{Lu}[\p{L}\p{M}]*\.?)*";
-    Regex::new(&format!(r"^(?:and\s+)?(?P<name>{word}(?:\s+(?:(?:de|del|der|di|da|la|van|von|al|bin)\s+)*{word}){{1,5}})(?:\s+[a-z])?(?:\s*(?:\[\d+\]|[0-9⁰¹²³⁴⁵⁶⁷⁸⁹*∗⁎†‡§✉#]+))*$"))
+    Regex::new(&format!(r"^(?:(?i:and)\s+)?(?P<name>{word}(?:\s+(?:(?:de|del|der|di|da|la|van|von|al|bin)\s+)*{word}){{0,5}})(?:\s+[a-z])?(?:\s*(?:\[\d+\]|[0-9⁰¹²³⁴⁵⁶⁷⁸⁹*∗⁎†‡§✉#]+))*$"))
         .unwrap()
 });
-static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;，、；&]|\s+and\s+").unwrap());
+static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;，、；&·•]|\s+(?i:and)\s+").unwrap());
 static MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[a-z]|[0-9⁰¹²³⁴⁵⁶⁷⁸⁹*∗⁎†‡§✉#]+|\[\d+\])$").unwrap());
 
@@ -83,6 +83,7 @@ fn parse_row(text: &str, view: &str) -> Option<Vec<Name>> {
         return None;
     }
     let mut names = Vec::new();
+    let mut multiword = 0;
     let mut start = 0;
     for (end, next) in SEPARATOR
         .find_iter(view)
@@ -90,8 +91,22 @@ fn parse_row(text: &str, view: &str) -> Option<Vec<Name>> {
         .chain(std::iter::once((view.len(), view.len())))
     {
         let segment = &view[start..end];
-        let field = segment.trim();
-        let offset = start + segment.len() - segment.trim_start().len();
+        let mut field = segment.trim();
+        let mut offset = start + segment.len() - segment.trim_start().len();
+        // A superscript may precede the next author with only a space after it.
+        if !names.is_empty() && let Some((marker, rest)) = field.split_once(char::is_whitespace)
+            && MARK.is_match(marker)
+        {
+            offset += field.len() - rest.trim_start().len();
+            field = rest.trim_start();
+        }
+        // The extracted text can lose the space after the final conjunction.
+        if !names.is_empty()
+            && let Some(after_and) = field.strip_prefix("and").filter(|rest| rest.starts_with(char::is_uppercase))
+        {
+            field = after_and;
+            offset += 3;
+        }
         start = next;
         if field.is_empty() || (!names.is_empty() && MARK.is_match(field)) {
             continue;
@@ -110,9 +125,16 @@ fn parse_row(text: &str, view: &str) -> Option<Vec<Name>> {
         if source.len() > 160 || !source.chars().any(char::is_alphabetic) {
             return None;
         }
+        if source.split_whitespace().count() >= 2 {
+            multiword += 1;
+        } else if !source.chars().skip(1).any(char::is_uppercase) {
+            return None;
+        }
         names.push(Name { source, range });
     }
-    (!names.is_empty()).then_some(names)
+    // Allow a fused name when at least two other fields independently look
+    // like full names. Standalone acronyms and short title-case headings stay prose.
+    (!names.is_empty() && (multiword == names.len() || multiword >= 2)).then_some(names)
 }
 
 pub(crate) fn affiliation_boundary(previous: &str, next: &str) -> bool {
@@ -140,7 +162,7 @@ pub fn detect<'a>(
     page: &[ParagraphFacts],
     input: impl Fn(usize) -> Option<&'a TranslateInput>,
 ) -> Option<Byline> {
-    let (title_index, title) = page.iter().enumerate().find(|(_, p)| {
+    page.iter().enumerate().filter(|(_, p)| {
         (p.title
             || matches!(
                 p.layout_label.as_deref(),
@@ -149,10 +171,19 @@ pub fn detect<'a>(
             && !p.invisible_metadata
             && p.unicode.as_deref().is_some_and(|s| {
                 s.split_whitespace().count() >= 2
+                    && !matches!(s.trim().to_ascii_lowercase().as_str(), "article information" | "graphical abstract")
                     && s.chars().any(char::is_alphabetic)
                     && !s.trim_start().starts_with(|c: char| c.is_ascii_digit())
             })
-    })?;
+    }).find_map(|(title_index, title)| detect_after_title(page, title_index, title, &input))
+}
+
+fn detect_after_title<'a>(
+    page: &[ParagraphFacts],
+    title_index: usize,
+    title: &ParagraphFacts,
+    input: &impl Fn(usize) -> Option<&'a TranslateInput>,
+) -> Option<Byline> {
     let mut rows = Vec::new();
     let mut affiliation = String::new();
     let mut has_marker = false;
@@ -219,9 +250,10 @@ pub fn detect<'a>(
         let Some(names) = parse_row(text, view.as_deref().unwrap_or(text)) else {
             // A name that straddles style or link boundaries cannot be safely
             // replaced. Keep that row out of all prose requests as well.
-            if let Some(visible) = view.as_deref()
-                && parse_row(visible, visible).is_some()
+            if prepared.is_some() && (view.as_deref().is_some_and(|visible| parse_row(visible, visible).is_some())
+                || parse_row(raw, raw).is_some())
             {
+                has_marker = true;
                 rows.push((index, Vec::new()));
                 continue;
             }
@@ -291,6 +323,43 @@ pub fn reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_extracted_bylines_with_lost_spaces_and_publisher_separators() {
+        for (text, expected) in [
+            ("Mochitha Vijayan , S. S. Sridhar, and DhinakaranVijayalakshmi", 3),
+            ("S. Sridevi , T. Kanimozhi , N. Ayyanar , Sunny Chugh , M. Valliammai , andJ. Mohanr", 6),
+            ("Xiaozheng Jiang1 · Zhengrong Tong1 · Wang Hao1 · Weihua Zhang1", 4),
+            ("ZHIQINHE,1,3 JIANGBING DU,1,*, XINYI CHEN, WEIHONG SHEN, AND ZUYUAN HE", 5),
+        ] {
+            let page = ["A realistic article title", text, "Abstract: study details"]
+                .into_iter().enumerate().map(|(index, text)| ParagraphFacts {
+                    title: index == 0,
+                    debug_id: Some(index.to_string()),
+                    unicode: Some(text.to_owned()),
+                    layout_label: Some("plain text".into()),
+                    ..Default::default()
+                }).collect::<Vec<_>>();
+            let group = detect(&page, |_| None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(group.rows[0].1.len(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn leaves_author_biographies_available_for_prose_translation() {
+        let page = ["A realistic article title", "S. Sridevi, and J. Mohanraj",
+            "S. Sridevi received a degree from Anna University, India."]
+            .into_iter().enumerate().map(|(index, text)| ParagraphFacts {
+                title: index == 0,
+                debug_id: Some(index.to_string()),
+                unicode: Some(text.to_owned()),
+                layout_label: Some("plain text".into()),
+                ..Default::default()
+            }).collect::<Vec<_>>();
+        let group = detect(&page, |_| None).unwrap();
+        assert_eq!(group.rows.len(), 1);
+        assert_eq!(group.rows[0].0, 1);
+    }
 
     #[test]
     fn preserve_exact_source_spans_and_distinguish_manual_retention_from_failed_names() {

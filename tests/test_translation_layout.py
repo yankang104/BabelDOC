@@ -104,7 +104,8 @@ class BodyTranslator(LocalTranslator):
 
 
 class BodyQualityTest(unittest.TestCase):
-    def run_pdf(self, translator, sheets=(("Apples are red.", "Oceans are blue."),), *, layout=None, **options):
+    def run_pdf(self, translator, sheets=(("Apples are red.", "Oceans are blue."),), *, layout=None,
+                auto_extract_glossary=False, **options):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             source = Path(directory) / "body.pdf"
             with pymupdf.open() as pdf:
@@ -116,7 +117,7 @@ class BodyQualityTest(unittest.TestCase):
             result = translate(TranslationConfig(
                 translator, source, "en", "zh-CN", layout or FixedLayout(), no_dual=True,
                 output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
-                auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                auto_extract_glossary=auto_extract_glossary, use_rich_pbar=False, skip_scanned_detection=True,
                 skip_clean=True, **options,
             ))
             if result.mono_pdf_path is None:
@@ -169,6 +170,104 @@ class BodyQualityTest(unittest.TestCase):
                                          layout=PageFurniture())
                 self.assertEqual(result.quality["outcome"], "no_content")
                 self.assertEqual(translator.requests, [])
+
+    def test_byline_and_bibliography_stay_local_by_default(self):
+        class ArticleLayout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "title", 1: "plain text", 2: "reference_entry:1:0"},
+                        boxes=[YoloBox(xyxy=np.array([20., y - 15, 320., y + 5]), conf=np.float64(1), cls=i)
+                               for i, y in enumerate((40, 90, 140))],
+                    )
+
+        class Recorder(BodyTranslator):
+            def __init__(self, plain):
+                super().__init__(2, plain=plain)
+                self.prompts = []
+
+            def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                self.prompts.append(prompt)
+                if "Extraction Rules" in prompt:
+                    return "[]"
+                return super().llm_translate(prompt, rate_limit_params, **kwargs)
+
+            def translate(self, text, **kwargs):
+                if self.plain:
+                    self.prompts.append(text)
+                return super().translate(text, **kwargs)
+
+        byline = "Nora Bell, Alex Finch"
+        reference = "[1] A. Chen, Optical fibers, Journal 9 (2022)."
+        for plain in (False, True):
+            with self.subTest(plain=plain):
+                translator = Recorder(plain)
+                result, text = self.run_pdf(translator, [("Apples are red.", byline, reference)],
+                                            layout=ArticleLayout(), auto_extract_glossary=not plain)
+                self.assertEqual(result.quality, {"outcome": "complete", "translated": 1, "unresolved": 0, "pages": []})
+                self.assertIn("苹果是红色的。", text)
+                self.assertIn(byline, text)
+                self.assertIn(reference, text)
+                prompts = "\n".join(translator.prompts)
+                self.assertIn("Apples are red.", prompts)
+                if not plain:
+                    self.assertIn("Extraction Rules", prompts)
+                for excluded in ("author-names/v1", "Nora Bell", "Alex Finch", "Optical fibers", "A. Chen"):
+                    self.assertNotIn(excluded, prompts)
+
+    def test_clipped_form_text_cannot_compete_with_visible_body_text(self):
+        class Capture(BodyTranslator):
+            def __init__(self):
+                super().__init__(2, plain=True)
+                self.inputs = []
+
+            def translate(self, text, **kwargs):
+                self.inputs.append(text)
+                return super().translate(text, **kwargs)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "form.pdf"
+            with pymupdf.open() as doc, pymupdf.open() as artwork:
+                panel = artwork.new_page(width=340, height=180)
+                panel.insert_text((25, 40), "Apples are red. [34]", fontsize=10)
+                panel.insert_text((25, 94), "Hidden duplicate paragraph.", fontsize=10)
+                page = doc.new_page(width=340, height=180)
+                # The nested form stores a whole page. Its outer form displays
+                # only the upper strip, leaving the lower paragraph invisible.
+                clip = pymupdf.Rect(10, 15, 310, 55)
+                page.show_pdf_page(clip, artwork, 0, clip=clip)
+                # Give the page its own font resource. Reusing the nested
+                # /helv here can leave the main stream without a /Font entry.
+                page.insert_text((25, 90), "Oceans are blue. [12]", fontsize=10, fontname="cour")
+                for marker in ("12", "34"):
+                    page.insert_link({"kind": pymupdf.LINK_URI, "from": page.search_for(marker)[0],
+                                      "uri": f"https://example.test/{marker}"})
+                doc.save(source)
+            translator = Capture()
+            result = translate(TranslationConfig(
+                translator, source, "en", "zh-CN", FixedLayout(), no_dual=True,
+                output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                skip_clean=True,
+            ))
+            self.assertCountEqual(
+                [re.sub(r"\s*\{v\d+\}$", "", value) for value in translator.inputs],
+                ["Apples are red.", "Oceans are blue."],
+            )
+            self.assertEqual(result.quality, {
+                "outcome": "complete", "translated": 2, "unresolved": 0, "pages": [],
+            })
+            with pymupdf.open(result.mono_pdf_path) as doc:
+                text = doc[0].get_text()
+                self.assertIn("苹果是红色的。", text)
+                self.assertIn("海洋是蓝色的。", text)
+                self.assertNotIn("Hidden", text)
+                links = doc[0].get_links()
+                self.assertCountEqual([link["uri"] for link in links],
+                                      ["https://example.test/12", "https://example.test/34"])
+                for link in links:
+                    marker = link["uri"].rsplit("/", 1)[1]
+                    self.assertTrue(link["from"].intersects(doc[0].search_for(marker)[0]))
 
     def test_cropped_text_is_replayed_without_requests_or_coverage(self):
         class Capture(BodyTranslator):
@@ -233,6 +332,7 @@ class BodyQualityTest(unittest.TestCase):
             doc.save(source)
         return translate(TranslationConfig(
             translator, source, "en", "zh-CN", layout, no_dual=False, translate_table_text=False,
+            translate_references=isinstance(layout, ReferenceEntries),
             output_dir=temp.name, working_dir=Path(temp.name) / "work", pool_max_workers=1,
             auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
             skip_clean=True, watermark_output_mode=WatermarkOutputMode.NoWatermark,
@@ -390,7 +490,8 @@ class BodyQualityTest(unittest.TestCase):
             def translate(self, text, **kwargs):
                 return text.replace("Apples are red.", "苹果\U00031350红。").replace("Oceans are blue.", "海洋是蓝色的。")
 
-        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), layout=ReferenceEntries())
+        result, text = self.run_pdf(MissingGlyphReply(0, plain=True), layout=ReferenceEntries(),
+                                    translate_references=True)
         self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
         self.assertIn("Apples are red.", text)
         self.assertNotIn("苹果红", text)
@@ -412,7 +513,8 @@ class BodyQualityTest(unittest.TestCase):
                 with self.subTest(plain=plain, lines=lines):
                     translator = BodyTranslator(2, plain)
                     cache = BodyCache()
-                    result, text = self.run_pdf(translator, [lines], layout=ReferenceLayout(), body_cache=cache)
+                    result, text = self.run_pdf(translator, [lines], layout=ReferenceLayout(), body_cache=cache,
+                                                translate_references=True)
                     if len(lines) == 1:
                         self.assertEqual(result.quality["outcome"], "no_content")
                         self.assertEqual(translator.requests, [])
@@ -530,6 +632,62 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(cache.writes, ["llm-single", "llm-single", "batch"])
                 self.assertEqual(translator.requests[3:], [("batch", True)])
 
+    def test_partial_batch_only_retries_the_missing_or_duplicated_id(self):
+        class PartialBatch(BodyTranslator):
+            def __init__(self, duplicate):
+                super().__init__(2)
+                self.duplicate = duplicate
+                self.batches = []
+                self.singles = []
+
+            def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                if "## Here is the input:" in prompt:
+                    items = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                    self.batches.append([row["input"] for row in items])
+                    rows = [{"id": items[1]["id"], "output": "海水呈蓝色。"}]
+                    if self.duplicate:
+                        rows.insert(0, {"id": items[0]["id"], "output": "错误甲。"})
+                        rows.append({"id": items[0]["id"], "output": "错误乙。"})
+                    return json.dumps(rows, ensure_ascii=False)
+                self.singles.append(prompt.rsplit("Now translate the following text:", 1)[1].strip())
+                return super().llm_translate(prompt, rate_limit_params, **kwargs)
+
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                translator = PartialBatch(duplicate)
+                cache = BodyCache()
+                result, text = self.run_pdf(translator, body_cache=cache)
+                self.assertEqual(translator.batches, [["Apples are red.", "Oceans are blue."]])
+                self.assertEqual(translator.singles, ["Apples are red."])
+                self.assertEqual(cache.writes, ["llm-single"])
+                self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+                self.assertLess(text.index("苹果是红色的。"), text.index("海水呈蓝色。"))
+                self.assertNotIn("错误", text)
+
+    def test_damaged_measurement_keeps_source_and_does_not_poison_cache(self):
+        class WrongValue(BodyTranslator):
+            def translate(self, text, **kwargs):
+                output = super().translate(text, **kwargs)
+                if "Fidelity" in text:
+                    # Simulate replacing the protected object with a plausible wrong value.
+                    return "保真度为 89.63%。"
+                return output
+
+        for plain in (False, True):
+            with self.subTest(plain=plain):
+                translator = WrongValue(2, plain=plain)
+                cache = BodyCache()
+                result, text = self.run_pdf(
+                    translator, [("Fidelity is 99.63%.", "Oceans are blue.")], body_cache=cache,
+                )
+                self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+                self.assertIn("99.63%", text)
+                self.assertNotIn("89.63%", text)
+                self.assertIn("海洋是蓝色的。", text)
+                self.assertEqual(cache.writes, ["plain"] if plain else [])
+                if not plain:
+                    self.assertEqual([kind for kind, _ in translator.requests], ["batch", "llm-single", "llm-single"])
+
     def test_echo_never_commits_even_if_fallback_disabled(self):
         for plain, disabled, calls in [(False, True, 1), (False, False, 3), (True, False, 2)]:
             with self.subTest(plain=plain, disabled=disabled):
@@ -605,6 +763,7 @@ class TranslationLayoutTest(unittest.TestCase):
                     config = TranslationConfig(
                         translator, source, "en", "zh-CN", BylineLayout(), no_dual=True,
                         pages=str(original_page), only_include_translated_page=True,
+                        translate_author_names=True,
                         output_dir=directory, working_dir=Path(directory) / mode, pool_max_workers=1,
                         auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
                         disable_rich_text_translate=True, disable_same_text_fallback=True,
@@ -648,6 +807,7 @@ class TranslationLayoutTest(unittest.TestCase):
                 pdf.save(source)
             result = translate(TranslationConfig(
                 Translator(), source, 'en', 'zh-CN', Layout(), output_dir=directory,
+                translate_author_names=True,
                 working_dir=Path(directory) / 'work', pool_max_workers=1, no_dual=False,
                 auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
                 disable_same_text_fallback=True,
@@ -702,6 +862,7 @@ class TranslationLayoutTest(unittest.TestCase):
                     translator = Gateway(reply)
                     result = translate(TranslationConfig(
                         translator, source, 'en', 'zh-CN', MergedLayout(),
+                        translate_author_names=True,
                         output_dir=directory, working_dir=Path(directory) / 'work', pool_max_workers=1,
                         auto_extract_glossary=False, no_dual=False, use_rich_pbar=False,
                         skip_scanned_detection=True, disable_same_text_fallback=True,
@@ -765,6 +926,7 @@ class TranslationLayoutTest(unittest.TestCase):
                         translator, source, "en", "zh-CN", BylineLayout(), no_dual=True,
                         output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
                         glossaries=glossary, auto_extract_glossary=True, save_auto_extracted_glossary=False,
+                        translate_author_names=True,
                         use_rich_pbar=False, skip_scanned_detection=True,
                     ))
                     with pymupdf.open(result.mono_pdf_path) as pdf:
@@ -900,6 +1062,7 @@ class TranslationLayoutTest(unittest.TestCase):
             result = translate(TranslationConfig(
                 TitleTranslator(), source, "en", "zh-CN", BibliographyLayout(),
                 output_dir=directory, working_dir=Path(directory) / "work",
+                translate_references=True,
                 no_dual=True, auto_extract_glossary=False, skip_scanned_detection=True,
                 use_rich_pbar=False, pool_max_workers=1, disable_same_text_fallback=True,
             ))
@@ -940,6 +1103,7 @@ class TranslationLayoutTest(unittest.TestCase):
                 pdf.save(source)
             result = translate(TranslationConfig(
                 MissingGlyphReply(), source, "en", "zh-CN", ReferenceLayout(),
+                translate_references=True,
                 output_dir=directory, working_dir=Path(directory) / "work", no_dual=True,
                 auto_extract_glossary=False, skip_scanned_detection=True, use_rich_pbar=False,
                 pool_max_workers=1, disable_same_text_fallback=True, skip_clean=True,
@@ -986,6 +1150,7 @@ class TranslationLayoutTest(unittest.TestCase):
             result = translate(TranslationConfig(
                 TitleTranslator(), source, "en", "zh-CN", BibliographyLayout(),
                 output_dir=directory, working_dir=Path(directory) / "work", no_dual=True,
+                translate_references=True,
                 auto_extract_glossary=False, skip_scanned_detection=True, use_rich_pbar=False,
                 pool_max_workers=1, disable_same_text_fallback=True,
             ))

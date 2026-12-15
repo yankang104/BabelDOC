@@ -421,10 +421,21 @@ fn decimal_to_exponent(value: &str) -> String {
 }
 
 pub fn json_loads(input: &str) -> Result<PythonJsonValue, JsonCompatError> {
+    parse_json(input, false)
+}
+
+/// Batch translation must detect conflicting id/output fields before a map
+/// silently replaces them. Other consumers retain Python's last-key semantics.
+pub(super) fn json_loads_pairs(input: &str) -> Result<PythonJsonValue, JsonCompatError> {
+    parse_json(input, true)
+}
+
+fn parse_json(input: &str, preserve_pairs: bool) -> Result<PythonJsonValue, JsonCompatError> {
     let mut parser = JsonParser {
         input,
         offset: 0,
         depth: 0,
+        preserve_pairs,
     };
     let value = parser.value()?;
     parser.whitespace();
@@ -438,6 +449,7 @@ struct JsonParser<'a> {
     input: &'a str,
     offset: usize,
     depth: usize,
+    preserve_pairs: bool,
 }
 
 impl JsonParser<'_> {
@@ -567,7 +579,7 @@ impl JsonParser<'_> {
             }
             self.offset += 1;
             let value = self.value()?;
-            if let Some((_, old)) = entries.iter_mut().find(|(existing, _)| existing == &key) {
+            if !self.preserve_pairs && let Some((_, old)) = entries.iter_mut().find(|(existing, _)| existing == &key) {
                 *old = value;
             } else {
                 entries.push((key, value));

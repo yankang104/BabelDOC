@@ -130,7 +130,7 @@ fn author_names_after_the_article_title_are_excluded_from_ordinary_body_translat
         .collect::<Vec<_>>();
 
     assert!(!submitted.contains(&2), "the byline has an independent request");
-    assert!(submitted.contains(&3), "the affiliation paragraph should still be translated");
+    assert!(!submitted.contains(&3), "preserve the affiliation alongside the byline");
     assert!(submitted.contains(&5), "ordinary prose with commas should still be translated");
 }
 
@@ -246,7 +246,7 @@ fn author_continuations_and_markers_do_not_leak_into_body_batches() {
     }).collect();
     let ids: Vec<_> = plan_batches(&[page], 1).into_iter()
         .flat_map(|b| b.paragraphs.into_iter().map(|p| p.index)).collect();
-    assert_eq!(ids, [0, 3, 4, 5]);
+    assert_eq!(ids, [0, 4]);
 }
 
 #[test]
@@ -290,13 +290,14 @@ fn empty_unmarked_reply_is_not_a_successful_translation() {
 }
 
 #[test]
-fn invalid_ids_invalidate_the_entire_batch_without_partial_writes() {
+fn invalid_ids_only_invalidate_ambiguous_or_missing_items() {
     let inputs = ["Apples are red.".into(), "Oceans are blue.".into()];
     for id in ["-1", "1.5", "true", "\"1\"", "0", "2", "null"] {
         let reply = format!(r#"[{{"id":0,"output":"苹果是红色的。"}},{{"id":{id},"output":"海洋是蓝色的。"}}]"#);
         let result = interpret_response(&reply, &inputs, false);
-        assert!(result.items.is_empty(), "{id}");
-        assert_eq!(result.fallback_indices, vec![0, 1], "{id}");
+        let duplicate = id == "0";
+        assert_eq!(result.items.len(), usize::from(!duplicate), "{id}");
+        assert_eq!(result.fallback_indices, if duplicate { vec![0, 1] } else { vec![1] }, "{id}");
     }
     let reordered = interpret_response(r#"[{"id":1,"output":"海洋是蓝色的。"},{"id":0,"output":"苹果是红色的。"}]"#, &inputs, false);
     assert_eq!(reordered.ok_count, 2);
@@ -314,4 +315,75 @@ fn missing_outputs_and_short_echoes_only_retry_the_affected_items() {
     }
     let reply = r#"[{"id":0,"output":"Apples are red."}]"#;
     assert_eq!(interpret_response(reply, &inputs[..1], true).ok_count, 1);
+}
+
+#[test]
+fn protected_measurements_cannot_swap_between_metrics() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "A {v1}, B {v2} after {v3}.".into(),
+        placeholders: ["99.63%", "89.63%", "380 ns"].into_iter().enumerate().map(|(i, value)| {
+            let id = i as i64 + 1;
+            InputPlaceholder::Formula(FormulaInput {
+                id, composition_index: i, token: format!("{{v{id}}}"), pattern: format!("{{v{id}}}"),
+                source_chars: value.into(), hint_source: true,
+            })
+        }).collect(),
+        original_tokens: vec![],
+    };
+    assert!(parse_output(&input, "经过{v3}后，甲为{v1}，乙为{v2}。").is_some());
+    assert!(parse_output(&input, "经过{v3}后，甲为{v2}，乙为{v1}。").is_none());
+}
+
+#[test]
+fn fallback_checks_sign_unit_exponent_and_citation_even_without_markup() {
+    let input = TranslateInput { text: "Measured −3.1e-2 mV [21–23].".into(),
+        placeholders: vec![], original_tokens: vec![] };
+    assert!(parse_output(&input, "测得 -3.1e-2 mV[21–23]。").is_some());
+    for text in ["3.1e-2 mV [21–23]", "−3.1e-3 mV [21–23]", "−3.1e-2 V [21–23]", "−3.1e-2 mV [21–24]"] {
+        assert!(parse_output(&input, text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn six_paragraph_batch_keeps_five_good_results_when_one_is_missing_or_damaged() {
+    let inputs = vec!["Apples are red.".to_string(); 6];
+    let good = [5, 0, 3, 1, 4].map(|id| format!(r#"{{"id":{id},"output":"苹果是红色的。"}}"#)).join(",");
+    for bad in ["", r#",{"id":2,"output":""}"#, r#",{"id":2,"output":"错误","output":"正常"}"#,
+        r#",{"id":2,"id":2,"output":"译文"}"#, r#",{"id":2,"output":"译文"},{"id":2,"output":"译文"}"#] {
+        let result = interpret_response(&format!("[{good}{bad}]"), &inputs, false);
+        assert_eq!(result.fallback_indices, [2], "{bad}");
+        assert_eq!((result.ok_count, result.fallback_count, result.processed), (5, 1, 6));
+    }
+    let broken = interpret_response("[", &inputs, false);
+    assert_eq!(broken.fallback_count, 6);
+    assert_eq!(broken.fallback_indices, [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn short_cjk_headings_allow_token_expansion_but_not_runaway_text() {
+    let inputs = ["Abstract".into(), "Introduction".into(), "Scope".into()];
+    let reply = r#"[{"id":0,"output":"研究内容摘要"},{"id":1,"output":"研究背景与介绍"},{"id":2,"output":"这是一段很长的内容，模型在标题之外编写了许多原文没有的说明文字。"}]"#;
+    let result = interpret_response(reply, &inputs, false);
+    assert_eq!(result.fallback_indices, [2]);
+}
+
+#[test]
+fn compound_measurements_cannot_lose_or_change_a_denominator() {
+    let input = TranslateInput { text: "Measured 5,100.5 nm/RIU at 140 g / L and 3 ps/nm/km.".into(),
+        placeholders: vec![], original_tokens: vec![] };
+    let good = "测得5,100.5 nm/RIU，浓度140 g/L和3 ps/nm/km。";
+    assert!(parse_output(&input, good).is_some());
+    for unit in ["/RIU", "/L", "/km"] {
+        assert!(parse_output(&input, &good.replace(unit, "")).is_none(), "{unit}");
+    }
+}
+
+#[test]
+fn resistance_unit_is_checked_alongside_chinese_text() {
+    let input = TranslateInput { text: "Resistance is 50 kΩ.".into(),
+        placeholders: vec![], original_tokens: vec![] };
+    assert!(parse_output(&input, "电阻为50 kΩ。").is_some());
+    assert!(parse_output(&input, "电阻为50 Ω。").is_none());
+    assert!(parse_output(&input, "电阻为50。").is_none());
 }

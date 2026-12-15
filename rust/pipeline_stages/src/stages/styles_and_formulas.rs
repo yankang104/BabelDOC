@@ -26,16 +26,21 @@ const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.styles_and_form
 static COMMA_FORMULA_REMOVE_PATTERN: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[0-9\[\],\s]").expect("literal formula cleanup regex"));
 static TRANSLATABLE_FORMULA_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^[0-9, .]+$").expect("literal translatable formula regex")
+    regex::Regex::new(r"^[, .]+$").expect("literal translatable punctuation regex")
 });
 static INLINE_PROTECTED_RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
-    let decimal = r"[+−±-]?\d+(?:\s*\.\s*\d+)?";
+    let decimal = r"[+−±-]?\d+(?:,\d{3})*(?:\s*\.\s*\d+)?(?:[Ee][+−-]?\d+)?";
     let power = r"10\s*(?:\^?\s*[−+-]\s*\d+|\^\s*\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)";
     let product = format!(r"{decimal}\s*×(?:\s*(?:{power}|{decimal}))?");
+    let unit = crate::translation::ordinary::measurement_unit_pattern();
+    let quantity = format!(r"{decimal}(?:\s*±\s*{decimal})?\s*{unit}");
+    let equation_quantity = format!(
+        r"(?:[\p{{L}}_][\p{{L}}\p{{N}}_]*(?:[₀₁₂₃₄₅₆₇₈₉]+)?\s*[=≈≤≥]\s*)?{quantity}"
+    );
     let bounded = r"(?i:(?:\b(?:min|max)\s*)?)[|∣]\s*[\p{L}\p{N}_]+(?:\s+[\p{L}\p{N}_]+)*\s*[|∣]";
     let relation = format!(r"{bounded}(?:\s*[=≈≤≥]\s*(?:{product}|{power}|{decimal}))?");
     regex::Regex::new(&format!(
-        r"{relation}|{product}|\b{power}",
+        r"{relation}|{product}|\b{power}|{equation_quantity}|[+−-]?\d+(?:,\d{{3}})*(?:\.\d+)?(?:[Ee][+−-]?\d+)?",
     ))
     .expect("protected inline formula runs")
 });
@@ -88,9 +93,11 @@ fn extend_inline_protection(
         text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
     }
     offsets.push(text.len());
-    for run in INLINE_PROTECTED_RUN.find_iter(&text) {
-        let start = offsets.partition_point(|offset| *offset < run.start());
-        let end = offsets.partition_point(|offset| *offset < run.end());
+    let quantities = INLINE_PROTECTED_RUN.find_iter(&text).map(|m| m.range());
+    let references = crate::translation::reference::inline_references(&text).map(|r| r.identifier);
+    for run in quantities.chain(references) {
+        let start = offsets.partition_point(|offset| *offset < run.start);
+        let end = offsets.partition_point(|offset| *offset < run.end);
         is_formula[start..end].fill(true);
     }
     let alphanumeric = |index: usize| {
@@ -137,6 +144,7 @@ fn classify_characters_in_composition(
     styles: &StylePool,
     formula_font_ids: &BTreeSet<String>,
     first_is_bullet_so_far: bool,
+    bibliography: bool,
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
         return Ok((Vec::new(), first_is_bullet_so_far));
@@ -267,12 +275,11 @@ fn classify_characters_in_composition(
         char_reasons.push(reasons);
     }
 
-    extend_inline_protection(
-        characters,
-        &mut is_formula_tags,
-        &corner_mark_flags,
-        styles,
-    );
+    // Bibliography fields are protected across fragments after joining. Turning
+    // page numbers into formulas here would hide them from the metadata parser.
+    if !bibliography {
+        extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles);
+    }
 
     Ok((
         is_formula_tags
@@ -543,6 +550,9 @@ fn classify(
             RenderScope::PageMainStream => &page_ids,
         };
         let existing = std::mem::take(&mut p.compositions);
+        let bibliography = matches!(p.source.origin(),
+            ParagraphOrigin::DocumentText { raw_layout_label, .. }
+                if lh::reference_entry_label(Some(raw_layout_label)).is_some());
         for (index, comp) in existing.into_iter().enumerate() {
             let LocalComposition::Line {
                 bounding_box,
@@ -558,6 +568,7 @@ fn classify(
                 page.styles(),
                 ids,
                 first_bullet,
+                bibliography,
             )?;
             first_bullet = bullet;
             if tags.is_empty() {
@@ -617,6 +628,8 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
             let text = formula_text(&f.characters)?;
             if formula_layout(&f.characters)
                 || !text.contains(',')
+                // A thousands separator belongs to the same protected measurement.
+                || INLINE_PROTECTED_RUN.find(text.trim()).is_some_and(|m| m.as_str() == text.trim())
                 || COMMA_FORMULA_REMOVE_PATTERN
                     .replace_all(&text, "")
                     .is_empty()
@@ -849,6 +862,9 @@ fn translatable(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
         }
+        let bibliography = matches!(p.source.origin(),
+            ParagraphOrigin::DocumentText { raw_layout_label, .. }
+                if lh::reference_entry_label(Some(raw_layout_label)).is_some());
         let existing = std::mem::take(&mut p.compositions);
         let mut out = Vec::with_capacity(existing.len());
         for comp in existing {
@@ -858,7 +874,11 @@ fn translatable(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                         && !linked_numeric_reference(&f.characters)
                         && !formula_layout(&f.characters)
                         && f.y_offset <= 0.1
-                        && TRANSLATABLE_FORMULA_PATTERN.is_match(&formula_text(&f.characters)?)
+                        && {
+                            let text = formula_text(&f.characters)?;
+                            TRANSLATABLE_FORMULA_PATTERN.is_match(&text)
+                                || (bibliography && text.chars().all(|c| c.is_ascii_digit() || ", .".contains(c)))
+                        }
                     {
                         out.push(make_local_comp(
                             f.characters,
@@ -1583,7 +1603,7 @@ mod layout_regression_tests {
 
     #[test]
     fn inline_quantity_is_protected_without_marking_neighboring_prose() {
-        let text = "Plain 10 × 10⁻³ scale";
+        let text = "Plain 10 × 10⁻³ scale of99.63% and 0.12 ± 0.03% at 380 ns with 5,100.5nm/RIU, 140 g / L, 3 ps/nm/km and 2 models [21–23]";
         let mut styles = StylePool::new();
         let style = styles.push(CharacterStyle {
             graphic_state: GraphicStateId(0),
@@ -1645,9 +1665,9 @@ mod layout_regression_tests {
             .enumerate()
             .filter_map(|(index, character)| is_formula[index].then_some(character))
             .collect::<String>();
-        assert_eq!(protected, "10 × 10⁻³");
+        assert_eq!(protected, "10 × 10⁻³99.63%0.12 ± 0.03%380 ns5,100.5nm/RIU140 g / L3 ps/nm/km2[21–23]");
         assert!(!is_formula[0]);
-        assert!(!is_formula[text.chars().count() - 1]);
+        assert!(is_formula[text.chars().count() - 1]);
     }
 }
 

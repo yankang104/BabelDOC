@@ -361,6 +361,7 @@ impl PipelineSession {
             translator_service,
             flag,
             monitor,
+            None,
         )?;
         self.state = Some(PipelineSessionState::Translation(next));
         Ok(())
@@ -399,6 +400,7 @@ impl PipelineSession {
             translator_service,
             flag,
             monitor,
+            None,
         )?;
         self.state = Some(PipelineSessionState::Translation(next));
         Ok(counts)
@@ -652,48 +654,39 @@ impl PipelineSession {
         }
 
         let skip_translation = config.getattr("skip_translation")?.extract::<bool>()?;
-        let typesetting_config = stages["typesetting"].clone();
-        let typesetting_mapper = crate::font_mapper::FontMapperHandle::from_shared(
-            std::sync::Arc::clone(&mapper.mapper),
-        );
+        let stage = crate::production_stages::build_typesetting_stage(&stages["typesetting"], &mapper)?;
         let typesetting_monitor = monitor.clone_ref(py);
         let typesetting_flag = flag.clone();
 
-        let ts_doc = if !skip_translation {
-            let translation_mapper = font_mapper
-                .bind(py)
-                .extract::<PyRef<'_, crate::font_mapper::FontMapperHandle>>()?;
-            let translation_service = executors
-                .get_item("translation")?
-                .ok_or_else(|| PyValueError::new_err("missing translation callback executor"))?
-                .getattr("service")?
-                .unbind();
-            let tr_doc = if supports_llm_translate {
-                crate::translation::llm_only::process(
-                    py,
-                    sf_doc,
-                    config,
-                    shared_context.bind(py),
-                    &translation_mapper,
-                    dispatcher_a.clone_ref(py),
-                    dispatcher_b.clone_ref(py),
-                    translation_service.clone_ref(py),
-                    flag.clone(),
-                    monitor.clone_ref(py),
-                )?
-                .0
+        let ts_doc = if skip_translation && !debug && !capture_stages {
+            py.detach(move || {
+                crate::production_stages::typesetting_from_styles_and_formulas(
+                    sf_doc, stage, typesetting_monitor, &typesetting_flag,
+                )
+            })?
+        } else {
+            let (tr_doc, stage) = if skip_translation {
+                (babeldoc_pipeline_stages::translation::ordinary::skip_translation_to_translation(sf_doc), stage)
             } else {
-                crate::translation::ordinary::process(
-                    py,
-                    sf_doc,
-                    config,
-                    shared_context.bind(py),
-                    &translation_mapper,
-                    dispatcher_a.clone_ref(py),
-                    translation_service,
-                    flag.clone(),
-                    monitor.clone_ref(py),
-                )?
+                let translation_service = executors
+                    .get_item("translation")?
+                    .ok_or_else(|| PyValueError::new_err("missing translation callback executor"))?
+                    .getattr("service")?
+                    .unbind();
+                crate::production_stages::translate_with_drafts(py, stage, sf_doc, &flag, |doc, drafts| {
+                    if supports_llm_translate {
+                        crate::translation::llm_only::process(
+                            py, doc, config, shared_context.bind(py), &mapper,
+                            dispatcher_a, dispatcher_b, translation_service,
+                            flag.clone(), monitor.clone_ref(py), Some(drafts),
+                        ).map(|(doc, _)| doc)
+                    } else {
+                        crate::translation::ordinary::process(
+                            py, doc, config, shared_context.bind(py), &mapper,
+                            dispatcher_a, translation_service, flag.clone(), monitor.clone_ref(py), Some(drafts),
+                        )
+                    }
+                })?
             };
             #[cfg(feature = "stage-capture")]
             if capture_stages {
@@ -705,64 +698,16 @@ impl PipelineSession {
                 dump_at(&adi_doc, &paths, "debug_information")?;
                 py.detach(move || {
                     crate::production_stages::typesetting(
-                        adi_doc,
-                        &typesetting_config,
-                        &typesetting_mapper,
-                        typesetting_monitor,
-                        &typesetting_flag,
+                        adi_doc, stage, typesetting_monitor, &typesetting_flag,
                     )
                 })?
             } else {
                 py.detach(move || {
                     crate::production_stages::typesetting_from_translation(
-                        tr_doc,
-                        &typesetting_config,
-                        &typesetting_mapper,
-                        typesetting_monitor,
-                        &typesetting_flag,
+                        tr_doc, stage, typesetting_monitor, &typesetting_flag,
                     )
                 })?
             }
-        } else if debug || capture_stages {
-            let tr_doc = babeldoc_pipeline_stages::translation::ordinary::skip_translation_to_translation(sf_doc);
-            #[cfg(feature = "stage-capture")]
-            if capture_stages {
-                capture_ir(&tr_doc, &capture_paths, "translation")?;
-            }
-            if debug {
-                dump_at(&tr_doc, &paths, "translation")?;
-                let adi_doc = crate::production_stages::add_debug_information(tr_doc, true)?;
-                dump_at(&adi_doc, &paths, "debug_information")?;
-                py.detach(move || {
-                    crate::production_stages::typesetting(
-                        adi_doc,
-                        &typesetting_config,
-                        &typesetting_mapper,
-                        typesetting_monitor,
-                        &typesetting_flag,
-                    )
-                })?
-            } else {
-                py.detach(move || {
-                    crate::production_stages::typesetting_from_translation(
-                        tr_doc,
-                        &typesetting_config,
-                        &typesetting_mapper,
-                        typesetting_monitor,
-                        &typesetting_flag,
-                    )
-                })?
-            }
-        } else {
-            py.detach(move || {
-                crate::production_stages::typesetting_from_styles_and_formulas(
-                    sf_doc,
-                    &typesetting_config,
-                    &typesetting_mapper,
-                    typesetting_monitor,
-                    &typesetting_flag,
-                )
-            })?
         };
 
         writer_cfg.ocr_workaround = ocr_workaround;

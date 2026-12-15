@@ -2,7 +2,7 @@ use crate::callbacks::{CancelFlag, ProgressError, ProgressRun, PythonProgress};
 use crate::font_mapper::FontMapperHandle;
 use babeldoc_ir::{
     AddDebugInformationIrDocument, LayoutParserIrDocument, ParagraphFinderIrDocument,
-    StylesAndFormulasIrDocument, TranslationIrDocument, TypesettingIrDocument,
+    StylesAndFormulasIrDocument, TranslationIrDocument, TranslationParagraph, TypesettingIrDocument,
 };
 use babeldoc_pipeline_stages::font_mapper::SourceFontStyle;
 use babeldoc_pipeline_stages::stages::paragraph_finder_inputs::{
@@ -14,7 +14,8 @@ use babeldoc_pipeline_stages::{StageContext, StageError};
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Duration;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 struct ProgressAdapter(PythonProgress);
 impl babeldoc_pipeline_stages::ProgressReporter for ProgressAdapter {
@@ -226,7 +227,7 @@ pub fn add_debug_information(
         .map_err(|error| Python::attach(|py| crate::stage_error::to_python(py, &error)))
 }
 
-fn build_typesetting_stage(
+pub fn build_typesetting_stage(
     config: &Value,
     mapper: &FontMapperHandle,
 ) -> PyResult<Typesetting> {
@@ -273,6 +274,50 @@ fn build_typesetting_stage(
         .map(|stage| stage.with_page_offset(page_offset))
 }
 
+type DraftJob = (usize, usize, TranslationParagraph);
+
+pub fn translate_with_drafts(
+    py: Python<'_>,
+    stage: Typesetting,
+    document: StylesAndFormulasIrDocument,
+    cancellation: &CancelFlag,
+    translate: impl FnOnce(StylesAndFormulasIrDocument, SyncSender<DraftJob>) -> PyResult<TranslationIrDocument>,
+) -> PyResult<(TranslationIrDocument, Typesetting)> {
+    const TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
+    let (tx, rx) = sync_channel::<DraftJob>(8);
+    let mut context = py.detach(|| stage.draft_context(&document));
+    let flag = cancellation.clone();
+    let worker = std::thread::Builder::new().name("babeldoc-draft".into()).spawn(move || {
+        let start = Instant::now();
+        let mut busy = Duration::ZERO;
+        let mut first = true;
+        for (page, index, paragraph) in rx {
+            if flag.is_cancelled() { break; }
+            let before = Instant::now();
+            let result = stage.draft_paragraph(&mut context, page, index, paragraph);
+            busy += before.elapsed();
+            if let Err(error) = result {
+                // No draft is cached on failure. Final layout handles this paragraph normally.
+                log::warn!(target: TARGET, "草排推迟至定稿，页 {} 段 {}，{error}", page + 1, index + 1);
+            } else if first && context.measured_count() > 0 {
+                first = false;
+                log::info!(target: TARGET, "draft_first page={} paragraph={} elapsed_ms={}",
+                    page + 1, index + 1, start.elapsed().as_millis());
+            }
+        }
+        log::info!(target: TARGET, "draft_done count={} elapsed_ms={} busy_us={}",
+            context.measured_count(), start.elapsed().as_millis(), busy.as_micros());
+        stage.with_drafts(context)
+    })?;
+
+    // The last sender drops on both success and error. Always release the GIL and join the worker.
+    let translated = translate(document, tx);
+    let joined = py.detach(move || worker.join());
+    cancellation.checkpoint()?;
+    let stage = joined.map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Draft typesetting worker panicked"))?;
+    Ok((translated?, stage))
+}
+
 fn run_typesetting_stage(
     total: u64,
     monitor: Py<PyAny>,
@@ -288,13 +333,11 @@ fn run_typesetting_stage(
 
 pub fn typesetting(
     document: AddDebugInformationIrDocument,
-    config: &Value,
-    mapper: &FontMapperHandle,
+    stage: Typesetting,
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
     let total = document.pages().len() as u64;
-    let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
         stage.process(document, &mut context)
@@ -303,13 +346,11 @@ pub fn typesetting(
 
 pub fn typesetting_from_translation(
     document: TranslationIrDocument,
-    config: &Value,
-    mapper: &FontMapperHandle,
+    stage: Typesetting,
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
     let total = document.pages().len() as u64;
-    let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
         stage.process_from_translation(document, &mut context)
@@ -318,13 +359,11 @@ pub fn typesetting_from_translation(
 
 pub fn typesetting_from_styles_and_formulas(
     document: StylesAndFormulasIrDocument,
-    config: &Value,
-    mapper: &FontMapperHandle,
+    stage: Typesetting,
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
 ) -> PyResult<TypesettingIrDocument> {
     let total = document.pages().len() as u64;
-    let stage = build_typesetting_stage(config, mapper)?;
     run_typesetting_stage(total, monitor, |reporter| {
         let mut context = StageContext::new(cancellation, reporter);
         stage.process_from_styles_and_formulas(document, &mut context)

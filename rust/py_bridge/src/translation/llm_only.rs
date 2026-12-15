@@ -1,14 +1,17 @@
 //! Native LLM-only batch planner and translator bridge over `StylesAndFormulasIrDocument`.
+use super::{
+    BodyRequest, BodyResponse,
+    ordinary::{self, RegexService},
+};
 use crate::{
     callbacks::{self, CancelFlag, ProgressError, PythonService, Recorder},
     font_mapper::FontMapperHandle,
     translation_service::TranslatorPoolPair,
 };
-use super::{BodyRequest, BodyResponse, ordinary::{self, RegexService}};
 use babeldoc_ir::{
     IneligibleReason, ParagraphTranslationOutcome, PassthroughReason, SkipTranslationReason,
-    StylesAndFormulasIrDocument, StylesAndFormulasParagraph,
-    TranslationIrDocument, TranslationParagraph, TranslationParagraphContent, TranslationPath,
+    StylesAndFormulasIrDocument, StylesAndFormulasParagraph, TranslationIrDocument,
+    TranslationParagraph, TranslationParagraphContent, TranslationPath,
 };
 use babeldoc_pipeline_stages::{
     ProgressReporter,
@@ -18,17 +21,13 @@ use babeldoc_pipeline_stages::{
         glossary::{Glossary, normalize_source},
         llm_only as stage,
         ordinary::{
-            self as ordinary_stage, PlaceholderRegex, build_passthrough_outcome,
-            build_skipped_translation_outcome, build_translated_outcome,
-            classify_passthrough_reason,
+            self as ordinary_stage, build_passthrough_outcome, build_skipped_translation_outcome,
+            build_translated_outcome, classify_passthrough_reason,
         },
         token_count::count_tokens,
     },
 };
-use pyo3::{
-    prelude::*,
-    types::PyTuple,
-};
+use pyo3::{prelude::*, types::PyTuple};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -67,7 +66,9 @@ struct RequestOutputs {
     items: Vec<Output>,
 }
 
-enum PoolBOutcome {
+enum Completed {
+    Batch(Work, Option<BodyResponse>),
+    Invalid(usize, usize),
     Done(Option<RequestOutputs>),
     Authors(Vec<String>),
 }
@@ -79,15 +80,11 @@ struct FallbackRequest {
     paragraph_token_count: usize,
 }
 
-enum ScheduledWork {
-    Checkpoint,
-    Batch(Work),
-}
-
 fn py_error(error: impl std::fmt::Display) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(error.to_string())
 }
 
+#[derive(Clone)]
 pub(crate) enum AppliedLlmParagraph {
     Translated {
         content: Vec<TranslationParagraphContent>,
@@ -104,8 +101,6 @@ pub(crate) fn apply_llm_output(
     output_text: &str,
     fallback: bool,
     fallback_prompt: Option<String>,
-    regex_service: &Bound<'_, PyAny>,
-    hallucination_ids: &[u64],
     slot: &mut ordinary_stage::ParagraphTracking,
 ) -> PyResult<AppliedLlmParagraph> {
     let built = ordinary::parse_and_build_llm_output(
@@ -113,8 +108,6 @@ pub(crate) fn apply_llm_output(
         *src_para.style(),
         input,
         output_text,
-        regex_service,
-        hallucination_ids,
     )?;
     let translation_unchanged =
         ordinary::response_matches_input(&built.normalized_text, &input.text);
@@ -174,6 +167,66 @@ pub(crate) fn materialize_applied_paragraph(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_group(
+    group: RequestOutputs,
+    document: &StylesAndFormulasIrDocument,
+    result_tracking: &mut stage::DocumentTracking,
+    applied_by_id: &mut HashMap<(usize, usize), AppliedLlmParagraph>,
+    drafts: Option<&std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
+    translator: &Py<PyAny>,
+    accepted_batches: &AtomicUsize,
+) -> PyResult<()> {
+    let mut accepted = true;
+    for output in group.items {
+        let slot = match output.tracker_kind {
+            stage::GroupKind::Page => {
+                &mut result_tracking.page[output.tracker_group].paragraph[output.job.paragraph]
+            }
+            stage::GroupKind::CrossPage => {
+                &mut result_tracking.cross_page[output.tracker_group].paragraph
+                    [output.tracker_index]
+            }
+            stage::GroupKind::CrossColumn => {
+                &mut result_tracking.cross_column[output.tracker_group].paragraph
+                    [output.tracker_index]
+            }
+        };
+        for (page, paragraph, input, text) in
+            ordinary::expanded_job_output(&output.job, &output.input, &output.text)?
+        {
+            let src_para = &document.pages()[page].paragraphs()[paragraph];
+            let applied = apply_llm_output(
+                src_para,
+                &input,
+                &text,
+                output.fallback,
+                output.fallback_prompt.clone(),
+                slot,
+            )?;
+            if let Some(sender) = drafts
+                && matches!(applied, AppliedLlmParagraph::Translated { .. })
+            {
+                let draft = materialize_applied_paragraph(src_para.clone(), applied.clone());
+                sender
+                    .send((page, paragraph, draft))
+                    .map_err(|_| py_error("Draft typesetting worker stopped"))?;
+            }
+            accepted &= matches!(applied, AppliedLlmParagraph::Translated { .. });
+            applied_by_id.insert((page, paragraph), applied);
+        }
+    }
+    if accepted && let Some(response) = group.response {
+        if response.request.kind == "batch" && !response.hit {
+            accepted_batches.fetch_add(1, Ordering::Relaxed);
+        }
+        if !response.hit {
+            Python::attach(|py| response.commit(translator.bind(py)))?;
+        }
+    }
+    Ok(())
+}
+
 fn fallback_request(
     job: &ordinary::Job,
     include_formula_hint: bool,
@@ -205,6 +258,7 @@ fn pages_and_jobs(
     allow_rich: bool,
     min_text_length: usize,
     mapper: &FontMapperHandle,
+    translate_references: bool,
 ) -> PyResult<(
     Vec<Vec<stage::ParagraphFacts>>,
     Vec<ordinary::Job>,
@@ -223,6 +277,7 @@ fn pages_and_jobs(
         min_text_length,
         true,
         mapper,
+        translate_references,
     )?;
     let mut pages = page_lengths
         .iter()
@@ -262,9 +317,17 @@ fn pages_and_jobs(
     Ok((facts, jobs, page_lengths))
 }
 
-fn author_args(py: Python<'_>, group: &Byline, lang: &str, glossaries: &[Glossary],
-               auto_name: &str) -> PyResult<(Py<PyTuple>, HashSet<String>)> {
-    let names = group.rows.iter().flat_map(|(_, row)| row.iter().map(|name| name.source.clone()))
+fn author_args(
+    py: Python<'_>,
+    group: &Byline,
+    lang: &str,
+    glossaries: &[Glossary],
+    auto_name: &str,
+) -> PyResult<(Py<PyTuple>, HashSet<String>)> {
+    let names = group
+        .rows
+        .iter()
+        .flat_map(|(_, row)| row.iter().map(|name| name.source.clone()))
         .collect::<Vec<_>>();
     let mut manual = HashMap::new();
     let mut hints = HashMap::new();
@@ -272,30 +335,52 @@ fn author_args(py: Python<'_>, group: &Byline, lang: &str, glossaries: &[Glossar
         let key = normalize_source(name);
         for glossary in glossaries {
             for (source, target) in glossary.active_entries_for_text(name) {
-                if normalize_source(&source) != key { continue; }
+                if normalize_source(&source) != key {
+                    continue;
+                }
                 if glossary.name == auto_name {
-                    if normalize_source(&target) != key { hints.insert(name.clone(), target); }
+                    if normalize_source(&target) != key {
+                        hints.insert(name.clone(), target);
+                    }
                 } else {
                     manual.entry(name.clone()).or_insert(target);
                 }
             }
         }
     }
-    let keep_original = manual.iter().filter(|(source, target)| source == target)
-        .map(|(source, _)| source.clone()).collect();
-    let args = (names, &group.title, &group.affiliation, lang, manual, hints).into_pyobject(py)?.unbind();
+    let keep_original = manual
+        .iter()
+        .filter(|(source, target)| source == target)
+        .map(|(source, _)| source.clone())
+        .collect();
+    let args = (names, &group.title, &group.affiliation, lang, manual, hints)
+        .into_pyobject(py)?
+        .unbind();
     Ok((args, keep_original))
 }
 
 async fn translate_byline(
-    pool: &TranslatorPoolPair, expected: usize, args: Py<PyTuple>, flag: &CancelFlag,
+    pool: &TranslatorPoolPair,
+    expected: usize,
+    args: Py<PyTuple>,
+    flag: &CancelFlag,
 ) -> PyResult<Vec<String>> {
     flag.checkpoint()?;
-    let response = pool.request("translate_author_names", "author-names", args, None, 0,
-                                || !flag.is_cancelled()).await;
+    let response = pool
+        .request(
+            "translate_author_names",
+            "author-names",
+            args,
+            None,
+            0,
+            || !flag.is_cancelled(),
+        )
+        .await;
     flag.checkpoint()?;
     let names = match response {
-        Ok(Some(value)) => Python::attach(|py| value.extract::<Vec<String>>(py)).unwrap_or_default(),
+        Ok(Some(value)) => {
+            Python::attach(|py| value.extract::<Vec<String>>(py)).unwrap_or_default()
+        }
         Err(callbacks::CallbackError::Python(error)) => {
             // Cancellation, KeyboardInterrupt and other control-flow exceptions must propagate.
             if !Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyException>(py)) {
@@ -305,7 +390,11 @@ async fn translate_byline(
         }
         _ => Vec::new(),
     };
-    Ok(if names.len() == expected { names } else { Vec::new() })
+    Ok(if names.len() == expected {
+        names
+    } else {
+        Vec::new()
+    })
 }
 
 fn role_block(custom_prompt: Option<&str>, lang_out: &str) -> String {
@@ -338,6 +427,7 @@ pub fn process(
     translator_service: Py<PyAny>,
     flag: CancelFlag,
     monitor: Py<PyAny>,
+    drafts: Option<std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
 ) -> PyResult<(TranslationIrDocument, (usize, usize, usize))> {
     let _native_mapper = &mapper.mapper;
     let root = crate::shared_context::root_from_handle(shared_context)?;
@@ -375,7 +465,9 @@ pub fn process(
         .getattr("disable_rich_text_translate")?
         .extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
-    let disable_same_text_fallback = config.getattr("disable_same_text_fallback")?.extract::<bool>()?;
+    let disable_same_text_fallback = config
+        .getattr("disable_same_text_fallback")?
+        .extract::<bool>()?;
     let (facts, mut jobs, page_lengths) = pages_and_jobs(
         &document,
         &root,
@@ -384,6 +476,10 @@ pub fn process(
         !disable_rich,
         min_length,
         mapper,
+        config
+            .getattr("translate_references")
+            .and_then(|value| value.extract::<bool>())
+            .unwrap_or(false),
     )?;
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (
@@ -395,11 +491,23 @@ pub fn process(
     let cross_recent = initial_recent.or(first_title);
     let lang = config.getattr("lang_out")?.extract::<String>()?;
     let first_part = config.getattr("_capture_part_index")?.extract::<usize>()? == 0;
-    let byline = if first_part && document.pages().first().is_some_and(|p| p.page_number().0 == 0) {
-        facts.first().and_then(|page| author_names::detect(page, |index| {
-            jobs.iter().find(|job| job.page == 0 && job.paragraph == index)?.input.as_ref()
-        }))
-    } else { None };
+    let byline = if first_part
+        && document
+            .pages()
+            .first()
+            .is_some_and(|p| p.page_number().0 == 0)
+    {
+        facts.first().and_then(|page| {
+            // Affiliation text is useful byline context even when excluded from requests.
+            let mut context = page.clone();
+            for (fact, paragraph) in context.iter_mut().zip(document.pages()[0].paragraphs()) {
+                fact.unicode = paragraph.unicode().clone();
+            }
+            author_names::detect(&context, |index| jobs.get(index)?.input.as_ref())
+        })
+    } else {
+        None
+    };
     if let Some(group) = &byline {
         for (index, _) in &group.rows {
             jobs[*index].preserved = Some(PassthroughReason::AuthorLine);
@@ -443,15 +551,35 @@ pub fn process(
         .getattr("auto_extract_glossary")
         .and_then(|v| v.extract::<bool>())
         .unwrap_or(false);
-    let translate_authors = author_names::chinese(&lang);
-    if translate_authors && auto_extract && let Some(group) = &byline {
-        root.ignore_author_echoes(group.rows.iter().flat_map(|(_, row)| row.iter().map(|n| n.source.as_str())));
+    let translate_authors = author_names::chinese(&lang)
+        && config
+            .getattr("translate_author_names")
+            .and_then(|value| value.extract::<bool>())
+            .unwrap_or(false);
+    if translate_authors
+        && auto_extract
+        && let Some(group) = &byline
+    {
+        root.ignore_author_echoes(
+            group
+                .rows
+                .iter()
+                .flat_map(|(_, row)| row.iter().map(|n| n.source.as_str())),
+        );
     }
     let glossaries = root.get_glossaries_for_translation(auto_extract);
-    let (author_request, keep_original) = byline.as_ref().filter(|_| translate_authors)
+    let (author_request, keep_original) = byline
+        .as_ref()
+        .filter(|_| translate_authors)
         .map(|group| author_args(py, group, &lang, &glossaries, &root.unique_name()))
-        .transpose()?.map(|(args, keep)| (Some(args), keep)).unwrap_or_default();
-    let author_count = if author_request.is_some() { byline.as_ref().map_or(0, |g| g.rows.len()) } else { 0 };
+        .transpose()?
+        .map(|(args, keep)| (Some(args), keep))
+        .unwrap_or_default();
+    let author_count = if author_request.is_some() {
+        byline.as_ref().map_or(0, |g| g.rows.len())
+    } else {
+        0
+    };
     let roles = role_block(custom.as_deref(), &lang);
     let mut by_id = HashMap::new();
     for job in jobs {
@@ -536,49 +664,6 @@ pub fn process(
             skipped_count,
         });
     }
-    let mut schedule = Vec::new();
-    schedule.push(ScheduledWork::Checkpoint); // process_cross_page_paragraph entry
-    schedule.extend(
-        works
-            .iter()
-            .filter(|work| work.batch.kind == stage::GroupKind::CrossPage)
-            .cloned()
-            .map(ScheduledWork::Batch),
-    );
-    for page in 0..page_lengths.len() {
-        schedule.push(ScheduledWork::Checkpoint); // process_cross_column_paragraph entry
-        schedule.extend(
-            works
-                .iter()
-                .filter(|work| {
-                    work.batch.kind == stage::GroupKind::CrossColumn
-                        && work
-                            .batch
-                            .paragraphs
-                            .first()
-                            .is_some_and(|id| id.page == page)
-                })
-                .cloned()
-                .map(ScheduledWork::Batch),
-        );
-    }
-    for page in 0..page_lengths.len() {
-        schedule.push(ScheduledWork::Checkpoint); // process_page entry
-        schedule.extend(
-            works
-                .iter()
-                .filter(|work| {
-                    work.batch.kind == stage::GroupKind::Page
-                        && work
-                            .batch
-                            .paragraphs
-                            .first()
-                            .is_some_and(|id| id.page == page)
-                })
-                .cloned()
-                .map(ScheduledWork::Batch),
-        );
-    }
     let planned = works
         .iter()
         .flat_map(|work| work.batch.paragraphs.iter().copied())
@@ -630,7 +715,7 @@ pub fn process(
         workers,
         root,
     ));
-    let translator_for_regex = translator_service.clone_ref(py);
+    let source_doc = &document;
     // The legacy return tuple records accepted batches, dispatched single
     // fallbacks and total dispatched batches. Cache hits do not make requests.
     let counters = (
@@ -641,8 +726,10 @@ pub fn process(
     let counters_out = counters.clone();
     let mut author_results = Vec::new();
     let author_result = &mut author_results;
-    let expected_names = byline.as_ref().map_or(0, |g| g.rows.iter().map(|(_, row)| row.len()).sum());
-    let (outputs, mut result_tracking) =
+    let expected_names = byline
+        .as_ref()
+        .map_or(0, |g| g.rows.iter().map(|(_, row)| row.len()).sum());
+    let (mut applied_by_id, mut result_tracking) =
         callbacks::run(py, workers, move |runtime, progress_run| {
             let progress = progress_run
                 .start(
@@ -659,70 +746,119 @@ pub fn process(
                     .map_err(|error| error.into_python())?;
             }
             let mut result_tracking = tracking;
-            let mut outputs = Vec::<RequestOutputs>::new();
+            let mut applied = HashMap::new();
             let run = runtime.block_on(async {
-                // A jobs are all submitted and joined before B is drained; fallback
-                // requests are submitted to their independent equal-capacity pool.
-                let mut a_tasks = tokio::task::JoinSet::new();
-                let mut b_tasks = tokio::task::JoinSet::new();
-                let mut by_batch = Vec::new();
-                for scheduled in schedule {
-                    let work = match scheduled {
-                        ScheduledWork::Checkpoint => {
-                            flag.checkpoint()?;
-                            continue;
-                        }
-                        ScheduledWork::Batch(work) => work,
-                    };
-                    if work.inputs.is_empty() {
-                        if work.skipped_count > 0 {
-                            progress
-                                .report(work.skipped_count as u64, None)
-                                .map_err(|e| e.into_python())?;
-                        }
-                        continue;
-                    }
-                    let req_flag = flag.clone();
-                    let request = BodyRequest { kind: "batch", text: work.prompt.clone() };
-                    let args = request.args(work.batch.token_count, false)?;
-                    let pool = Arc::clone(&pool_a);
-                    let batch = work.batch.clone();
-                    let id = by_batch.len();
-                    a_tasks.spawn(async move {
-                        let response = pool
-                            .request(
-                                "request_body",
-                                format!("llm-only:{}", batch.id),
-                                args,
-                                None,
-                                1_048_576 - batch.token_count as i64,
-                                move || !req_flag.is_cancelled(),
-                            )
-                            .await;
-                        let response = match response {
-                            Ok(Some(value)) => Some(request.response(value)?),
-                            Ok(None) => None,
-                            Err(callbacks::CallbackError::Python(error)) => return Err(error),
-                            Err(callbacks::CallbackError::Bridge(error)) => return Err(py_error(error)),
-                        };
-                        Ok((id, response))
-                    });
-                    by_batch.push(work);
-                }
+                // Both pools report to the same completion queue. Keep enough work in flight
+                // to overlap model latency without enqueuing every page or cloning the plan.
+                let mut tasks = tokio::task::JoinSet::new();
+                let mut pending = works.into_iter();
+                let window = workers.saturating_mul(2);
+                let mut batches_in_flight = 0;
                 if let Some(args) = author_request {
                     let pool = Arc::clone(&pool_b);
                     let flag = flag.clone();
-                    b_tasks.spawn(async move {
-                        translate_byline(&pool, expected_names, args, &flag).await.map(PoolBOutcome::Authors)
+                    tasks.spawn(async move {
+                        translate_byline(&pool, expected_names, args, &flag)
+                            .await
+                            .map(Completed::Authors)
                     });
                 }
-                while let Some(joined) = a_tasks.join_next().await {
-                    let (batch_index, response) = joined.map_err(py_error)??;
-                    let work = &by_batch[batch_index];
+                loop {
+                    flag.checkpoint()?;
+                    // One damaged batch can produce several repairs. Give them
+                    // a separate window before backpressure reaches new batches.
+                    while batches_in_flight < window && tasks.len() < window.saturating_mul(2) {
+                        let Some(work) = pending.next() else { break };
+                        flag.checkpoint()?;
+                        if work.inputs.is_empty() {
+                            if work.skipped_count > 0 {
+                                progress
+                                    .report(work.skipped_count as u64, None)
+                                    .map_err(|e| e.into_python())?;
+                            }
+                            continue;
+                        }
+                        let req_flag = flag.clone();
+                        let request = BodyRequest {
+                            kind: "batch",
+                            text: work.prompt.clone(),
+                        };
+                        let args = request.args(work.batch.token_count, false)?;
+                        let pool = Arc::clone(&pool_a);
+                        batches_in_flight += 1;
+                        tasks.spawn(async move {
+                            let response = pool
+                                .request(
+                                    "request_body",
+                                    format!("llm-only:{}", work.batch.id),
+                                    args,
+                                    None,
+                                    1_048_576 - work.batch.token_count as i64,
+                                    move || !req_flag.is_cancelled(),
+                                )
+                                .await;
+                            let response = match response {
+                                Ok(Some(value)) => Some(request.response(value)?),
+                                Ok(None) => None,
+                                Err(callbacks::CallbackError::Python(error)) => return Err(error),
+                                Err(callbacks::CallbackError::Bridge(error)) => {
+                                    return Err(py_error(error));
+                                }
+                            };
+                            Ok(Completed::Batch(work, response))
+                        });
+                    }
+                    let Some(joined) = tasks.join_next().await else {
+                        break;
+                    };
+                    let (work, response) = match joined.map_err(py_error)?? {
+                        Completed::Batch(work, response) => {
+                            batches_in_flight -= 1;
+                            (work, response)
+                        }
+                        Completed::Authors(names) => {
+                            *author_result = names;
+                            progress
+                                .report(author_count as u64, None)
+                                .map_err(|e| e.into_python())?;
+                            continue;
+                        }
+                        Completed::Invalid(page, paragraph) => {
+                            let reason = PassthroughReason::Failed {
+                                failure: babeldoc_ir::TranslationFailureKind::TranslatorError {
+                                    path: TranslationPath::LlmOnly,
+                                    error:
+                                        "Translation failed data or marker validation after repair"
+                                            .into(),
+                                },
+                            };
+                            applied.insert(
+                                (page, paragraph),
+                                AppliedLlmParagraph::Passthrough(reason),
+                            );
+                            continue;
+                        }
+                        Completed::Done(group) => {
+                            if let Some(group) = group {
+                                apply_group(
+                                    group,
+                                    source_doc,
+                                    &mut result_tracking,
+                                    &mut applied,
+                                    drafts.as_ref(),
+                                    &translator_service,
+                                    &counters_out.0,
+                                )?;
+                            }
+                            continue;
+                        }
+                    };
                     let inputs = &work.inputs;
                     let Some(response) = response else { continue };
                     let parsed = stage::interpret_response(
-                        response.raw.trim(), inputs, disable_same_text_fallback,
+                        response.raw.trim(),
+                        inputs,
+                        disable_same_text_fallback,
                     );
                     let mut batch_outputs = Vec::new();
                     let group_index = work.tracker_group;
@@ -824,16 +960,33 @@ pub fn process(
                             .map(|(_, text)| text.clone())
                             .collect::<Vec<_>>();
                         for text in matching_outputs {
-                            let normalized=ordinary_stage::normalize_response_punctuation(&text);
-                            if ordinary_stage::parse_output(&input,&normalized).is_none() {
-                                if !fallback_indices.contains(&pos) {fallback_indices.push(pos);}
+                            let normalized = ordinary_stage::normalize_response_punctuation(&text);
+                            if ordinary_stage::parse_output(&input, &normalized).is_none()
+                                || (job.is_reference()
+                                    && ordinary::expanded_job_output(&job, &input, &text).is_err())
+                            {
+                                if let Some(last) = slot.llm_translate_trackers.last_mut() {
+                                    last.has_error = true;
+                                    last.error_message =
+                                        "Source data or formatting markers changed".into();
+                                    last.fallback_to_translate = true;
+                                }
+                                if !fallback_indices.contains(&pos) {
+                                    fallback_indices.push(pos);
+                                }
                                 continue;
                             }
                             batch_outputs.push(Output {
-                                job:job.clone(),input:input.clone(),text,fallback:false,fallback_prompt:None,
-                                tracker_kind,tracker_group,tracker_index,
+                                job: job.clone(),
+                                input: input.clone(),
+                                text,
+                                fallback: false,
+                                fallback_prompt: None,
+                                tracker_kind,
+                                tracker_group,
+                                tracker_index,
                             });
-                            progress.report(1,None).map_err(|e|e.into_python())?;
+                            progress.report(1, None).map_err(|e| e.into_python())?;
                         }
                         let fallback_times = fallback_indices
                             .iter()
@@ -844,8 +997,7 @@ pub fn process(
                             if let Some(fallback_input) = &job.fallback_input {
                                 slot.input = Some(fallback_input.text.clone());
                                 slot.original_placeholders = fallback_input.original_tokens.clone();
-                                slot.placeholders =
-                                    ordinary::tracking_placeholders(fallback_input);
+                                slot.placeholders = ordinary::tracking_placeholders(fallback_input);
                             }
                         }
                         for _ in 0..fallback_times {
@@ -877,7 +1029,10 @@ pub fn process(
                                 &text,
                             );
                             let fallback_token_count = request.paragraph_token_count;
-                            let single = BodyRequest { kind: "llm-single", text: prompt };
+                            let single = BodyRequest {
+                                kind: "llm-single",
+                                text: prompt,
+                            };
                             let pool = Arc::clone(&pool_b);
                             let flag = flag.clone();
                             let p = progress.clone();
@@ -886,38 +1041,74 @@ pub fn process(
                             let input_for_task = request.input;
                             let indices = (tracker_kind, tracker_group, tracker_index);
                             let fallback_calls = Arc::clone(&counters_out.1);
-                            b_tasks.spawn(async move {
+                            tasks.spawn(async move {
                                 let mut request = single;
                                 for repair in [false, true] {
                                     let args = request.args(fallback_token_count, repair)?;
-                                    let id = if repair { format!("{job_id}:repair") } else { job_id.clone() };
-                                    let value = match pool.request(
-                                        "request_body", id, args, None,
-                                        1_048_576 - fallback_token_count as i64, || !flag.is_cancelled(),
-                                    ).await {
+                                    let id = if repair {
+                                        format!("{job_id}:repair")
+                                    } else {
+                                        job_id.clone()
+                                    };
+                                    let value = match pool
+                                        .request(
+                                            "request_body",
+                                            id,
+                                            args,
+                                            None,
+                                            1_048_576 - fallback_token_count as i64,
+                                            || !flag.is_cancelled(),
+                                        )
+                                        .await
+                                    {
                                         Ok(Some(value)) => value,
-                                        Ok(None) => return Ok(PoolBOutcome::Done(None)),
-                                        Err(callbacks::CallbackError::Python(error)) => return Err(error),
-                                        Err(callbacks::CallbackError::Bridge(error)) => return Err(py_error(error)),
+                                        Ok(None) => return Ok(Completed::Done(None)),
+                                        Err(callbacks::CallbackError::Python(error)) => {
+                                            return Err(error);
+                                        }
+                                        Err(callbacks::CallbackError::Bridge(error)) => {
+                                            return Err(py_error(error));
+                                        }
                                     };
                                     let response = request.response(value)?;
                                     if !repair && !response.hit {
                                         fallback_calls.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    let normalized = ordinary_stage::normalize_response_punctuation(&response.raw);
-                                    if ordinary_stage::parse_output(&input_for_task, &normalized).is_some() {
+                                    let normalized = ordinary_stage::normalize_response_punctuation(
+                                        &response.raw,
+                                    );
+                                    if ordinary_stage::parse_output(&input_for_task, &normalized)
+                                        .is_some()
+                                        && (!job_for_task.is_reference()
+                                            || ordinary::expanded_job_output(
+                                                &job_for_task,
+                                                &input_for_task,
+                                                &normalized,
+                                            )
+                                            .is_ok())
+                                    {
                                         p.report(1, None).map_err(|e| e.into_python())?;
                                         let item = Output {
-                                            job: job_for_task, input: input_for_task, text: response.raw.clone(),
-                                            fallback: true, fallback_prompt: Some(response.request.text.clone()),
-                                            tracker_kind: indices.0, tracker_group: indices.1, tracker_index: indices.2,
+                                            job: job_for_task,
+                                            input: input_for_task,
+                                            text: response.raw.clone(),
+                                            fallback: true,
+                                            fallback_prompt: Some(response.request.text.clone()),
+                                            tracker_kind: indices.0,
+                                            tracker_group: indices.1,
+                                            tracker_index: indices.2,
                                         };
-                                        return Ok(PoolBOutcome::Done(Some(RequestOutputs {
-                                            response: Some(response), items: vec![item],
+                                        return Ok(Completed::Done(Some(RequestOutputs {
+                                            response: Some(response),
+                                            items: vec![item],
                                         })));
                                     }
                                     if repair {
-                                        return Err(ordinary::translation_structure_error(job_for_task.page, job_for_task.paragraph));
+                                        p.report(1, None).map_err(|e| e.into_python())?;
+                                        return Ok(Completed::Invalid(
+                                            job_for_task.page,
+                                            job_for_task.paragraph,
+                                        ));
                                     }
                                     request = response.request;
                                 }
@@ -928,50 +1119,34 @@ pub fn process(
                     if !response.hit {
                         counters_out.2.fetch_add(1, Ordering::Relaxed);
                     }
-                    outputs.push(RequestOutputs {
-                        response: fallback_indices.is_empty().then_some(response),
-                        items: batch_outputs,
-                    });
+                    apply_group(
+                        RequestOutputs {
+                            response: fallback_indices.is_empty().then_some(response),
+                            items: batch_outputs,
+                        },
+                        source_doc,
+                        &mut result_tracking,
+                        &mut applied,
+                        drafts.as_ref(),
+                        &translator_service,
+                        &counters_out.0,
+                    )?;
                 }
-                while let Some(joined) = b_tasks.join_next().await {
-                    match joined.map_err(py_error)?? {
-                        PoolBOutcome::Authors(names) => {
-                            *author_result = names;
-                            progress.report(author_count as u64, None).map_err(|e| e.into_python())?;
-                        }
-                        PoolBOutcome::Done(Some(output)) => outputs.push(output),
-                        PoolBOutcome::Done(None) => {}
-                    }
-                }
-                Ok::<_, PyErr>(outputs)
+                Ok::<_, PyErr>(applied)
             });
             match run {
-                Ok(outputs) => {
+                Ok(applied) => {
                     progress.end(None).map_err(ProgressError::into_python)?;
-                    Ok((outputs, result_tracking))
+                    Ok((applied, result_tracking))
                 }
                 Err(error) => {
-                    let report=ProgressError::from(error);let _=progress.end(Some(report.clone()));
+                    let report = ProgressError::from(error);
+                    let _ = progress.end(Some(report.clone()));
                     Err(report.into_python())
                 }
             }
         })?;
 
-    let hallucination_ids = Python::attach(|py| -> PyResult<Vec<u64>> {
-        let mut regex = RegexService {
-            service: translator_for_regex.bind(py).clone(),
-        };
-        [
-            patterns.formula.as_str(),
-            patterns.rich_left.as_str(),
-            patterns.rich_right.as_str(),
-        ]
-        .into_iter()
-        .map(|pattern| regex.compile(pattern, true))
-        .collect()
-    })?;
-
-    let mut applied_by_id: HashMap<(usize, usize), AppliedLlmParagraph> = HashMap::new();
     if let Some(group) = byline.filter(|_| translate_authors) {
         let mut offset = 0;
         for (index, names) in group.rows {
@@ -982,7 +1157,10 @@ pub fn process(
             let slot = &mut result_tracking.page[0].paragraph[index];
             // Rows without safe name spans, or explicitly preserved by the user,
             // never require a translation and retain the ordinary AuthorLine outcome.
-            if names.iter().all(|name| keep_original.contains(&name.source)) {
+            if names
+                .iter()
+                .all(|name| keep_original.contains(&name.source))
+            {
                 continue;
             }
             let row = by_id[&key].input.as_ref().and_then(|input| {
@@ -991,54 +1169,30 @@ pub fn process(
                 Some((input, row))
             });
             let Some((input, row)) = row else {
-                applied_by_id.insert(key, AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText));
+                applied_by_id.insert(
+                    key,
+                    AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText),
+                );
                 continue;
             };
             slot.pdf_unicode = source.unicode().clone();
             slot.input = Some(input.text.clone());
             slot.placeholders = ordinary::tracking_placeholders(input);
-            let mut applied = apply_llm_output(source, input, &row.text, false, None,
-                translator_for_regex.bind(py), &hallucination_ids, slot)?;
+            let mut applied = apply_llm_output(source, input, &row.text, false, None, slot)?;
             if let AppliedLlmParagraph::Translated {
-                outcome: ParagraphTranslationOutcome::Translated { path, .. }, ..
-            } = &mut applied {
-                *path = if row.unresolved { TranslationPath::PartialAuthorNames } else { TranslationPath::AuthorNames };
+                outcome: ParagraphTranslationOutcome::Translated { path, .. },
+                ..
+            } = &mut applied
+            {
+                *path = if row.unresolved {
+                    TranslationPath::PartialAuthorNames
+                } else {
+                    TranslationPath::AuthorNames
+                };
             }
             applied_by_id.insert(key, applied);
         }
     }
-    for group in outputs {
-        let mut accepted = true;
-        for output in group.items {
-            let slot = match output.tracker_kind {
-                stage::GroupKind::Page => {
-                    &mut result_tracking.page[output.tracker_group].paragraph[output.job.paragraph]
-                }
-                stage::GroupKind::CrossPage => {
-                    &mut result_tracking.cross_page[output.tracker_group].paragraph
-                        [output.tracker_index]
-                }
-                stage::GroupKind::CrossColumn => {
-                    &mut result_tracking.cross_column[output.tracker_group].paragraph
-                        [output.tracker_index]
-                }
-            };
-            for (page,paragraph,input,text) in ordinary::expanded_job_output(&output.job,&output.input,&output.text)? {
-                let src_para=&document.pages()[page].paragraphs()[paragraph];
-                let applied=Python::attach(|py| apply_llm_output(src_para,&input,&text,output.fallback,
-                    output.fallback_prompt.clone(),translator_for_regex.bind(py),&hallucination_ids,slot))?;
-                accepted &= matches!(applied, AppliedLlmParagraph::Translated { .. });
-                applied_by_id.insert((page, paragraph), applied);
-            }
-        }
-        if accepted && let Some(response) = group.response {
-            if response.request.kind == "batch" && !response.hit {
-                counters.0.fetch_add(1, Ordering::Relaxed);
-            }
-            response.commit(&translator)?;
-        }
-    }
-
     let sf_pages = std::mem::take(document.pages_mut());
     let mut tr_pages = Vec::with_capacity(sf_pages.len());
     for (page_idx, mut sf_page) in sf_pages.into_iter().enumerate() {
@@ -1053,7 +1207,8 @@ pub fn process(
                 let job = by_id.get(&key);
                 if let Some(reason) = job.and_then(|j| j.preserved.clone()) {
                     let outcome = build_passthrough_outcome(src_para.content(), reason);
-                    let content = ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
+                    let content =
+                        ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
                     out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
                     continue;
                 }
@@ -1067,8 +1222,11 @@ pub fn process(
                     out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
                     continue;
                 }
-                let skip_reason = if let Some(err) = job.and_then(|j| j.missing_font_style.as_ref().or(j.fallback_missing_font_style.as_ref()))
-                {
+                let skip_reason = if let Some(err) = job.and_then(|j| {
+                    j.missing_font_style
+                        .as_ref()
+                        .or(j.fallback_missing_font_style.as_ref())
+                }) {
                     SkipTranslationReason::MissingFontStyle {
                         error: err.key_error_message(),
                     }
@@ -1167,4 +1325,3 @@ pub fn process(
         ),
     ))
 }
-

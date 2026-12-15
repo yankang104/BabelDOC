@@ -164,18 +164,37 @@ def _target_glyph(point, lines):
     return ranked[0][1]
 
 
-def _touches_text(area, lines):
-    """Test actual glyph coverage, pruning nonintersecting physical lines first."""
+def _text_coverage(area, lines):
+    """Find the strongest glyph overlap, stopping once a majority is covered."""
     area_size = area.get_area()
+    strongest = 0.0
     for line_box, chars in lines:
         if not area.intersects(line_box):
             continue
         for char in chars:
             w = min(area.x1, char.x1) - max(area.x0, char.x0)
             h = min(area.y1, char.y1) - max(area.y0, char.y0)
-            if w > 0 and h > 0 and w * h > min(area_size, char.get_area()) * 0.15:
-                return True
-    return False
+            if w > 0 and h > 0:
+                strongest = max(strongest, w * h / min(area_size, char.get_area()))
+                if strongest >= 0.5:
+                    return strongest
+    return strongest
+
+
+def _graphic_boxes(page):
+    rotation = page.rotation
+    try:
+        if rotation:
+            page.set_rotation(0)
+        to_pdf = ~page.transformation_matrix
+        return [
+            pdf.Rect(bounds) * to_pdf
+            for kind, bounds in page.get_bboxlog()
+            if kind in ("fill-path", "fill-image")
+        ]
+    finally:
+        if rotation:
+            page.set_rotation(rotation)
 
 
 def _hotspots(boxes, centers=()):
@@ -265,8 +284,20 @@ class PdfLinks:
                     for char in chars[1:]:
                         bounds.include_rect(char)
                     bounded_lines.append((bounds, chars))
+                graphics = None
                 for link in state.links.get(number, {}).values():
-                    link.has_text = _touches_text(link.area, bounded_lines)
+                    coverage = _text_coverage(link.area, bounded_lines)
+                    link.has_text = coverage > 0.15
+                    # A badge beside an author can graze the last letter. Only
+                    # scan the display list for ambiguous overlaps, once per page.
+                    if link.has_text and coverage < 0.5:
+                        if graphics is None:
+                            graphics = _graphic_boxes(doc[number])
+                        center = (link.area.tl + link.area.br) / 2
+                        # Publishers can round the border just inside the artwork.
+                        bounds = link.area + (-0.5, -0.5, 0.5, 0.5)
+                        if any(center in box and box in bounds for box in graphics):
+                            link.has_text = False
                 for dest in sorted(
                     destinations.get(number, ()), key=lambda d: (d.point, d.zoom)
                 ):

@@ -864,6 +864,21 @@ pub enum UnicodePart<'a, C: CharacterLike> {
     Text(&'a str),
 }
 
+/// Only used at a physical line break. Keep in-line hyphens, minus signs and identifiers.
+pub fn split_word_at_line_end(left: &str, mark: &str, right: &str) -> bool {
+    matches!(mark, "-" | "\u{ad}")
+        && left.ends_with(|c: char| c.is_ascii_lowercase())
+        && right.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+#[test]
+fn only_join_lowercase_hyphenated_line_ends() {
+    assert!(split_word_at_line_end("bench", "-", "marking"));
+    assert!(!split_word_at_line_end("T", "-", "cell"));
+    assert!(!split_word_at_line_end("10", "-", "20"));
+    assert!(!split_word_at_line_end("x", "−", "y"));
+}
+
 pub fn get_char_unicode_string<C: CharacterLike>(
     parts: &[UnicodePart<'_, C>],
 ) -> Result<String, LayoutHelperError> {
@@ -915,7 +930,12 @@ pub fn get_char_unicode_string<C: CharacterLike>(
                 .char_bounding_box()
                 .ok_or(LayoutHelperError::MissingCoordinate("character.box"))?;
             let distance = next_box.x - current_box.x2;
-            if distance >= median || Layout::is_newline(Some(*character), *next) {
+            let newline = Layout::is_newline(Some(*character), *next);
+            if newline && pieces.len() >= 2 && split_word_at_line_end(
+                &pieces[pieces.len() - 2], text_str, next.char_unicode_cow().as_deref().unwrap_or_default(),
+            ) {
+                pieces.pop();
+            } else if distance >= median || newline {
                 pieces.push(" ".to_owned());
             }
         }
