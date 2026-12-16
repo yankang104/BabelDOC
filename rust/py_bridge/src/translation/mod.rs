@@ -44,6 +44,20 @@ impl BodyResponse {
     }
 }
 
+#[pyfunction(signature = (lines, label_ends=None, continuations=None))]
+fn resolve_cross_references(
+    lines: Vec<String>,
+    label_ends: Option<std::collections::HashMap<usize, usize>>,
+    continuations: Option<std::collections::HashSet<usize>>,
+) -> Vec<(usize, usize, usize, usize, usize)> {
+    babeldoc_pipeline_stages::translation::cross_references::resolve_with_layout(
+        &lines, &label_ends.unwrap_or_default(), &continuations.unwrap_or_default(),
+    )
+        .into_iter()
+        .map(|r| (r.line, r.source.start, r.source.end, r.target_line, r.target_start))
+        .collect()
+}
+
 #[pyfunction]
 fn translation_count_tokens(text: &str) -> usize {
     token_count::count_tokens(text)
@@ -111,6 +125,7 @@ fn as_tuple(glossary: Glossary) -> (String, Vec<(String, String, Option<String>)
 }
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(resolve_cross_references, module)?)?;
     module.add_function(wrap_pyfunction!(translation_count_tokens, module)?)?;
     module.add_function(wrap_pyfunction!(translation_glossary_entries, module)?)?;
     module.add_function(wrap_pyfunction!(translation_glossary_matches, module)?)?;

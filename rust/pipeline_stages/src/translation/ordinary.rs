@@ -175,19 +175,106 @@ pub enum ParsedPart {
 
 // The source glyph protector keeps compound units such as nm/RIU together.
 pub(crate) fn measurement_unit_pattern() -> String {
-    let symbol = r"(?:[fpnµμumckMGT]?Ω|(?:[fpnµμumckMGT]?(?:mol|Hz|Pa|eV|[smWVAFgJKBL])|dB[mW]?|rad|rpm|ppm|RIU)(?-u:\b))(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^[+−-]?\d+)?";
+    let symbol = r"(?:[fpnµμumckMGT]?Ω|(?:[fpnµμumckMGT]?(?:mol|Hz|Pa|eV|bit|b/s|[smWVAFgJKBL])|dB[mW]?|rad|rpm|ppm|RIU)(?-u:\b))(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^[+−-]?\d+)?";
     format!(r"(?:mol\.?\s*%|[%％‰]|°\s*[CF]?|{symbol})(?:\s*/\s*{symbol})*")
+}
+
+/// Numeric formula placeholders whose source value should be shown to the LLM.
+pub fn measurement_placeholder_values(input: &TranslateInput) -> Vec<(String, String)> {
+    input
+        .placeholders
+        .iter()
+        .filter_map(|placeholder| match placeholder {
+            InputPlaceholder::Formula(formula) if is_measurement_source(&formula.source_chars) => {
+                Some((formula.token.clone(), formula.source_chars.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn is_measurement_source(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.chars().any(char::is_numeric) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ["fig.", "eq.", "table", "ref.", "sec."]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return false;
+    }
+    trimmed.chars().any(char::is_numeric)
+}
+
+fn normalize_measurement(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| match ch {
+            '−' => '-',
+            '％' => '%',
+            '０'..='９' => char::from_u32(ch as u32 - '０' as u32 + '0' as u32).unwrap(),
+            _ => ch,
+        })
+        .collect()
+}
+
+fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
+    if !input.placeholders.iter().any(|p| matches!(p,
+        InputPlaceholder::Formula(f) if is_measurement_source(&f.source_chars))) {
+        return true;
+    }
+    // parse_output binds each marker to its immutable source glyphs. Compare
+    // only literal numbers outside those markers on both sides. Re-parsing
+    // their contents as prose miscounts Fig. 7., [12] and stacked indices.
+    let literal_values = |text: &str| {
+        let mut prose = text.to_owned();
+        for placeholder in &input.placeholders {
+            match placeholder {
+                InputPlaceholder::Formula(formula) => {
+                    prose = prose.replacen(&formula.token, " ", 1);
+                }
+                InputPlaceholder::Rich(rich) => {
+                    prose = prose.replace(&rich.left, "").replace(&rich.right, "");
+                }
+            }
+        }
+        static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let unit = measurement_unit_pattern();
+            let number = r"[+−-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:\s*[×x]\s*10\s*\^?\s*[+−-]?\d+)?";
+            regex::Regex::new(&format!(r"{number}(?:\s*{unit})?")).expect("measurement pattern is valid")
+        });
+        static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").expect("tag and citation pattern is valid")
+        });
+        let without_tags = TAGS.replace_all(&prose, " ");
+        let mut values = QUANTITY.find_iter(&without_tags)
+            .map(|found| normalize_measurement(found.as_str()))
+            .collect::<Vec<_>>();
+        values.sort();
+        values
+    };
+    literal_values(&input.text) == literal_values(output)
 }
 
 /// Resolve the positions of local objects in translated reading order.
 pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
+    if output.trim().is_empty() || !preserves_measurement_values(input, output) {
+        return None;
+    }
     let mut markers = Vec::with_capacity(input.placeholders.len());
+    let mut token_offsets = std::collections::HashMap::<&str, usize>::new();
     for placeholder in &input.placeholders {
         let token = match placeholder {
             InputPlaceholder::Formula(f) => &f.token,
             InputPlaceholder::Rich(r) => &r.left,
         };
-        markers.push((output.find(token)?, token.len(), placeholder));
+        let from = token_offsets.entry(token).or_default();
+        let start = *from + output.get(*from..)?.find(token)?;
+        *from = start + token.len();
+        markers.push((start, token.len(), placeholder));
     }
     markers.sort_unstable_by_key(|&(start, _, _)| start);
     let mut parts = Vec::new();
@@ -250,7 +337,7 @@ pub fn glossary_block(text: &str, glossaries: &[super::glossary::Glossary]) -> S
 }
 
 pub fn role_block(custom: Option<&str>, language: &str) -> String {
-    if let Some(custom) = custom.filter(|prompt| !prompt.is_empty()) {
+    if let Some(custom) = custom.filter(|prompt| !prompt.trim().is_empty()) {
         let mut role = custom.trim().to_owned();
         if !role.contains("Follow all rules strictly.") {
             if !role.ends_with('\n') {
@@ -261,7 +348,7 @@ pub fn role_block(custom: Option<&str>, language: &str) -> String {
         role
     } else {
         format!(
-            "You are a professional {language} native translator who needs to fluently translate text into {language}.\n\nFollow all rules strictly."
+            "Use natural {language} phrasing and academic style for scholarly text. Choose terms by field and context. Preserve logical relationships, negation and degrees of certainty."
         )
     }
 }

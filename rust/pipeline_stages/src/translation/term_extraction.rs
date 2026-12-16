@@ -21,22 +21,16 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 5. Extract each term once. Keep order of first appearance.
 
 ### Translation Rules
-1. Translate each term into {target_language}.
-2. If in the reference glossary, use its translation exactly.
-3. Keep proper names in original language unless a well-known translation exists.
-4. Ensure consistent translations.
+1. Use exact reference glossary translations when available.
+2. Translate technical terms in full, including keywords and index terms. For terms named after people, use the conventional {target_language} translation or transliteration of the surname.
+3. Preserve author names in bylines and references. Keep standard acronyms unchanged.
+4. Keep other proper names unchanged unless an established translation exists.
+5. Resolve ambiguity by field and context. Translate each concept consistently.
 
 {reference_glossary_section}
 
 ### Output Format
-- Return ONLY a valid JSON array.
-- Each element: {{"src": "...", "tgt": "..."}}.
-- No comments, no backticks, no extra text.
-- If no terms: [].
-
-### Example
-For terms “LLM”, “GPT”:
-{example_output}
+Return only a JSON array of objects like {{"src": "source term", "tgt": "translated term"}}. Return [] if there are no terms.
 
 Input Text:
 ```
@@ -232,10 +226,6 @@ fn make_batch(
     let values = std::collections::HashMap::from([
         ("target_language", lang_out),
         ("reference_glossary_section", reference.as_str()),
-        (
-            "example_output",
-            "[\n  {\"src\": \"LLM\", \"tgt\": \"大语言模型\"},\n  {\"src\": \"GPT\", \"tgt\": \"GPT\"}\n]",
-        ),
         ("text_to_process", text.as_str()),
     ]);
     let prompt = format_named_template(LLM_PROMPT_TEMPLATE, &values)

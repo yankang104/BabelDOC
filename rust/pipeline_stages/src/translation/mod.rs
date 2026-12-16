@@ -1,4 +1,5 @@
 pub mod author_names;
+pub mod cross_references;
 pub mod glossary;
 pub mod llm_only;
 pub mod ordinary;

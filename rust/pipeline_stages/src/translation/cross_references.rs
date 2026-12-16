@@ -1,0 +1,442 @@
+//! Resolve visible cross-references before translation, independently of PDF geometry.
+use regex::Regex;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::LazyLock,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Label {
+    Figure(u32),
+    Table(u32),
+    Equation(u32),
+    Citation(u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CrossReference {
+    pub line: usize,
+    pub source: Range<usize>,
+    pub target_line: usize,
+    pub target_start: usize,
+}
+
+fn table_number(number: &str) -> Option<u32> {
+    if let Ok(n) = number.parse() {
+        return Some(n);
+    }
+    // Restrict to canonical Roman numerals so that words such as 'mix' aren't labels.
+    static ROMAN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$").unwrap()
+    });
+    if number.is_empty() || !ROMAN.is_match(number) {
+        return None;
+    }
+    let (mut total, mut last) = (0, 0);
+    for ch in number.bytes().rev() {
+        let n = match ch {
+            b'I' => 1,
+            b'V' => 5,
+            b'X' => 10,
+            b'L' => 50,
+            b'C' => 100,
+            b'D' => 500,
+            b'M' => 1000,
+            _ => return None,
+        };
+        if n < last {
+            total -= n
+        } else {
+            total += n
+        }
+        last = n;
+    }
+    Some(total)
+}
+
+/// A label is safe to infer only if there is a unique destination. In
+/// particular, different chapters can each have their own Figure 1.
+#[derive(Default)]
+struct Targets(HashMap<Label, Option<(usize, usize)>>);
+
+impl Targets {
+    fn record(&mut self, label: Label, location: (usize, usize)) {
+        self.0
+            .entry(label)
+            .and_modify(|value| {
+                if *value != Some(location) {
+                    *value = None;
+                }
+            })
+            .or_insert(Some(location));
+    }
+}
+
+/// Text-only callers have no evidence of line wrapping or label style.
+pub fn resolve(lines: &[String]) -> Vec<CrossReference> {
+    resolve_with_layout(lines, &HashMap::new(), &HashSet::new())
+}
+
+/// A wrapped reference is anchored on the printed number, without covering
+/// the unrelated text between the end of one line and the start of the next.
+fn wrapped_object(previous: &str, text: &str) -> Option<(Range<usize>, Label)> {
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:(\bfig(?:ure)?\.?|图)|\btable|表)\s*$").unwrap());
+    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([0-9]+|[IVXLCDM]+)").unwrap());
+    let prefix = PREFIX.captures(previous)?;
+    if previous[..prefix.get(0)?.start()].trim().is_empty() {
+        return None;
+    }
+    let id = ID.captures(text)?.get(1)?;
+    let tail = &text[id.end()..];
+    if tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || tail
+            .strip_prefix('.')
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let label = if prefix.get(1).is_some() {
+        Label::Figure(id.as_str().parse().ok()?)
+    } else {
+        Label::Table(table_number(id.as_str())?)
+    };
+    Some((id.range(), label))
+}
+
+/// Offsets are Unicode scalar indices, matching Python's string and glyph slices.
+/// Layout evidence for a larger leading label and adjacent lines is optional.
+pub fn resolve_with_layout(
+    lines: &[String],
+    label_ends: &HashMap<usize, usize>,
+    continuations: &HashSet<usize>,
+) -> Vec<CrossReference> {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^\s*(?:(?:section\s+)?[0-9]+(?:\.[0-9]+)*[.)]?\s+)?",
+            r"(?:references(?: and (?:notes|links)| cited)?|bibliography|reference list|",
+            r"works cited|literature cited|cited literature|further reading|参考文献)\s*[.:：]?\s*$"
+        ))
+        .unwrap()
+    });
+    static AFTER_LIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)^\s*(?:appendix(?:\s+[a-z0-9]+(?:[.: ]+.*)?)?|appendices|supplementary (?:material|information)|",
+        r"acknowledge?ments?|author contributions|funding|data availability|附录(?:\s*[a-z0-9]+)?)\s*[:：]?\s*$"
+    )).unwrap()
+    });
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^\s*(?:\[\s*([0-9]{1,4})\s*\]|\(\s*([0-9]{1,4})\s*\)|([0-9]{1,4})[.)](?:\s|$))",
+        )
+        .unwrap()
+    });
+    static OBJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)(?:\bfig(?:ure)?s?\.?\s*([0-9]+)(?:[a-z]\b|\([a-z]\)|\b)|",
+        r"\btables?\.?\s*([0-9]+|(?-i:[IVXLCDM]+))\b|图\s*([0-9]+)|表\s*([0-9]+|(?-i:[IVXLCDM]+)))"
+    )).unwrap()
+    });
+    static CONTINUED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*[(:：.（]?\s*(?:cont\.?|continued\.?|续)\s*[)）.]?\s*$").unwrap()
+    });
+    static EQUATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\beq(?:uation)?s?\.?\s*|(?:公式|式)\s*)?[(（]\s*([0-9]{1,3})\s*[)）]")
+            .unwrap()
+    });
+    static EQ_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\b(?:see|in|from|using|by|eq(?:uation)?s?\.?)|见|由)\s*$").unwrap()
+    });
+    static EQ_LIST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\s*(?:,|and|or|to|[–—-]|、|和|至)\s*$").unwrap());
+    static CITATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[\s*[0-9]{1,4}(?:\s*[,;–—-]\s*[0-9]{1,4})*\s*\]").unwrap());
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+").unwrap());
+
+    let mut targets = Targets::default();
+    let mut mentions = Vec::new();
+    let mut bibliography = false;
+    for (line, text) in lines.iter().enumerate() {
+        if HEADING.is_match(text) {
+            bibliography = true;
+            continue;
+        }
+        if bibliography && AFTER_LIST.is_match(text) {
+            bibliography = false;
+            continue;
+        }
+        let first = text.len() - text.trim_start().len();
+        let location = (line, text[..first].chars().count());
+        if !bibliography
+            && line > 0
+            && continuations.contains(&line)
+            && let Some((range, label)) = wrapped_object(&lines[line - 1], text)
+        {
+            mentions.push((line, range, label));
+        }
+        // A floating caption can occur after the bibliography in PDF stream order.
+        for caps in OBJECT.captures_iter(text) {
+            let m = caps.get(0).unwrap();
+            let label = if let Some(n) = caps.get(1).or_else(|| caps.get(3)) {
+                n.as_str().parse().ok().map(Label::Figure)
+            } else {
+                caps.get(2)
+                    .or_else(|| caps.get(4))
+                    .and_then(|n| table_number(n.as_str()))
+                    .map(Label::Table)
+            };
+            let Some(label) = label else { continue };
+            let tail = &text[m.end()..];
+            // A section-qualified number must never fall back to its first component.
+            if tail
+                .strip_prefix('.')
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            let caption = m.start() == first
+                && !m.as_str().ends_with(')')
+                && (tail.trim().is_empty()
+                    || label_ends.get(&line) == Some(&text[..m.end()].chars().count())
+                    || tail.starts_with(['\u{2002}', '\u{2003}', '\t', ':', '：'])
+                    || tail
+                        .strip_prefix('.')
+                        .is_some_and(|s| s.starts_with(char::is_whitespace)));
+            if caption {
+                if !CONTINUED.is_match(tail) {
+                    targets.record(label, location);
+                }
+            } else if !bibliography && !(m.start() == first && CONTINUED.is_match(tail)) {
+                mentions.push((line, m.range(), label));
+            }
+        }
+        if bibliography {
+            if let Some(caps) = ENTRY.captures(text) {
+                let n = caps.iter().skip(1).flatten().next().unwrap();
+                targets.record(Label::Citation(n.as_str().parse().unwrap()), location);
+            }
+            continue;
+        }
+        let mut last_equation = None;
+        for caps in EQUATION.captures_iter(text) {
+            let m = caps.get(0).unwrap();
+            let label = Label::Equation(caps[2].parse().unwrap());
+            let prefix = &text[..m.start()];
+            if caps.get(1).is_none() && text.trim() == m.as_str() {
+                targets.record(label, location);
+            } else if caps.get(1).is_some()
+                || EQ_CONTEXT.is_match(prefix)
+                || last_equation.is_some_and(|end| EQ_LIST.is_match(&prefix[end..]))
+                || (prefix.trim().is_empty()
+                    && line > 0
+                    && continuations.contains(&line)
+                    && EQ_CONTEXT.is_match(&lines[line - 1]))
+            {
+                mentions.push((line, m.range(), label));
+                last_equation = Some(m.end());
+            }
+        }
+        for group in CITATION.find_iter(text) {
+            let numbers: Vec<_> = NUMBER.find_iter(group.as_str()).collect();
+            for n in &numbers {
+                let range = if numbers.len() == 1 {
+                    group.range()
+                } else {
+                    group.start() + n.start()..group.start() + n.end()
+                };
+                mentions.push((line, range, Label::Citation(n.as_str().parse().unwrap())));
+            }
+        }
+    }
+    mentions
+        .into_iter()
+        .filter_map(|(line, range, label)| {
+            let &(target_line, target_start) = targets.0.get(&label)?.as_ref()?;
+            if line == target_line {
+                return None;
+            }
+            let text = &lines[line];
+            let start = text[..range.start].chars().count();
+            Some(CrossReference {
+                line,
+                source: start..start + text[range].chars().count(),
+                target_line,
+                target_start,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_number_and_tight_caption_require_layout_evidence() {
+        let lines = [
+            "统计结果见表 ",
+            "XIV 的结果。",
+            "表 XIV潮汐特征",
+            "另见表 XIV。",
+            "参见表",
+            "XIV.3",
+            "参见表",
+            "XIVth",
+            "见 Fig.",
+            "5 shows tides.",
+            "Fig. 5. Tides",
+        ]
+        .map(String::from);
+        assert!(resolve(&lines).is_empty());
+        let links = resolve_with_layout(&lines, &[(2, 5)].into(), &[1, 5, 7, 9].into());
+        let ranges: Vec<_> = links
+            .iter()
+            .map(|l| (l.line, l.source.clone(), l.target_line))
+            .collect();
+        assert_eq!(ranges, [(1, 0..3, 2), (3, 2..7, 2), (9, 0..1, 10)]);
+    }
+
+    #[test]
+    fn resolves_repeated_mentions_independently_and_skips_captions() {
+        let lines = [
+            "见 Fig. 1, Fig. 1, Table.V, Eq. (2), [1, 2–4].",
+            "Figure 1 (a) presents data.",
+            "Figure 1. Cont.",
+            "Fig. 1\u{2002} Diagram",
+            "TABLE V",
+            "(2)",
+            "References",
+            "1.",
+            "2. Next",
+            "[4] Paper",
+        ]
+        .map(String::from);
+        let links = resolve(&lines);
+        let labels: Vec<_> = links
+            .iter()
+            .map(|l| {
+                (
+                    lines[l.line]
+                        .chars()
+                        .skip(l.source.start)
+                        .take(l.source.len())
+                        .collect::<String>(),
+                    l.target_line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Fig. 1", 3),
+                ("Fig. 1", 3),
+                ("Table.V", 4),
+                ("Eq. (2)", 5),
+                ("1", 7),
+                ("2", 8),
+                ("4", 9),
+                ("Figure 1", 3)
+            ]
+            .map(|(s, i)| (s.to_string(), i))
+        );
+        assert_ne!(links[0].source, links[1].source);
+    }
+
+    #[test]
+    fn translated_labels_can_be_relinked_without_english_word_boundaries() {
+        let lines = [
+            "结果如图2所示，见表 II 和式（7）及[1]。",
+            "图 2. 光纤",
+            "表 II：参数",
+            "(7)",
+            "参考文献",
+            "[1] 论文",
+        ]
+        .map(String::from);
+        assert_eq!(
+            resolve(&lines)
+                .iter()
+                .map(|l| l.target_line)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 5]
+        );
+    }
+
+    #[test]
+    fn skips_unknown_numbers_and_resolves_across_notations() {
+        let lines = [
+            "See Table 4 and Eq. (12) and [9].",
+            "Table IV",
+            "(12)",
+            "References",
+            "[19] Title",
+        ]
+        .map(String::from);
+        assert_eq!(
+            resolve(&lines)
+                .iter()
+                .map(|l| l.target_line)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn duplicate_destinations_and_partial_identifiers_are_never_guessed() {
+        let lines = [
+            "See Fig. 8, Table 9, Eq. (4) and [3].",
+            "Fig. 8. North",
+            "Fig. 8. South",
+            "Table IX",
+            "Table 9: Other",
+            "(4)",
+            "(4)",
+            "Works cited",
+            "[3] A",
+            "[3] B",
+            "Appendix B",
+            "Fig. 2. Sample",
+            "See Fig. 2.4.",
+        ]
+        .map(String::from);
+        assert!(resolve(&lines).is_empty());
+    }
+
+    #[test]
+    fn ordinary_numbers_and_caption_like_prose_are_not_targets() {
+        let lines = [
+            "A sample (4), Trial 8(4), (4) items. See Fig. 3 and Table 7.",
+            "Figure 3 presents estimates.",
+            "表7对应另一区域。",
+            "(4)",
+            "Fig. 3.",
+            "1. A numbered step",
+            "No reference list [1].",
+        ]
+        .map(String::from);
+        assert!(resolve(&lines).is_empty());
+    }
+
+    #[test]
+    fn numbered_headings_lists_and_appendices_are_scoped() {
+        let lines = [
+            "Equations (3) and (8), see [6].",
+            "(3)",
+            "(8)",
+            "5. Bibliography",
+            "(6) Author",
+            "Appendix A",
+            "6. Another list",
+            "See [6].",
+        ]
+        .map(String::from);
+        assert_eq!(
+            resolve(&lines)
+                .iter()
+                .map(|r| r.target_line)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 4]
+        );
+    }
+}

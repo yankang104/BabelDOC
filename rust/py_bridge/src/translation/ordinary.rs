@@ -643,7 +643,11 @@ pub(crate) fn build_translated_paragraph_content(
                 };
                 if !matches_source {
                     TranslationParagraphContent::TranslatedText {
-                        value: TranslationStyledUnicodeText::new(rich.characters().first().and_then(|ch|*ch.link_anchor_id()).filter(|id|*id>0), Some(*rich.style()), value),
+                        value: TranslationStyledUnicodeText::new(
+                            rich.characters().iter().find_map(|ch| ch.link_anchor_id().filter(|id| *id > 0)),
+                            Some(*rich.style()),
+                            value,
+                        ),
                     }
                 } else {
                     let chars = rich.characters().iter().cloned().map(sf_char_to_tr_char).collect();
@@ -1375,7 +1379,14 @@ pub(crate) fn collect(
             if let Some(text) = unicode.clone() {
                 // Avoid constructing hundreds of Python regex placeholders for a protected
                 // bibliography column, even if the layout detector called it plain text.
-                let protected_source = !(translate_references && llm_only::reference_layout(label.as_deref()))
+                // Translate only individually identified entries. An unsegmented
+                // column cannot be safely reflowed as one bibliography item.
+                let translatable_reference = translate_references && (
+                    reference_entry_label(label.as_deref()).is_some()
+                    || text.trim().eq_ignore_ascii_case("references")
+                    || text.trim().eq_ignore_ascii_case("bibliography")
+                );
+                let protected_source = !translatable_reference
                     && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text));
                 let (input, fallback_input, fallback_missing_font_style) = if protected_source {
                     (None, None, None)

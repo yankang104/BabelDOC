@@ -879,6 +879,20 @@ fn only_join_lowercase_hyphenated_line_ends() {
     assert!(!split_word_at_line_end("x", "−", "y"));
 }
 
+/// A sunken initial spans the baseline below the first word. Keep its original
+/// glyph for source replay, but ignore the decorative gap when reading the word.
+pub(crate) fn drop_cap_pair<C: CharacterLike>(initial: &C, next: &C) -> bool {
+    let (Some(a), Some(b)) = (initial.char_bounding_box(), next.char_bounding_box()) else {
+        return false;
+    };
+    let em = b.y2 - b.y;
+    em > 0.0 && a.y2 - a.y >= 1.65 * em && b.y - a.y >= 0.55 * em
+        && (-0.2 * em..=0.45 * em).contains(&(b.x - a.x2))
+        && initial.char_visual_bbox().is_some_and(|v| v.y2 > b.y + 0.25 * em)
+        && initial.char_unicode_cow().is_some_and(|s| s.chars().count() == 1 && s.starts_with(char::is_uppercase))
+        && next.char_unicode_cow().is_some_and(|s| s.starts_with(char::is_alphabetic))
+}
+
 pub fn get_char_unicode_string<C: CharacterLike>(
     parts: &[UnicodePart<'_, C>],
 ) -> Result<String, LayoutHelperError> {
@@ -935,7 +949,7 @@ pub fn get_char_unicode_string<C: CharacterLike>(
                 &pieces[pieces.len() - 2], text_str, next.char_unicode_cow().as_deref().unwrap_or_default(),
             ) {
                 pieces.pop();
-            } else if distance >= median || newline {
+            } else if (distance >= median || newline) && !(index == 0 && drop_cap_pair(*character, *next)) {
                 pieces.push(" ".to_owned());
             }
         }

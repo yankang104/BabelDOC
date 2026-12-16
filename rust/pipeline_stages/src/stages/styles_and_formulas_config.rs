@@ -13,6 +13,8 @@ use std::sync::Arc;
 /// nothing.
 #[derive(Clone)]
 pub struct StylesAndFormulasConfig {
+    /// Original URI per annotation, for matching text across physical line breaks.
+    pub link_uris: BTreeMap<i64, String>,
     pub formula_matcher: Option<Arc<dyn crate::shared::formula_helper::FormulaPatternMatcher>>,
     pub font_mapper: Arc<dyn FontCoverage + Send + Sync>,
     pub character_pattern_hits: Option<BTreeMap<String, bool>>,
@@ -32,6 +34,7 @@ impl<T: FontCoverage + ?Sized> FontCoverage for Arc<T> {
 impl StylesAndFormulasConfig {
     pub fn new(font_mapper: FontMapper) -> Self {
         Self {
+            link_uris: BTreeMap::new(),
             font_mapper: Arc::new(font_mapper),
             formula_matcher: None,
             character_pattern_hits: None,

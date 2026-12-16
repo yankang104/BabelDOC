@@ -193,6 +193,11 @@ pub fn styles_and_formulas(
         .transpose()?;
     let matcher = crate::formula_patterns::PythonFormulaMatcher::from_config(config_fields);
     let cfg = StylesAndFormulasConfig {
+        link_uris: field(config, "link_uris")
+            .map(serde::Deserialize::deserialize)
+            .transpose()
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+            .unwrap_or_default(),
         formula_matcher: Some(matcher.clone()),
         font_mapper: mapper.mapper.clone(),
         character_pattern_hits,

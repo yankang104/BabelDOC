@@ -250,17 +250,43 @@ fn order_horizontal_line(mut cs: Vec<ParagraphFinderCharacter>) -> Vec<Paragraph
         text.chars().any(|c| matches!(c, '\u{0590}'..='\u{08ff}' | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}'))
     })) { return cs; }
     cs.sort_by(|a,b| a.bounding_box().x.total_cmp(&b.bounding_box().x));
+    // Some producers paint a blank at a text anchor on top of the first
+    // letter. It has no horizontal extent between letters, but sorting can
+    // move it inside a word and its font can trigger a false superscript.
+    cs.dedup_by(|ch, previous| {
+        if ch.char_unicode_cow().as_deref() != Some(" ")
+            || !previous.char_unicode_cow().is_some_and(|s| s.ends_with(char::is_alphanumeric))
+            || (ch.link_anchor_id().is_some() && ch.link_anchor_id() != previous.link_anchor_id())
+        { return false; }
+        let a = previous.bounding_box();
+        let b = ch.bounding_box();
+        let width = b.x2 - b.x;
+        width > 0. && b.x - a.x <= 0.1 * width && b.x2 <= a.x2 + 0.1 * width
+            && (a.y2.min(b.y2) - a.y.max(b.y)) >= 0.75 * (a.y2 - a.y).min(b.y2 - b.y)
+    });
     cs
 }
-fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool) -> Vec<Vec<ParagraphFinderCharacter>> {
+fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool, bibliography: bool) -> Vec<Vec<ParagraphFinderCharacter>> {
     if cs.iter().any(|ch| *ch.vertical()) { return vec![cs]; }
-    let mut letters = cs.iter().filter(|ch| ch.char_unicode_cow().is_some_and(|s| !s.is_empty() && s.chars().all(char::is_alphabetic)))
+    // Bibliography continuations can consist almost entirely of volume/page numbers.
+    let mut letters = cs.iter().filter(|ch| ch.char_unicode_cow().is_some_and(|s| !s.is_empty()
+        && s.chars().all(|c| c.is_alphabetic() || (bibliography && c.is_ascii_digit()))))
         .filter_map(|ch| Some((ch.bounding_box().y, styles.get(*ch.style()).font_size?))).collect::<Vec<_>>();
     letters.sort_by(|a,b| b.0.total_cmp(&a.0));
     let mut bands=Vec::<(f64,f64,usize)>::new();
+    // Use a representative size. One oversized initial can share the second
+    // baseline and would otherwise make the first two lines inseparable.
+    let mut sizes = Vec::new();
     for (y,size) in letters {
-        if let Some(band)=bands.last_mut().filter(|band| band.0-y<=0.25) {band.1=band.1.max(size);band.2+=1;}
+        if let Some(band)=bands.last_mut().filter(|band| band.0-y<=0.25) {band.2+=1;}
         else {bands.push((y,size,1));}
+        sizes.push(size);
+    }
+    let mut remaining = sizes.as_mut_slice();
+    for (_, size, count) in &mut bands {
+        let (row, rest) = remaining.split_at_mut(*count);
+        *size = *row.select_nth_unstable_by(*count / 2, f64::total_cmp).1;
+        remaining = rest;
     }
     bands.retain(|band|band.2>=4);bands.sort_by_key(|band|std::cmp::Reverse(band.2));
     let mut baselines=Vec::<(f64,f64)>::new();
@@ -410,9 +436,10 @@ impl WorkingParagraph {
             lists[slot].push(ch);
         }
         let mut existing = std::mem::take(&mut self.lines);
+        let bibliography = lh::reference_entry_label(Some(&self.raw_layout_label)).is_some();
         for cs in lists {
             if !cs.is_empty() {
-                for row in split_overlapping_lines(cs, styles) {
+                for row in split_overlapping_lines(cs, styles, bibliography) {
                     let ordered=order_horizontal_line(row);
                     let b=union_boxes(&ordered.iter().map(char_visual).collect::<Result<Vec<_>,_>>()?)?;
                     self.lines.push(ParagraphFinderLine::new(b,ordered));
@@ -420,6 +447,18 @@ impl WorkingParagraph {
             }
         }
         self.lines.append(&mut existing);
+        if is_body_layout_label(&self.raw_layout_label)
+            && let [first, second, ..] = self.lines.as_mut_slice()
+            && let (Some(head), [initial, continuation, ..]) = (first.characters().first(), second.characters().as_slice())
+            && !*initial.vertical() && lh::drop_cap_pair(initial, head)
+            && (head.bounding_box().x - continuation.bounding_box().x).abs() < 0.4 * (head.bounding_box().y2 - head.bounding_box().y)
+        {
+            let initial = second.characters_mut().remove(0);
+            first.characters_mut().insert(0, initial);
+            for line in [first, second] {
+                line.set_bounding_box(union_boxes(&line.characters().iter().map(char_visual).collect::<Result<Vec<_>, _>>()?)?);
+            }
+        }
         self.update(false)
     }
 
@@ -625,7 +664,8 @@ pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), Stag
                 // Fractional glyph advances can make two identical word spaces
                 // differ by hundredths of a point. Keep both sides of "0.37 mm and"
                 // separate without admitting the sub-point gaps inside words.
-                if (d > 1. && d + 0.05 >= med) || Layout::is_newline(Some(ch), next) {
+                if ((d > 1. && d + 0.05 >= med) || Layout::is_newline(Some(ch), next))
+                    && !(i == 0 && lh::drop_cap_pair(ch, next)) {
                     let x = bb.x2;
                     out.push(dummy(
                         ch,
@@ -1352,6 +1392,30 @@ fn fix_overlap(
 #[cfg(test)]
 mod masthead_tests {
     use super::*;
+
+    #[test]
+    fn anchor_space_painted_over_ink_does_not_split_words_or_remove_real_gaps() {
+        let mut chars = row_at("Coastal wind", "", 20., 35., 4.).characters().clone();
+        let overlay = row_at(" ", "", 20., 35., 3.).characters()[0].clone();
+        chars.push(overlay);
+        assert_eq!(text_chars(&order_horizontal_line(chars)), "Coastal wind");
+    }
+
+    #[test]
+    fn decorative_initial_requires_a_sunken_baseline_and_a_close_letter() {
+        let head = row_at("D", "", 12., 10., 12.).characters()[0].clone();
+        let mut head = head;
+        head.set_bounding_box(BoundingBox { x: 10., x2: 22., y: 0., y2: 20. });
+        let following = |x, y, letter: &str| {
+            let mut ch = row_at(letter, "", y, x, 5.).characters()[0].clone();
+            ch.set_bounding_box(BoundingBox { x, x2: x + 5., y, y2: y + 8. });
+            ch
+        };
+        assert!(lh::drop_cap_pair(&head, &following(23., 9., "e")));
+        assert!(!lh::drop_cap_pair(&head, &following(23., 0., "e")));
+        assert!(!lh::drop_cap_pair(&head, &following(37., 9., "e")));
+        assert!(!lh::drop_cap_pair(&head, &following(23., 9., "5")));
+    }
 
     #[test]
     fn clipped_running_headers_keep_their_edges_without_absorbing_body_lines() {

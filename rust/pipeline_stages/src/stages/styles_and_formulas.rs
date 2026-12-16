@@ -80,11 +80,68 @@ fn extend_unique_reasons(
     }
 }
 
+/// An upper and a lower script may have the same x origin. After x sorting
+/// their letters interleave, even with synthetic gaps inside one script. Keep
+/// the complete cluster as source glyphs so both baselines survive reflow.
+fn protect_stacked_scripts(
+    characters: &[ParagraphFinderCharacter],
+    is_formula: &mut [bool],
+    corners: &mut [bool],
+    styles: &StylePool,
+) {
+    for (index, base) in characters.iter().enumerate() {
+        if corners[index] || !base.char_unicode_cow().is_some_and(|s| s.chars().count() == 1 && s.starts_with(char::is_alphabetic)) {
+            continue;
+        }
+        let em = styles.get(*base.style()).font_size.unwrap_or_default();
+        if em <= 0.0 { continue; }
+        let origin = base.bounding_box();
+        let mut right = origin.x2;
+        let mut above = false;
+        let mut below = false;
+        let mut end = index + 1;
+        for (i, ch) in characters.iter().enumerate().skip(index + 1) {
+            if ch.is_synthetic_space() { continue; }
+            let b = ch.bounding_box();
+            let dy = (b.y - origin.y) / em;
+            if b.x - right > em * 0.25 || b.x < origin.x2 - 0.3 * em
+                || !(0.12..=0.95).contains(&dy.abs())
+                || !styles.get(*ch.style()).font_size.is_some_and(|size| size <= 0.92 * em)
+                || !ch.char_unicode_cow().is_some_and(|s| s.starts_with(char::is_alphanumeric))
+            { break; }
+            if b.x - origin.x2 <= 0.35 * em {
+                above |= dy > 0.0;
+                below |= dy < 0.0;
+            }
+            right = right.max(b.x2);
+            end = i + 1;
+        }
+        if above && below {
+            is_formula[index..end].fill(true);
+            corners[index + 1..end].fill(true);
+            // Keep a panel label with its variable when a caption wraps.
+            let mut label_end = index;
+            while label_end > 0 && characters[label_end - 1].char_unicode_cow().is_some_and(|s| s.trim().is_empty()) {
+                label_end -= 1;
+            }
+            if label_end >= 3 && characters[label_end - 3].char_unicode_cow().as_deref() == Some("(")
+                && characters[label_end - 2].char_unicode_cow().is_some_and(|s| s.len() == 1 && s.starts_with(char::is_alphabetic))
+                && characters[label_end - 1].char_unicode_cow().as_deref() == Some(")")
+                && origin.x - characters[label_end - 1].bounding_box().x2 < em
+            {
+                is_formula[label_end - 3..index].fill(true);
+            }
+        }
+    }
+}
+
 fn extend_inline_protection(
     characters: &[ParagraphFinderCharacter],
     is_formula: &mut [bool],
     is_corner_mark: &[bool],
     styles: &StylePool,
+    bibliography: bool,
+    caption: bool,
 ) {
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(characters.len() + 1);
@@ -93,6 +150,30 @@ fn extend_inline_protection(
         text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
     }
     offsets.push(text.len());
+    if bibliography {
+        // Protect the whole URL before font changes and numeric formula markers
+        // can split its path. Other metadata is handled across joined fragments.
+        for item in crate::translation::reference::inline_references(&text) {
+            if item.label.is_none() && !text[item.identifier.clone()].starts_with('[') {
+                let start = offsets.partition_point(|offset| *offset < item.identifier.start);
+                let end = offsets.partition_point(|offset| *offset < item.identifier.end);
+                is_formula[start..end].fill(true);
+            }
+        }
+        return;
+    }
+    if caption {
+        // Panel letters, including a standalone “a”, are identifiers. Leave
+        // the surrounding caption prose available for translation.
+        static PANEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"[（(]\s*[A-Za-z]\s*[)）]|\b[A-Za-z][)）]").unwrap()
+        });
+        for panel in PANEL.find_iter(&text) {
+            let start = offsets.partition_point(|offset| *offset < panel.start());
+            let end = offsets.partition_point(|offset| *offset < panel.end());
+            is_formula[start..end].fill(true);
+        }
+    }
     let quantities = INLINE_PROTECTED_RUN.find_iter(&text).map(|m| m.range());
     let references = crate::translation::reference::inline_references(&text).map(|r| r.identifier);
     let name = crate::translation::author_names::biography_name(&text);
@@ -146,6 +227,7 @@ fn classify_characters_in_composition(
     formula_font_ids: &BTreeSet<String>,
     first_is_bullet_so_far: bool,
     bibliography: bool,
+    caption: bool,
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
         return Ok((Vec::new(), first_is_bullet_so_far));
@@ -227,6 +309,7 @@ fn classify_characters_in_composition(
             .and_then(|c| styles.get(*c.style()).font_size)
             .unwrap_or(f64::NAN);
         let is_corner_mark = (previous.is_some()
+            && !(index == 1 && lh::drop_cap_pair(&characters[0], character))
             && !is_space
             && !previous_is_space
             && !first_is_bullet
@@ -279,8 +362,9 @@ fn classify_characters_in_composition(
     // Bibliography fields are protected across fragments after joining. Turning
     // page numbers into formulas here would hide them from the metadata parser.
     if !bibliography {
-        extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles);
+        protect_stacked_scripts(characters, &mut is_formula_tags, &mut corner_mark_flags, styles);
     }
+    extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles, bibliography, caption);
 
     Ok((
         is_formula_tags
@@ -530,6 +614,46 @@ fn font_ids(
     Ok((page_ids, xs))
 }
 
+/// Match a printed URI against the publisher's actual action. A URL can span
+/// several different annotation IDs and some edge glyphs may be unannotated.
+/// Linked titles and venue names must remain available for translation.
+fn linked_url_ranges(
+    lines: &[LocalComposition],
+    uris: &BTreeMap<i64, String>,
+) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut ranges = vec![Vec::<std::ops::Range<usize>>::new(); lines.len()];
+    let mut compact = String::new();
+    let mut positions = Vec::new();
+    let mut targets = BTreeSet::new();
+    for (row, line) in lines.iter().enumerate() {
+        let LocalComposition::Line { characters, .. } = line else { continue };
+        for (index, ch) in characters.iter().enumerate() {
+            let uri = ch.link_anchor_id().as_ref().and_then(|id| uris.get(id));
+            if let Some(uri) = uri { targets.insert(uri.as_str()); }
+            for c in ch.char_unicode_cow().unwrap_or_default().chars() {
+                if !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}') {
+                    positions.push((compact.len(), row, index, uri));
+                    compact.push(c);
+                }
+            }
+        }
+    }
+    for uri in targets {
+        if !uri.starts_with("https://") && !uri.starts_with("http://") { continue; }
+        for (offset, _) in compact.match_indices(uri) {
+            let start = positions.partition_point(|p| p.0 < offset);
+            let end = positions.partition_point(|p| p.0 < offset + uri.len());
+            let matched = &positions[start..end];
+            if !matched.iter().any(|p| p.3.is_some_and(|s| s == uri)) { continue; }
+            for run in matched.chunk_by(|a, b| a.1 == b.1) {
+                let (_, row, first, _) = run[0];
+                ranges[row].push(first..run[run.len() - 1].2 + 1);
+            }
+        }
+    }
+    ranges
+}
+
 fn classify(
     page: &ParagraphFinderIrPage,
     fonts: &FontPool,
@@ -554,6 +678,12 @@ fn classify(
         let bibliography = matches!(p.source.origin(),
             ParagraphOrigin::DocumentText { raw_layout_label, .. }
                 if lh::reference_entry_label(Some(raw_layout_label)).is_some());
+        let urls = (bibliography && !config.link_uris.is_empty())
+            .then(|| linked_url_ranges(&existing, &config.link_uris));
+        let caption = matches!(p.source.origin(),
+            ParagraphOrigin::DocumentText { raw_layout_label, .. }
+                if matches!(raw_layout_label.as_str(), "figure_caption" | "figure_title"
+                    | "table_caption" | "caption" | "caption_hybrid" | "image_caption"));
         for (index, comp) in existing.into_iter().enumerate() {
             let LocalComposition::Line {
                 bounding_box,
@@ -563,14 +693,20 @@ fn classify(
                 out.push(comp);
                 continue;
             };
-            let (tags, bullet) = classify_characters_in_composition(
+            let (mut tags, bullet) = classify_characters_in_composition(
                 config,
                 &characters,
                 page.styles(),
                 ids,
                 first_bullet,
                 bibliography,
+                caption,
             )?;
+            if let Some(urls) = &urls {
+                for range in &urls[index] {
+                    for tag in &mut tags[range.clone()] { tag.0 = true; }
+                }
+            }
             first_bullet = bullet;
             if tags.is_empty() {
                 out.push(LocalComposition::Line {
@@ -1289,16 +1425,19 @@ fn run_styles(
                     out.push(StylesAndFormulasParagraphContent::Formula { id });
                 }
                 StylesAndFormulasParagraphContent::StyledSourceText { value } => {
-                    for ch in value.characters().iter().cloned() {
-                        let style = *ch.style();
+                    for (i, ch) in value.characters().iter().cloned().enumerate() {
+                        // Only the translated run inherits the body style. The
+                        // source glyph retains its own size for exact replay.
+                        let style = if i == 0 && current.is_empty() && out.is_empty()
+                            && let Some(next) = value.characters().get(1)
+                            && lh::drop_cap_pair(&ch, next)
+                        { *next.style() } else { *ch.style() };
                         let anchor = ch.link_anchor_id().filter(|id| *id > 0);
-                        // A bibliography hyperlink often covers the entire title, including
-                        // its hyphens. Entry metadata is protected when fragments are joined.
+                        // Keep every text-link boundary attached to its source glyphs. A
+                        // translated rich-text segment inherits this anchor in Translation.
                         let literal = !(in_bibliography && anchor.is_some())
                             && linked_numeric_source(&ch);
-                        let link = if !in_bibliography {
-                            None
-                        } else if anchor.is_none()
+                        let link = if anchor.is_none()
                             && ch.char_unicode_cow().is_some_and(|text| text.trim().is_empty())
                         {
                             current_link
@@ -1602,9 +1741,7 @@ mod layout_regression_tests {
         ));
     }
 
-    #[test]
-    fn inline_quantity_is_protected_without_marking_neighboring_prose() {
-        let text = "Plain 10 × 10⁻³ scale of99.63% and 0.12 ± 0.03% at 380 ns with 5,100.5nm/RIU, 140 g / L, 3 ps/nm/km and 2 models [21–23]";
+    fn make_line(text: &str) -> (StylePool, Vec<ParagraphFinderCharacter>) {
         let mut styles = StylePool::new();
         let style = styles.push(CharacterStyle {
             graphic_state: GraphicStateId(0),
@@ -1653,12 +1790,56 @@ mod layout_regression_tests {
                 )
             })
             .collect::<Vec<_>>();
+        (styles, characters)
+    }
+
+    #[test]
+    fn printed_url_must_match_its_uri_across_annotations() {
+        let line = |text: &str, id: i64| {
+            let (_, mut characters) = make_line(text);
+            for ch in &mut characters { ch.set_link_anchor_id(Some(id)); }
+            // The printed run may extend past the rounded annotation edge.
+            characters.last_mut().unwrap().set_link_anchor_id(None);
+            super::LocalComposition::Line { bounding_box: *characters[0].bounding_box(), characters }
+        };
+        let uri = "https://example.org/paper-a".to_owned();
+        let uris = [(1, uri.clone()), (2, uri), (3, "https://journal.example.org/".into())].into();
+        let prefix = "h t t p s : / / exa\u{200b}mple.org/pa";
+        let lines = [line(prefix, 1), line("per-a.", 2), line("Journal of History", 3)];
+        let ranges = super::linked_url_ranges(&lines, &uris);
+        assert_eq!(ranges[0], [0..prefix.chars().count()]);
+        assert_eq!(ranges[1], [0..5]);
+        assert!(ranges[2].is_empty());
+        let other = [line("https://example.org/pa", 1), line("Journal of History", 3)];
+        assert!(super::linked_url_ranges(&other, &uris).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn panel_letters_are_literal_only_in_captions() {
+        let text = "(a) a river; b) a delta (data) （C）";
+        let (styles, characters) = make_line(text);
+        for caption in [true, false] {
+            let mut protected = vec![false; characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, caption);
+            let literal: String = text.chars().zip(protected)
+                .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
+            assert_eq!(literal, if caption { "(a)b)（C）" } else { "" });
+        }
+    }
+
+    #[test]
+    fn inline_quantity_is_protected_without_marking_neighboring_prose() {
+        let text = "Plain 10 × 10⁻³ scale of99.63% and 0.12 ± 0.03% at 380 ns with 5,100.5nm/RIU, 140 g / L, 3 ps/nm/km and 2 models [21–23]";
+        let (styles, characters) = make_line(text);
         let mut is_formula = vec![false; characters.len()];
         extend_inline_protection(
             &characters,
             &mut is_formula,
             &vec![false; characters.len()],
             &styles,
+            false,
+            false,
         );
 
         let protected = text

@@ -1,7 +1,53 @@
-use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_output};
 use babeldoc_pipeline_stages::translation::llm_only::{
     ParagraphFacts, batch_json, interpret_response, plan_batches, render_batch_prompt,
 };
+use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_output};
+
+#[test]
+fn academic_guidance_is_shared_by_batch_and_single_translation() {
+    use babeldoc_pipeline_stages::translation::ordinary::{render_prompt, role_block};
+
+    let role = role_block(None, "zh-CN");
+    let text = "The association may not be causal.";
+    let json = batch_json(&[(text.into(), None, None, vec![])], false);
+    let batch = render_batch_prompt(&role, "zh-CN", &json, text, None, None, &[]);
+    let single = render_prompt(&role, "zh-CN", "", "", text);
+    for prompt in [batch, single] {
+        assert!(prompt.starts_with("Use natural zh-CN phrasing and academic style for scholarly text."));
+        assert!(prompt.contains("Choose terms by field and context."));
+        assert!(prompt.contains("Preserve logical relationships, negation and degrees of certainty."));
+        assert!(prompt.contains(text));
+    }
+    let custom = "Use a conversational style.\nFollow all rules strictly.";
+    assert_eq!(role_block(Some(custom), "fr"), custom);
+    assert_eq!(role_block(Some("Use a conversational style."), "fr"), custom);
+}
+
+#[test]
+fn terminology_uses_context_and_keeps_user_glossary_priority() {
+    use babeldoc_pipeline_stages::translation::{
+        glossary::{Glossary, GlossaryEntry},
+        term_extraction::{TermTracking, plan_page},
+    };
+
+    let facts = [ParagraphFacts {
+        debug_id: Some("p1".into()),
+        unicode: Some("Keywords: statistical power, confidence intervals, CI".into()),
+        ..Default::default()
+    }];
+    let entry = GlossaryEntry::new("statistical power", "puissance statistique");
+    let glossary = Glossary::new("custom", vec![entry]).unwrap();
+    let mut tracking = TermTracking { page: vec![Default::default()] };
+    let (batches, skipped) = plan_page(0, &facts, "fr", &[glossary], &mut tracking);
+    assert_eq!((batches.len(), skipped), (1, 0));
+    let prompt = &batches[0].prompt;
+    assert!(prompt.contains("Resolve ambiguity by field and context."));
+    assert_eq!(prompt.matches("Translate each concept consistently.").count(), 1);
+    assert!(prompt.contains("Keep standard acronyms unchanged"));
+    assert!(prompt.contains("Use exact reference glossary translations"));
+    assert!(prompt.contains("statistical power → puissance statistique"));
+    assert!(prompt.contains("conventional fr translation"));
+}
 
 #[test]
 fn page_headers_and_abandoned_layout_text_are_not_submitted_for_translation() {
@@ -30,12 +76,12 @@ fn the_first_page_elsevier_masthead_title_is_submitted_between_its_labels() {
     let first_page = [
         ("journal_masthead_label", "Contents lists available at"),
         ("journal_masthead_title", "Optics Communications"),
-        (
-            "journal_masthead_label",
-            "journal homepage:",
-        ),
+        ("journal_masthead_label", "journal homepage:"),
         ("page_header", "Contents lists available at ScienceDirect"),
-        ("plain text", "The article body remains eligible for translation."),
+        (
+            "plain text",
+            "The article body remains eligible for translation.",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -73,11 +119,13 @@ fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
             "For optical fiber design, compared with the Gaussian profile at a certain".into(),
             Some("cross_column_body:0:start".into()),
             None,
+            vec![],
         ),
         (
             "wavelength, the M-type fiber is easier to obtain FT beam".into(),
             Some("cross_column_body:0:continuation".into()),
             None,
+            vec![],
         ),
     ];
     let json_input = batch_json(&values, false);
@@ -94,7 +142,11 @@ fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
 fn author_names_after_the_article_title_are_excluded_from_ordinary_body_translation() {
     let paragraphs = [
         ("abandon", "Optics Communications 481 (2021)", false),
-        ("title", "An improved tandem neural network for nanophotonics", true),
+        (
+            "title",
+            "An improved tandem neural network for nanophotonics",
+            true,
+        ),
         (
             "plain text",
             "Xiaopeng Xu, Chonglei Sun, Yu Li∗, Jia Zhao, Junlei Han, Weiping Huang",
@@ -129,25 +181,52 @@ fn author_names_after_the_article_title_are_excluded_from_ordinary_body_translat
         .flat_map(|batch| batch.paragraphs.iter().map(|paragraph| paragraph.index))
         .collect::<Vec<_>>();
 
-    assert!(!submitted.contains(&2), "the byline has an independent request");
-    assert!(!submitted.contains(&3), "preserve the affiliation alongside the byline");
-    assert!(submitted.contains(&5), "ordinary prose with commas should still be translated");
+    assert!(
+        !submitted.contains(&2),
+        "the byline has an independent request"
+    );
+    assert!(
+        !submitted.contains(&3),
+        "preserve the affiliation alongside the byline"
+    );
+    assert!(
+        submitted.contains(&5),
+        "ordinary prose with commas should still be translated"
+    );
 }
 
 #[test]
 fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_names() {
-    use babeldoc_pipeline_stages::translation::{author_names::{detect, reconstruct}, ordinary::{FormulaInput, InputPlaceholder}};
-    let page: Vec<_> = ["New perspectives on ice", "Jo Lane [2], Jo Lane a,†", "North Coast University"]
-        .into_iter().enumerate().map(|(i, text)| ParagraphFacts {
-            debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some("plain text".into()),
-            title: i == 0, ..Default::default()
-        }).collect();
+    use babeldoc_pipeline_stages::translation::{
+        author_names::{detect, reconstruct},
+        ordinary::{FormulaInput, InputPlaceholder},
+    };
+    let page: Vec<_> = [
+        "New perspectives on ice",
+        "Jo Lane [2], Jo Lane a,†",
+        "North Coast University",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, text)| ParagraphFacts {
+        debug_id: Some(i.to_string()),
+        unicode: Some(text.into()),
+        layout_label: Some("plain text".into()),
+        title: i == 0,
+        ..Default::default()
+    })
+    .collect();
     let input = TranslateInput {
         text: "Jo Lane {v2}Jo Lane a,†".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 2, composition_index: 1, token: "{v2}".into(), pattern: String::new(),
-            source_chars: "[2], ".into(), hint_source: false,
-        })], original_tokens: vec![],
+            id: 2,
+            composition_index: 1,
+            token: "{v2}".into(),
+            pattern: String::new(),
+            source_chars: "[2], ".into(),
+            hint_source: false,
+        })],
+        original_tokens: vec![],
     };
     let group = detect(&page, |_| Some(&input)).unwrap();
     let names = &group.rows[0].1;
@@ -157,7 +236,8 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
         names,
         &["甲甲".into(), "乙乙".into()],
         &Default::default(),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(row.text, "甲甲 {v2}乙乙 a,†");
     assert!(!row.unresolved);
 }
@@ -165,18 +245,27 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
 #[test]
 fn single_byline_requires_a_run_strictly_below_85_percent_of_the_largest_size() {
     use babeldoc_ir::{
-        BoundingBox, CharacterStyle, GraphicStateId, StylePool,
-        StylesAndFormulasParagraphContent, StylesAndFormulasStyledSourceText,
+        BoundingBox, CharacterStyle, GraphicStateId, StylePool, StylesAndFormulasParagraphContent,
+        StylesAndFormulasStyledSourceText,
     };
-    use babeldoc_pipeline_stages::translation::{author_names::detect, llm_only::byline_typography};
+    use babeldoc_pipeline_stages::translation::{
+        author_names::detect, llm_only::byline_typography,
+    };
 
     for (marker, expected) in [(8.0, true), (8.5, false)] {
         let mut styles = StylePool::new();
         let content = [Some(marker), None, Some(10.0)].map(|font_size| {
             let style = styles.push(CharacterStyle {
-                graphic_state: GraphicStateId(0), font_key: None, font_size,
+                graphic_state: GraphicStateId(0),
+                font_key: None,
+                font_size,
             });
-            let bounds = BoundingBox { x: 0., y: 0., x2: 10., y2: 10. };
+            let bounds = BoundingBox {
+                x: 0.,
+                y: 0.,
+                x2: 10.,
+                y2: 10.,
+            };
             StylesAndFormulasParagraphContent::StyledSourceText {
                 value: StylesAndFormulasStyledSourceText::new(false, bounds, style, vec![]),
             }
@@ -185,50 +274,89 @@ fn single_byline_requires_a_run_strictly_below_85_percent_of_the_largest_size() 
         assert_eq!(font_size, Some(10.0));
         let page = [
             ParagraphFacts {
-                title: true, unicode: Some("Coastal ecosystems".into()), ..Default::default()
+                title: true,
+                unicode: Some("Coastal ecosystems".into()),
+                ..Default::default()
             },
             ParagraphFacts {
-                debug_id: Some("person".into()), unicode: Some("Nora Bell a".into()),
-                layout_label: Some("plain text".into()), font_size, has_superscript,
+                debug_id: Some("person".into()),
+                unicode: Some("Nora Bell a".into()),
+                layout_label: Some("plain text".into()),
+                font_size,
+                has_superscript,
                 ..Default::default()
             },
         ];
-        assert_eq!(detect(&page, |_| None).is_some(), expected, "marker size {marker}");
+        assert_eq!(
+            detect(&page, |_| None).is_some(),
+            expected,
+            "marker size {marker}"
+        );
     }
 }
 
 #[test]
 fn byline_accepts_a_single_person_but_not_prose_or_contact_information() {
     use babeldoc_pipeline_stages::translation::author_names::detect;
-    for (text, expected) in [("R. Álvarez-Soto", true), ("A. Reed studies", false),
-        ("Case Study, Methods Overview", false), ("Contact Name <mail@example.test>", false)] {
-        let page: Vec<_> = ["REGIONAL CLIMATE VARIATIONS", text, "North Coast University"]
-            .into_iter().enumerate().map(|(i, text)| ParagraphFacts {
-                debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some("plain text".into()),
-                title: i == 0, ..Default::default()
-            }).collect();
+    for (text, expected) in [
+        ("R. Álvarez-Soto", true),
+        ("A. Reed studies", false),
+        ("Case Study, Methods Overview", false),
+        ("Contact Name <mail@example.test>", false),
+    ] {
+        let page: Vec<_> = [
+            "REGIONAL CLIMATE VARIATIONS",
+            text,
+            "North Coast University",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| ParagraphFacts {
+            debug_id: Some(i.to_string()),
+            unicode: Some(text.into()),
+            layout_label: Some("plain text".into()),
+            title: i == 0,
+            ..Default::default()
+        })
+        .collect();
         assert_eq!(detect(&page, |_| None).is_some(), expected, "{text}");
     }
 }
 
 #[test]
 fn auto_glossary_ignores_author_echoes_but_keeps_manual_terms_and_acronyms() {
-    use babeldoc_pipeline_stages::{runtime::shared_context::SharedContextRoot,
-        translation::glossary::{Glossary, GlossaryEntry}};
+    use babeldoc_pipeline_stages::{
+        runtime::shared_context::SharedContextRoot,
+        translation::glossary::{Glossary, GlossaryEntry},
+    };
     let user = Glossary::new("custom", vec![GlossaryEntry::new("Jo Reed", "Jo Reed")]).unwrap();
     let root = SharedContextRoot::new(vec![user]);
-    for (key, value) in [("Jo Reed", "Jo Reed"), ("R. Lane", "R. Lane"),
-        ("R. Lane", "莱恩"), ("Nora Dale", "NORA DALE"), ("CJK", "CJK")] {
+    for (key, value) in [
+        ("Jo Reed", "Jo Reed"),
+        ("R. Lane", "R. Lane"),
+        ("R. Lane", "莱恩"),
+        ("Nora Dale", "NORA DALE"),
+        ("CJK", "CJK"),
+    ] {
         root.add_raw_extracted_term_pair(key.into(), value.into());
     }
     root.finalize_auto_extracted_glossary().unwrap();
     root.ignore_author_echoes(["Jo Reed", "R. Lane", "Nora Dale"]);
     let terms = root.get_glossaries_for_translation(true);
     assert_eq!(terms[0].entries, [GlossaryEntry::new("Jo Reed", "Jo Reed")]);
-    assert_eq!(terms[1].entries, [GlossaryEntry::new("R. Lane", "莱恩"), GlossaryEntry::new("CJK", "CJK")]);
+    assert_eq!(
+        terms[1].entries,
+        [
+            GlossaryEntry::new("R. Lane", "莱恩"),
+            GlossaryEntry::new("CJK", "CJK")
+        ]
+    );
     root.add_raw_extracted_term_pair("Nora Dale".into(), "Nora Dale".into());
     root.finalize_auto_extracted_glossary().unwrap();
-    assert_eq!(root.auto_extracted_glossary().unwrap().entries, terms[1].entries);
+    assert_eq!(
+        root.auto_extracted_glossary().unwrap().entries,
+        terms[1].entries
+    );
 }
 
 #[test]
@@ -238,82 +366,283 @@ fn author_continuations_and_markers_do_not_leak_into_body_batches() {
         ("plain text", "A.-B. Reed a,*, Lynn Pike b,"),
         ("plain text", "Maya Bell a,c,† and Jo Finch b"),
         ("plain text", "School of Biology, North Valley University"),
-        ("plain text", "The study, which surveyed forest ecosystems, lasted two years."),
-        ("reference_entry:1:0", "A. Bell, L. Pike, Journal of Forestry"),
-    ].into_iter().enumerate().map(|(i, (label, text))| ParagraphFacts {
-        debug_id: Some(i.to_string()), unicode: Some(text.into()), layout_label: Some(label.into()),
-        title: label == "title", ..Default::default()
-    }).collect();
-    let ids: Vec<_> = plan_batches(&[page], 1).into_iter()
-        .flat_map(|b| b.paragraphs.into_iter().map(|p| p.index)).collect();
+        (
+            "plain text",
+            "The study, which surveyed forest ecosystems, lasted two years.",
+        ),
+        (
+            "reference_entry:1:0",
+            "A. Bell, L. Pike, Journal of Forestry",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (label, text))| ParagraphFacts {
+        debug_id: Some(i.to_string()),
+        unicode: Some(text.into()),
+        layout_label: Some(label.into()),
+        title: label == "title",
+        ..Default::default()
+    })
+    .collect();
+    let ids: Vec<_> = plan_batches(&[page], 1)
+        .into_iter()
+        .flat_map(|b| b.paragraphs.into_iter().map(|p| p.index))
+        .collect();
     assert_eq!(ids, [0, 4]);
 }
 
 #[test]
-fn prose_is_used_verbatim_without_comparing_source_values_or_length() {
-    use babeldoc_pipeline_stages::translation::ordinary::ParsedPart;
+fn garbage_output_is_rejected_for_measurement_placeholders() {
     let input = TranslateInput {
-        text: "Resistance is 50 kΩ [21–23].".into(),
-        placeholders: vec![],
+        text: "Resistance is {v1} [21–23].".into(),
+        placeholders: vec![
+            babeldoc_pipeline_stages::translation::ordinary::InputPlaceholder::Formula(
+                babeldoc_pipeline_stages::translation::ordinary::FormulaInput {
+                    id: 1,
+                    composition_index: 0,
+                    token: "{v1}".into(),
+                    pattern: String::new(),
+                    source_chars: "50 kΩ".into(),
+                    hint_source: true,
+                },
+            ),
+        ],
         original_tokens: vec![],
     };
-    for output in [input.text.as_str(), "1", "测量结果为 40 V [24]。", ".........................", "  "] {
-        assert_eq!(parse_output(&input, output), Some(vec![ParsedPart::Text(output.into())]));
-        let reply = format!(r#"{{"id":0,"output":"{output}"}}"#);
-        assert_eq!(interpret_response(&reply, 1), [Some(output.into())]);
+    for output in [
+        "Resistance is {v1}.",
+        "1",
+        "测量结果为 40 V。",
+        ".........................",
+        "  ",
+    ] {
+        if output == "Resistance is {v1}." {
+            assert!(parse_output(&input, output).is_some());
+        } else {
+            assert!(parse_output(&input, output).is_none(), "{output}");
+        }
     }
-    assert_eq!(interpret_response(r#"{"id":0,"output":""}"#, 1), [Some(String::new())]);
 }
 
 #[test]
 fn local_objects_follow_their_markers_in_translated_order() {
-    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, ParsedPart};
+    use babeldoc_pipeline_stages::translation::ordinary::{
+        FormulaInput, InputPlaceholder, ParsedPart,
+    };
     let input = TranslateInput {
         text: "A {v1} and B {v2}.".into(),
-        placeholders: ["99.63%", "89.63%"].into_iter().enumerate().map(|(i, value)| {
-            let id = i as i64 + 1;
-            InputPlaceholder::Formula(FormulaInput {
-                id, composition_index: i, token: format!("{{v{id}}}"), pattern: String::new(),
-                source_chars: value.into(), hint_source: true,
+        placeholders: ["99.63%", "89.63%"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let id = i as i64 + 1;
+                InputPlaceholder::Formula(FormulaInput {
+                    id,
+                    composition_index: i,
+                    token: format!("{{v{id}}}"),
+                    pattern: String::new(),
+                    source_chars: value.into(),
+                    hint_source: true,
+                })
             })
-        }).collect(),
+            .collect(),
         original_tokens: vec![],
     };
-    assert_eq!(parse_output(&input, "{v2} 和 {v1}"), Some(vec![
-        ParsedPart::Formula { composition_index: 1 },
-        ParsedPart::Text(" 和 ".into()),
-        ParsedPart::Formula { composition_index: 0 },
-    ]));
+    assert_eq!(
+        parse_output(&input, "{v2} 和 {v1}"),
+        Some(vec![
+            ParsedPart::Formula {
+                composition_index: 1
+            },
+            ParsedPart::Text(" 和 ".into()),
+            ParsedPart::Formula {
+                composition_index: 0
+            },
+        ])
+    );
     assert!(parse_output(&input, "仅有 {v1}").is_none());
 }
 
 #[test]
+fn values_are_exposed_for_measurements_only() {
+    let values = vec![(
+        "x {v1} {v2} {v3}".into(),
+        Some("plain text".into()),
+        None,
+        vec![
+            ("{v1}".into(), "99.63%".into()),
+            ("{v2}".into(), "[21–23]".into()),
+            ("{v3}".into(), "Fig. 3".into()),
+        ],
+    )];
+    let json = batch_json(&values, false);
+    let items: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(items[0]["values"]["{v1}"], "99.63%");
+    assert!(!json.contains("[21–23]"));
+    assert!(!json.contains("Fig. 3"));
+    let prompt = render_batch_prompt("", "Chinese", &json, "", None, None, &[]);
+    assert!(prompt.contains("values maps each placeholder to the text it replaces."));
+    assert!(prompt.contains("After reordering clauses, a placeholder carrying a measurement"));
+}
+
+#[test]
+fn caption_and_citation_markers_are_not_extra_measurements() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "Fig. {v1} Efficiency {v2} [{v3}]".into(),
+        placeholders: ["7.", "99.63%", "12"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| InputPlaceholder::Formula(FormulaInput {
+                id: i as i64 + 1,
+                composition_index: i,
+                token: format!("{{v{}}}", i + 1),
+                pattern: String::new(),
+                source_chars: value.into(),
+                hint_source: true,
+            }))
+            .collect(),
+        original_tokens: vec![],
+    };
+    assert!(parse_output(&input, "图 {v1} 效率为 {v2} [{v3}]").is_some());
+    assert!(parse_output(&input, "图 {v1} 效率为 {v2} {v2} [{v3}]").is_none());
+    assert!(parse_output(&input, "图 {v1} 效率为 {v2} 83% [{v3}]").is_none());
+}
+
+#[test]
+fn reordered_measurements_still_pass() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "at {v1} the efficiency is {v2}".into(),
+        placeholders: [(1, "25 °C"), (2, "99.63%")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, value))| {
+                InputPlaceholder::Formula(FormulaInput {
+                    id,
+                    composition_index: i,
+                    token: format!("{{v{id}}}"),
+                    pattern: String::new(),
+                    source_chars: value.into(),
+                    hint_source: true,
+                })
+            })
+            .collect(),
+        original_tokens: vec![],
+    };
+    assert!(parse_output(&input, "效率为 {v2}（{v1}）").is_some());
+}
+
+#[test]
+fn tampered_or_dropped_measurement_fails() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "{v1} and {v2}".into(),
+        placeholders: [(1, "99.63%"), (2, "25 °C")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, value))| {
+                InputPlaceholder::Formula(FormulaInput {
+                    id,
+                    composition_index: i,
+                    token: format!("{{v{id}}}"),
+                    pattern: String::new(),
+                    source_chars: value.into(),
+                    hint_source: true,
+                })
+            })
+            .collect(),
+        original_tokens: vec![],
+    };
+    assert!(parse_output(&input, "{v1} 89.63% and {v2}").is_none());
+    assert!(parse_output(&input, "{v1}").is_none());
+}
+
+#[test]
+fn duplicate_same_token_markers_advance_to_the_next_occurrence() {
+    use babeldoc_pipeline_stages::translation::ordinary::{
+        FormulaInput, InputPlaceholder, ParsedPart,
+    };
+    let input = TranslateInput {
+        text: "{v1} and {v1}".into(),
+        placeholders: [0, 1]
+            .into_iter()
+            .map(|composition_index| {
+                InputPlaceholder::Formula(FormulaInput {
+                    id: 1,
+                    composition_index,
+                    token: "{v1}".into(),
+                    pattern: String::new(),
+                    source_chars: "99.63%".into(),
+                    hint_source: true,
+                })
+            })
+            .collect(),
+        original_tokens: vec![],
+    };
+    assert_eq!(
+        parse_output(&input, "{v1} 和 {v1}"),
+        Some(vec![
+            ParsedPart::Formula {
+                composition_index: 0
+            },
+            ParsedPart::Text(" 和 ".into()),
+            ParsedPart::Formula {
+                composition_index: 1
+            },
+        ])
+    );
+}
+
+#[test]
 fn rich_text_is_bound_to_the_local_style_by_its_delimiters() {
-    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, RichInput};
+    use babeldoc_pipeline_stages::translation::ordinary::{
+        InputPlaceholder, ParsedPart, RichInput,
+    };
     let input = TranslateInput {
         text: "<b1>Title</b1>".into(),
         placeholders: vec![InputPlaceholder::Rich(RichInput {
-            id: 1, composition_index: 7, left: "<b1>".into(), right: "</b1>".into(),
-            left_pattern: String::new(), right_pattern: String::new(), source_text: "Title".into(),
+            id: 1,
+            composition_index: 7,
+            left: "<b1>".into(),
+            right: "</b1>".into(),
+            left_pattern: String::new(),
+            right_pattern: String::new(),
+            source_text: "Title".into(),
         })],
         original_tokens: vec![],
     };
-    assert_eq!(parse_output(&input, "<b1>标题</b1>"), Some(vec![ParsedPart::Rich {
-        composition_index: 7, text: "标题".into(), matches_source: false,
-    }]));
+    assert_eq!(
+        parse_output(&input, "<b1>标题</b1>"),
+        Some(vec![ParsedPart::Rich {
+            composition_index: 7,
+            text: "标题".into(),
+            matches_source: false,
+        }])
+    );
     assert!(parse_output(&input, "<b1>标题").is_none());
 }
 
 #[test]
 fn missing_or_ambiguous_ids_leave_only_their_slots_unassigned() {
     for bad in [
-        "", r#",{"id":1,"input":"a"}"#, r#",{"id":1,"output":false}"#,
-        r#",{"id":1,"id":1,"output":"a"}"#, r#",{"id":1,"output":"a","output":"b"}"#,
-        r#",{"id":1,"output":"a"},{"id":1,"output":"b"}"#, r#",{"id":"1","output":"a"}"#,
-        r#",{"id":999,"output":"a"}"#, r#",{"id":-1,"output":"a"}"#,
+        "",
+        r#",{"id":1,"input":"a"}"#,
+        r#",{"id":1,"output":false}"#,
+        r#",{"id":1,"id":1,"output":"a"}"#,
+        r#",{"id":1,"output":"a","output":"b"}"#,
+        r#",{"id":1,"output":"a"},{"id":1,"output":"b"}"#,
+        r#",{"id":"1","output":"a"}"#,
+        r#",{"id":999,"output":"a"}"#,
+        r#",{"id":-1,"output":"a"}"#,
     ] {
         let reply = format!(r#"[{{"id":2,"output":"右"}},{{"id":0,"output":"左"}}{bad}]"#);
-        assert_eq!(interpret_response(&reply, 3), [Some("左".into()), None, Some("右".into())], "{bad}");
+        assert_eq!(
+            interpret_response(&reply, 3),
+            [Some("左".into()), None, Some("右".into())],
+            "{bad}"
+        );
     }
     let conflict = r#"[{"id":0,"output":"a"},{"id":1,"id":0,"output":"b"}]"#;
     assert_eq!(interpret_response(conflict, 2), [None, None]);

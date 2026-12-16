@@ -17,6 +17,14 @@ fn inline_identifiers_keep_panel_and_citation_digits_without_freezing_the_label(
     assert_eq!(&caption[item.identifier], "2.");
 }
 #[test]
+fn bibliography_quantities_keep_their_units_and_decimal_parts() {
+    let title = "Transmission over 96km, 40 km, 0.5 km, 1–20 km and 100Gbit/s at 25-km intervals";
+    let fields: Vec<_> = reference_metadata_ranges(title)
+        .into_iter().map(|r| &title[r]).collect();
+    assert_eq!(fields, ["96km", "40 km", "0.5 km", "1–20 km", "100Gbit/s", "25-km"]);
+}
+
+#[test]
 fn unchanged_reference_links_reuse_the_input_buffer() {
     for source in [
         "J. Zhang. Measurement of μ. https://doi.org/10.1234/example (2026).",

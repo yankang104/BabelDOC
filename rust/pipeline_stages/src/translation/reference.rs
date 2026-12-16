@@ -15,11 +15,11 @@ pub fn inline_references(text: &str) -> impl Iterator<Item = InlineReference> + 
         let panel = r"(?:\s*\(\s*[a-z]\s*\)|[a-z])?";
         let figure = format!(r"[a-z]?{number}{panel}(?:\s*[-–—]\s*(?:\([a-z]\)|[a-z]?{number}{panel}))*");
         Regex::new(&format!(
-            r"(?ix)\b(?:fig(?:ure)?s?|tables?|eq(?:uation)?s?|ref(?:erence)?s?)\.?\s*(?P<figure>{figure})|(?P<citation>\[\s*\d+(?:\s*[,;–—-]\s*\d+)*\s*\])|(?P<url>(?:https?://|www\.|\b10\.\d{{4,9}}/)[^\s<>\[\]]+)"
+            r"(?ix)\b(?:fig(?:ure)?s?|tables?|eq(?:uation)?s?|ref(?:erence)?s?)\.?\s*(?P<figure>{figure})|\btables?\.?\s*(?P<roman>(?-i:[IVXLCDM]+)\b)|(?P<citation>\[\s*\d+(?:\s*[,;–—-]\s*\d+)*\s*\])|(?P<url>(?:https?://|www\.|\b10\.\d{{4,9}}/)[^\s<>\[\]]+)"
         )).expect("inline reference grammar")
     });
     REFERENCE.captures_iter(text).filter_map(|captures| {
-        if let Some(value) = captures.name("figure") {
+        if let Some(value) = captures.name("figure").or_else(|| captures.name("roman")) {
             let start = captures.get(0)?.start();
             let label_end = start + text[start..value.start()].trim_end().len();
             let mut identifier = value.range();
@@ -56,9 +56,11 @@ pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
     });
     static QUOTED_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[,.]\s*[“"]"#).unwrap());
     static METADATA: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{4,9}/[^\s<>]+)|\b(?:art\.?\s+no\.?|vol\.?|no\.?|pp?\.?|article)\s+\d+(?:\s*[–—-]\s*\d+)?|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
-        )
+        let unit = super::ordinary::measurement_unit_pattern();
+        let quantity = format!(r"\b\d+(?:[.,]\d+)?(?:\s*[-–—±]\s*\d+(?:[.,]\d+)?)?\s*-?{unit}");
+        Regex::new(&format!(
+            r"(?i:(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{{4,9}}/[^\s<>]+)|\b(?:art\.?\s+no\.?|vol\.?|no\.?|pp?\.?|article)\s+\d+(?:\s*[–—-]\s*\d+)?)|{quantity}|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
+        ))
         .unwrap()
     });
     let start = NUMBER.find(text).map_or(0, |m| m.end());

@@ -10,13 +10,16 @@ use super::ordinary::{PageTracking, ParagraphTracking};
 use super::paragraph_helpers::{
     is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
 };
-use super::python_semantics::{PythonJsonValue as V, clean_json_output, json_dumps, json_loads_pairs};
+use super::python_semantics::{
+    PythonJsonValue as V, clean_json_output, json_dumps, json_loads_pairs,
+};
 use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 
 const PROMPT_TEMPLATE: &str = r#"$role_block
 Translate all prose into fluent, professional $lang_out. Keep each paragraph independent. Preserve meaning, data, units, signs, citations, placeholder spelling and tag order. Keep markers with their clauses. Translate text within tags except code. Never invent tags.
+- values maps each placeholder to the text it replaces. Put each placeholder where its value belongs in the sentence. Never translate, alter, merge, split or drop a value.
 $special_rules
 $glossary_usage_rules_block$contextual_hints_block
 $glossary_tables_block
@@ -88,6 +91,9 @@ pub fn render_batch_prompt(
     }
     if json_input.contains("<ref-part-") {
         rules.push_str("Translate bibliography titles and venues in context. Keep <ref-N/> fields and <ref-part-N> span boundaries exactly. Write nothing outside the spans.\n");
+    }
+    if json_input.contains("\"values\"") {
+        rules.push_str("- After reordering clauses, a placeholder carrying a measurement must stay with the quantity it measures.\n");
     }
     values.insert("special_rules", rules.as_str());
     values.insert("role_block", role_block);
@@ -441,13 +447,18 @@ pub fn plan_body_batches(
 }
 
 pub fn batch_json(
-    values: &[(String, Option<String>, Option<String>)],
+    values: &[(
+        String,
+        Option<String>,
+        Option<String>,
+        Vec<(String, String)>,
+    )],
     formula_hints: bool,
 ) -> String {
     let items = values
         .iter()
         .enumerate()
-        .map(|(id, (input, label, hint))| {
+        .map(|(id, (input, label, hint, measurements))| {
             let mut fields = vec![
                 ("id".into(), V::Integer(id.to_string())),
                 ("input".into(), V::String(input.clone())),
@@ -458,6 +469,21 @@ pub fn batch_json(
             ];
             if formula_hints && let Some(hint) = hint {
                 fields.push(("formula_placeholders_hint".into(), V::String(hint.clone())));
+            }
+            let measurements = measurements
+                .iter()
+                .filter(|(_, value)| super::ordinary::is_measurement_source(value))
+                .collect::<Vec<_>>();
+            if !measurements.is_empty() {
+                fields.push((
+                    "values".into(),
+                    V::Object(
+                        measurements
+                            .into_iter()
+                            .map(|(token, value)| (token.clone(), V::String(value.clone())))
+                            .collect(),
+                    ),
+                ));
             }
             V::Object(fields)
         })

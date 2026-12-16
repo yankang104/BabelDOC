@@ -1629,8 +1629,20 @@ impl Typesetting {
                 let width = width_before(&mut units[i..], scale)?;
                 if width <= right - continuation_left { width } else { 0. }
             } else { 0. };
-            if (!units[i].is_hung_punctuation() || clip.is_some_and(|crop| x + w > crop.x2))
-                && (x + w > right
+            // Leave room for a title's closing punctuation (e.g. ”，) before
+            // wrapping. Hanging it across a gutter can obscure the next number.
+            let numbered = matches!(indent, LineIndent::Hanging { .. });
+            let hung = units[i].is_hung_punctuation();
+            let mut required = w;
+            if numbered && !hung && !units[i].is_space() {
+                for next in &mut units[i + 1..] {
+                    if !next.is_hung_punctuation() { break; }
+                    required += next.width()? * scale;
+                }
+                if required > right - continuation_left { required = w; }
+            }
+            if (numbered || !hung || clip.is_some_and(|crop| x + w > crop.x2))
+                && (x + required > right
                     || (english && x + before > right)
                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
             {
@@ -3242,6 +3254,17 @@ mod tests {
             prepared.push(PreparedParagraphUnits { units, fallback_source_content: vec![],
                 ..Default::default() });
         }
+        // A closing quote followed by a comma must not hang into the next column.
+        let mut title: Vec<_> = "中文中文”，".chars().map(|c| TypesettingUnit::from_unicode(
+            c.to_string(), face.clone(), 10.,
+            LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+            RenderScope::PageMainStream, false)).collect();
+        let narrow = BoundingBox { x: 0., y: 0., x2: 27., y2: 60. };
+        let (mut placed, fit) = typesetter.layout(&mut title, &narrow, None, 1., 1.2,
+            LineIndent::Hanging { body_start: 0, width: 5. }, true, Alignment::Left, true).unwrap();
+        assert!(fit && placed.len() == 6);
+        assert!(placed.iter_mut().all(|u| u.box_value().unwrap().x2 <= narrow.x2));
+        assert_eq!(placed[3].box_value().unwrap().y, placed[5].box_value().unwrap().y);
         typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
         let mut marker_starts = Vec::new();
         let mut body_starts = Vec::new();

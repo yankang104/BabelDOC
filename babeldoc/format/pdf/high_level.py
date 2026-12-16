@@ -1225,6 +1225,13 @@ def _do_translate_single(
                 if translation_config.only_parse_generate_pdf
                 else _rust_stage_configs(translation_config, run_context, page_offset)
             )
+            if anchors and "styles" in stage_config:
+                stage_config["styles"]["link_uris"] = {
+                    anchor: link.action
+                    for page in range(page_offset, page_offset + doc_pdf2zh.page_count)
+                    for anchor, link in links.links.get(page, {}).items()
+                    if link.has_text and isinstance(link.action, str)
+                }
             if crops:
                 stage_config["paragraph"]["original_crops"] = crops
                 stage_config["typesetting"]["original_crops"] = crops

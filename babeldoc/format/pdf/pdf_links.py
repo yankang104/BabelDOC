@@ -116,7 +116,54 @@ def _action(doc, xref, page_numbers, names, uri_base):
     return Destination(number, (x, y), zoom, view)
 
 
-def _source_lines(page, include_spaces=False):
+def _reference_text(page):
+    """Collect line text and layout evidence without materializing glyph boxes."""
+    flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
+    previous = None
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        lines = block.get("lines", ())
+        for i, line in enumerate(lines):
+            spans = line["spans"]
+            text = "".join(span["text"] for span in spans)
+            if not text.strip():
+                continue
+            # Preserve character offsets. A change to smaller title type is
+            # informative only if it falls exactly after a complete label.
+            label_end = None
+            if len(spans) > 1:
+                lead, body = spans[:2]
+                if (
+                    0.65 * lead["size"] <= body["size"] <= 0.9 * lead["size"]
+                    and abs(lead["origin"][1] - body["origin"][1]) < 0.25 * lead["size"]
+                ):
+                    label_end = len(lead["text"].rstrip())
+            continuation = False
+            if previous and line["dir"] == previous["dir"] == (1.0, 0.0):
+                last, first = previous["spans"][-1], spans[0]
+                em = max(last["size"], first["size"])
+                dy = first["origin"][1] - last["origin"][1]
+                continuation = (
+                    0.75 * em <= dy <= 1.8 * em
+                    and min(last["size"], first["size"]) >= 0.9 * em
+                    and abs(line["bbox"][0] - previous["bbox"][0]) <= 2 * em
+                )
+            previous = line
+            # Publishers sometimes paint the caption label and description
+            # separately on the same baseline. A trailing tab describes the
+            # gap without changing any of the original character offsets.
+            if i + 1 < len(lines) and text.rstrip().endswith("."):
+                following = lines[i + 1]
+                last = line["spans"][-1]
+                first = following["spans"][0]
+                em = min(last["size"], first["size"])
+                gap = following["bbox"][0] - line["bbox"][2]
+                if (0 < gap <= 3 * em and
+                        abs(last["origin"][1] - first["origin"][1]) <= 0.25 * em):
+                    text += "\t"
+            yield text, label_end, continuation
+
+
+def _source_lines(page, include_spaces=False, *, with_text=False):
     # get_text returns unrotated, crop-relative coordinates. Removing Rotate on
     # this in-memory source also yields the real crop-aware transformation matrix.
     rotation = page.rotation
@@ -130,6 +177,16 @@ def _source_lines(page, include_spaces=False):
         lines = []
         for block in page.get_text("rawdict", flags=flags)["blocks"]:
             for line in block.get("lines", ()):
+                if with_text:
+                    content = [char for span in line["spans"] for char in span["chars"]]
+                    text = "".join(char["c"] for char in content)
+                    if text.strip():
+                        boxes = [
+                            pdf.Rect(char["bbox"]) * to_pdf
+                            for char in content for _ in char["c"]
+                        ]
+                        lines.append((text, boxes))
+                    continue
                 chars = [
                     pdf.Rect(char["bbox"]) * to_pdf
                     for span in line["spans"]
@@ -229,6 +286,64 @@ def _hotspots(boxes, centers=()):
     return result
 
 
+def _auto_cross_references(doc, state, next_id):
+    """Bind the Rust resolver's character ranges to native PDF coordinates."""
+    from babeldoc._rust_il import resolve_cross_references
+
+    # Retain only strings across pages. A second pass projects requested spans
+    # one page at a time, bounding memory even for book-length inputs.
+    texts = []
+    offsets = []
+    label_ends = {}
+    continuations = set()
+    for page in doc:
+        offsets.append(len(texts))
+        for text, label_end, continuation in _reference_text(page):
+            if label_end is not None:
+                label_ends[len(texts)] = label_end
+            if continuation:
+                continuations.add(len(texts))
+            texts.append(text)
+    matches = resolve_cross_references(texts, label_ends, continuations)
+    requested = defaultdict(set)
+    for line, start, end, target, at in matches:
+        requested[line].add((start, end))
+        requested[target].add((at, at + 1))
+    locations = {}
+    offsets.append(len(texts))
+    for page_number, offset in enumerate(offsets[:-1]):
+        if not any(i in requested for i in range(offset, offsets[page_number + 1])):
+            continue
+        for i, (text, boxes) in enumerate(_source_lines(doc[page_number], with_text=True), offset):
+            if i >= offsets[page_number + 1] or texts[i] not in (text, text + "\t"):
+                continue
+            for start, end in requested.get(i, ()):
+                area = pdf.Rect()
+                for box in boxes[start:end]:
+                    if not box.is_empty:
+                        area.include_rect(box)
+                if not area.is_empty:
+                    locations[i, start, end] = page_number, area
+    for line, start, end, target, at in matches:
+        source = locations.get((line, start, end))
+        dest = locations.get((target, at, at + 1))
+        if not source or not dest:
+            continue
+        number, area = source
+        # A publisher may have annotated only the digits inside a longer label.
+        if any((area & old.area).get_area() > 0.15 * min(area.get_area(), old.area.get_area())
+               for old in state.links.get(number, {}).values()):
+            continue
+        target_page, glyph = dest
+        action = Destination(target_page, (glyph.x0, glyph.y1 + 0.1), 0.0)
+        state.links[number][next_id] = Link(area, action, True)
+        next_id += 1
+        if action not in state.destinations:
+            anchor_id = -len(state.destinations) - 1
+            state.destination_anchors[target_page][anchor_id] = glyph
+            state.destinations[action] = anchor_id, glyph
+
+
 def _number(value):
     # PDF numbers have no exponential notation.
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
@@ -307,6 +422,7 @@ class PdfLinks:
                         anchor_id = -len(state.destinations) - 1
                         state.destination_anchors[number][anchor_id] = glyph
                         state.destinations[dest] = (anchor_id, glyph)
+            _auto_cross_references(doc, state, next_id)
         return state
 
     def anchors(self, offset, count):
