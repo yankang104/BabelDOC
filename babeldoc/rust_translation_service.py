@@ -10,6 +10,8 @@ from typing import Any
 class RustTranslatorService:
     """Expose translator methods through the callback dispatcher."""
 
+    marks_body_batches = True
+
     def __init__(
         self,
         translator: Any,
@@ -120,6 +122,8 @@ class RustTranslatorService:
             response = cache.get(kind, text)
             if response is not None:
                 return response, True
+        if kind == "batch":
+            params = {**params, "body_batch": True}
         request = self.translate if kind == "plain" else self.llm_translate
         return request(text, params, ignore_cache=cache is not None), False
 

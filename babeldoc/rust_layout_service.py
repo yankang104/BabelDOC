@@ -146,6 +146,7 @@ def project_result(page, layouts, pdf, index):
 
 
 class LayoutService:
+    supports_layout_permit = True
     cleanup_methods = frozenset({"close", "close_process_pool"})
 
     def __init__(self, config, pdf, font_mapper=None):
@@ -174,15 +175,21 @@ class LayoutService:
             self._original_mapper = self.model.font_mapper
             self.model.font_mapper = self.font_mapper
             self._mapper_replaced = True
-        self.generator = iter(
-            self.model.handle_document(
-                self.pages,
-                self.pdf,
-                ModelConfig(self.config, self.flag),
-                lambda image, layout, page_number: _save_debug_image(
-                    self.config, image, layout, page_number
-                ),
-            )
+        permit = getattr(self.config, "layout_permit", None)
+        self.generator = self._pages_with_permit(permit) if permit else iter(self._predictions())
+
+    def _pages_with_permit(self, permit):
+        with permit(self.flag.checkpoint):
+            yield from self._predictions()
+
+    def _predictions(self):
+        return self.model.handle_document(
+            self.pages,
+            self.pdf,
+            ModelConfig(self.config, self.flag),
+            lambda image, layout, page_number: _save_debug_image(
+                self.config, image, layout, page_number
+            ),
         )
 
     def next_page(self):
