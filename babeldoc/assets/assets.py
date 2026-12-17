@@ -4,6 +4,9 @@ import json
 import logging
 import threading
 import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from contextvars import copy_context
 from pathlib import Path
 
 import httpx
@@ -24,6 +27,22 @@ from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
 logger = logging.getLogger(__name__)
+
+_verified = ContextVar("babeldoc_verified_assets", default=None)
+
+
+@contextmanager
+def verification_scope():
+    """Keep verified asset identities only for the lifetime of one worker job."""
+    token = _verified.set({})
+    try:
+        yield
+    finally:
+        _verified.reset(token)
+
+
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 _FASTEST_FONT_UPSTREAM_LOCK = asyncio.Lock()
@@ -52,7 +71,7 @@ def run_in_another_thread(coro):
         except BaseException as exc:  # noqa: BLE001
             result_container.set_exception(exc)
 
-    thread = threading.Thread(target=_wrapper)
+    thread = threading.Thread(target=copy_context().run, args=(_wrapper,))
     thread.start()
     thread.join()
     if result_container.exception is not None:
@@ -87,16 +106,27 @@ def _retry_if_not_cancelled_and_failed(retry_state):
 
 
 def verify_file(path: Path, sha3_256: str):
-    if not path.exists():
+    verified = _verified.get()
+    try:
+        before = _stamp(path.stat())
+    except FileNotFoundError:
         return False
-    hash_ = hashlib.sha3_256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            hash_.update(chunk)
-    return hash_.hexdigest() == sha3_256
+    key = (path, sha3_256)
+    if verified is not None and verified.get(key) == before:
+        return True
+    try:
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha3_256").hexdigest() != sha3_256:
+                return False
+        if verified is not None:
+            # Windows stat and fstat can disagree on creation time. Compare
+            # the same path before and after the read, including its file ID.
+            if _stamp(path.stat()) != before:
+                return False
+            verified[key] = before
+    except FileNotFoundError:
+        return False
+    return True
 
 
 @retry(

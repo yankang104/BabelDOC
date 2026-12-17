@@ -14,6 +14,7 @@ import numpy as np
 
 from babeldoc.docvision.base_doclayout import DocLayoutModel
 from babeldoc.docvision.base_doclayout import YoloResult
+from babeldoc.docvision.layout_cache import LayoutCache
 from babeldoc.format.pdf.document_il.utils.raster_geometry import RasterGeometry
 from babeldoc.format.pdf.document_il.utils.raster_geometry import with_target_long_edge
 
@@ -104,7 +105,9 @@ class OnnxModel(DocLayoutModel):
     @staticmethod
     def from_pretrained():
         pth = get_doclayout_onnx_model_path()
-        return OnnxModel(pth)
+        model = OnnxModel(pth)
+        model._pinned_model = True
+        return model
 
     @property
     def stride(self):
@@ -217,24 +220,18 @@ class OnnxModel(DocLayoutModel):
             batch_images = image[i : i + batch_size]
             batch_size_actual = len(batch_images)
 
-            # Calculate target size based on the maximum height in the batch
-            max_height = max(img.shape[0] for img in batch_images)
-            target_imgsz = 1024
-
-            # Preprocess batch
-            processed_batch = []
+            # Fill the final contiguous ONNX tensor directly. Keep the same
+            # float32 division, interpolation, padding and fixed resolution.
+            target_imgsz = self._FIXED_IMGSZ
+            batch_input = np.empty((batch_size_actual, 3, target_imgsz, target_imgsz), dtype=np.float32)
             orig_shapes = []
-            for img in batch_images:
+            for slot, img in enumerate(batch_images):
                 orig_h, orig_w = img.shape[:2]
                 orig_shapes.append((orig_h, orig_w))
 
                 pix = self.resize_and_pad_image(img, new_shape=target_imgsz)
-                pix = np.transpose(pix, (2, 0, 1))  # CHW
-                pix = pix.astype(np.float32) / 255.0  # Normalize to [0, 1]
-                processed_batch.append(pix)
-
-            # Stack batch
-            batch_input = np.stack(processed_batch, axis=0)  # BCHW
+                batch_input[slot] = np.transpose(pix, (2, 0, 1))
+                batch_input[slot] /= np.float32(255.0)
             new_h, new_w = batch_input.shape[2:]
 
             # Run inference
@@ -261,6 +258,17 @@ class OnnxModel(DocLayoutModel):
 
         return results
 
+    def _predict_page(self, image, geometry, cache, number):
+        if cache is not None:
+            key = cache.key(number, geometry)
+            result = cache.read(key, self._names)
+            if result is not None:
+                return result, True
+        result = self.predict(image, geometry=geometry)[0]
+        if cache is not None:
+            cache.write(key, result)
+        return result, False
+
     def handle_document(
         self,
         pages: list[babeldoc.format.pdf.document_il.il_version_1.Page],
@@ -271,6 +279,9 @@ class OnnxModel(DocLayoutModel):
         tuple[babeldoc.format.pdf.document_il.il_version_1.Page, YoloResult], None, None
     ]:
         parallel = self.parallel_pages and len(pages) > 1
+        cache = LayoutCache.for_job(self) if getattr(self, "_pinned_model", False) else None
+        hits = 0
+        total = len(pages)
         with ThreadPoolExecutor(2) if parallel else nullcontext() as pool:
             pending = deque()
             for page in pages:
@@ -285,18 +296,24 @@ class OnnxModel(DocLayoutModel):
                     )
                 image = geometry.image[:, :, ::-1]
                 if pool is None:
-                    result = self.predict(image, geometry=geometry)[0]
+                    result, hit = self._predict_page(image, geometry, cache, page.page_number)
                 else:
-                    task = pool.submit(self.predict, image, geometry=geometry)
+                    task = pool.submit(self._predict_page, image, geometry, cache, page.page_number)
                     pending.append((page, image, task))
                     if len(pending) < 2:
                         continue
                     page, image, task = pending.popleft()
-                    result = task.result()[0]
+                    result, hit = task.result()
+                hits += hit
+                translate_config.raise_if_cancelled()
                 save_debug_image(image, result, page.page_number + 1)
                 yield page, result
             if pending:
                 page, image, task = pending.popleft()
-                result = task.result()[0]
+                result, hit = task.result()
+                hits += hit
+                translate_config.raise_if_cancelled()
                 save_debug_image(image, result, page.page_number + 1)
                 yield page, result
+        if cache is not None:
+            logger.info("layout_cache hits=%d pages=%d", hits, total)

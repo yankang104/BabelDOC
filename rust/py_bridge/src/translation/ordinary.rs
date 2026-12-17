@@ -1545,7 +1545,7 @@ pub fn process(
     translator_service: Py<PyAny>,
     flag: CancelFlag,
     monitor: Py<PyAny>,
-    drafts: Option<std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
+    drafts: Option<crate::production_stages::DraftSender>,
 ) -> PyResult<TranslationIrDocument> {
     let _native_font_mapper = &mapper.mapper;
     let root = crate::shared_context::root_from_handle(shared_context)?;

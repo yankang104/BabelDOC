@@ -10,6 +10,7 @@ from pathlib import Path
 import pymupdf
 
 from babeldoc.assets.embedding_assets_metadata import FONT_NAMES
+from babeldoc.font_subset_worker import subset_fonts as _subset_fonts_process
 from babeldoc.format.pdf.translation_config import TranslationConfig
 
 logger = logging.getLogger(__name__)
@@ -232,25 +233,6 @@ def _stop_process(process):
     if process.is_alive():
         process.kill()
         process.join(5)
-
-
-def _subset_fonts_process(pdf_path, output_path):
-    """Function to run in subprocess for font subsetting.
-
-    Args:
-        pdf_path: Path to the PDF file to subset
-        output_path: Path where to save the result
-    """
-    try:
-        pdf = pymupdf.open(pdf_path)
-        pdf.subset_fonts(fallback=False)
-        pdf.save(output_path)
-        # 返回 0 表示成功
-        os._exit(0)
-    except Exception as e:
-        logger.error(f"Error in font subsetting subprocess: {e}")
-        # 返回 1 表示失败
-        os._exit(1)
 
 
 def _save_pdf_clean_process(

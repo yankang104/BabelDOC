@@ -179,7 +179,11 @@ class LayoutService:
         self.generator = self._pages_with_permit(permit) if permit else iter(self._predictions())
 
     def _pages_with_permit(self, permit):
+        prepare = getattr(self.model, "prepare_layout", None)
+        if prepare is not None:
+            prepare(self.flag.checkpoint)
         with permit(self.flag.checkpoint):
+            self.flag.checkpoint()
             yield from self._predictions()
 
     def _predictions(self):

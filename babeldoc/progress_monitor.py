@@ -149,6 +149,9 @@ class ProgressMonitor:
     def stage_done(self, stage):
         if self.disable or self.parent_monitor and self.parent_monitor.disable:
             return
+        if stage.name == "Translate Paragraphs":
+            owner = self.parent_monitor or self
+            owner.last_translation_end = time.monotonic()
         self.last_report_time = 0.0
         self.finish_stage_count += 1
         if (

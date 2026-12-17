@@ -14,7 +14,9 @@ use babeldoc_pipeline_stages::{StageContext, StageError};
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 struct ProgressAdapter(PythonProgress);
@@ -280,16 +282,94 @@ pub fn build_typesetting_stage(
 }
 
 type DraftJob = (usize, usize, TranslationParagraph);
+const DRAFT_CAPACITY: usize = 8;
+
+// One producer and one consumer per part. Keep metrics local to this queue.
+#[derive(Default)]
+struct DraftStats {
+    pending: AtomicUsize,
+    peak: AtomicUsize,
+    stalls: AtomicUsize,
+    wait_us: AtomicUsize,
+}
+
+pub struct DraftSender {
+    tx: SyncSender<DraftJob>,
+    stats: Arc<DraftStats>,
+}
+
+impl DraftSender {
+    pub(crate) fn send(&self, job: DraftJob) -> Result<(), ()> {
+        let depth = self.stats.pending.fetch_add(1, Ordering::Relaxed) + 1;
+        self.stats.peak.fetch_max(depth.min(DRAFT_CAPACITY), Ordering::Relaxed);
+        match self.tx.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(()),
+            Err(TrySendError::Full(job)) => {
+                let started = Instant::now();
+                self.stats.stalls.fetch_add(1, Ordering::Relaxed);
+                self.tx.send(job).map_err(|_| ())?;
+                self.stats.wait_us.fetch_add(started.elapsed().as_micros() as usize, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use babeldoc_ir::{ParagraphId, StyleId};
+    use babeldoc_pipeline_stages::translation::ordinary::build_content_filter_hint_paragraph;
+
+    fn draft_job(page: usize) -> DraftJob {
+        let paragraph = build_content_filter_hint_paragraph(ParagraphId(3), ParagraphId(2), None, StyleId(0));
+        (page, 3, paragraph)
+    }
+
+    #[test]
+    fn full_queue_preserves_page_order_and_records_one_stall() {
+        let (tx, receiver) = sync_channel(DRAFT_CAPACITY);
+        let stats = Arc::new(DraftStats::default());
+        let sender = DraftSender { tx, stats: stats.clone() };
+        for page in 0..DRAFT_CAPACITY {
+            sender.send(draft_job(page)).unwrap();
+        }
+        let producer = std::thread::spawn(move || sender.send(draft_job(DRAFT_CAPACITY)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stats.stalls.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "producer never reached the full queue");
+            std::thread::yield_now();
+        }
+        for page in 0..=DRAFT_CAPACITY {
+            let (received_page, paragraph_index, _) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((received_page, paragraph_index), (page, 3));
+        }
+        producer.join().unwrap().unwrap();
+        assert_eq!(stats.peak.load(Ordering::Relaxed), DRAFT_CAPACITY);
+        assert_eq!(stats.stalls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stopped_draft_worker_reports_send_failure() {
+        let (tx, receiver) = sync_channel(DRAFT_CAPACITY);
+        let sender = DraftSender { tx, stats: Arc::default() };
+        drop(receiver);
+        assert!(sender.send(draft_job(0)).is_err());
+    }
+}
 
 pub fn translate_with_drafts(
     py: Python<'_>,
     stage: Typesetting,
     document: StylesAndFormulasIrDocument,
     cancellation: &CancelFlag,
-    translate: impl FnOnce(StylesAndFormulasIrDocument, SyncSender<DraftJob>) -> PyResult<TranslationIrDocument>,
+    translate: impl FnOnce(StylesAndFormulasIrDocument, DraftSender) -> PyResult<TranslationIrDocument>,
 ) -> PyResult<(TranslationIrDocument, Typesetting)> {
     const TARGET: &str = "babeldoc.format.pdf.document_il.midend.typesetting";
-    let (tx, rx) = sync_channel::<DraftJob>(8);
+    let (tx, rx) = sync_channel::<DraftJob>(DRAFT_CAPACITY);
+    let stats = Arc::new(DraftStats::default());
+    let sender = DraftSender { tx, stats: stats.clone() };
     let mut context = py.detach(|| stage.draft_context(&document));
     let flag = cancellation.clone();
     let worker = std::thread::Builder::new().name("babeldoc-draft".into()).spawn(move || {
@@ -297,6 +377,7 @@ pub fn translate_with_drafts(
         let mut busy = Duration::ZERO;
         let mut measured = 0;
         for (page, index, paragraph) in rx {
+            stats.pending.fetch_sub(1, Ordering::Relaxed);
             if flag.is_cancelled() { break; }
             let before = Instant::now();
             let result = stage.draft_paragraph(&mut context, page, index, paragraph);
@@ -313,13 +394,14 @@ pub fn translate_with_drafts(
                 Err(error) => log::warn!(target: TARGET, "草排推迟至定稿，页 {} 段 {}，{error}", page + 1, index + 1),
             }
         }
-        log::info!(target: TARGET, "draft_done count={} elapsed_ms={} busy_us={}",
-            measured, start.elapsed().as_millis(), busy.as_micros());
+        log::info!(target: TARGET, "draft_done count={} elapsed_ms={} busy_us={} queue_peak={} full_count={} wait_us={}",
+            measured, start.elapsed().as_millis(), busy.as_micros(), stats.peak.load(Ordering::Relaxed),
+            stats.stalls.load(Ordering::Relaxed), stats.wait_us.load(Ordering::Relaxed));
         stage.with_drafts(context)
     })?;
 
     // The last sender drops on both success and error. Always release the GIL and join the worker.
-    let translated = translate(document, tx);
+    let translated = translate(document, sender);
     let joined = py.detach(move || worker.join());
     cancellation.checkpoint()?;
     let stage = joined.map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Draft typesetting worker panicked"))?;

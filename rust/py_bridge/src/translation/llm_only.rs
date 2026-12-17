@@ -84,7 +84,7 @@ pub(crate) enum AppliedLlmParagraph {
 impl AppliedLlmParagraph {
     pub(crate) fn send_draft(
         &self,
-        sender: Option<&std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
+        sender: Option<&crate::production_stages::DraftSender>,
         page: usize,
         index: usize,
         src: &StylesAndFormulasParagraph,
@@ -200,7 +200,7 @@ fn apply_group(
     document: &StylesAndFormulasIrDocument,
     result_tracking: &mut stage::DocumentTracking,
     applied_by_id: &mut HashMap<(usize, usize), AppliedLlmParagraph>,
-    drafts: Option<&std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
+    drafts: Option<&crate::production_stages::DraftSender>,
     translator: &Py<PyAny>,
     accepted_batches: &AtomicUsize,
 ) -> PyResult<()> {
@@ -407,7 +407,7 @@ pub fn process(
     translator_service: Py<PyAny>,
     flag: CancelFlag,
     monitor: Py<PyAny>,
-    drafts: Option<std::sync::mpsc::SyncSender<(usize, usize, TranslationParagraph)>>,
+    drafts: Option<crate::production_stages::DraftSender>,
 ) -> PyResult<(TranslationIrDocument, (usize, usize, usize))> {
     let _native_mapper = &mapper.mapper;
     let root = crate::shared_context::root_from_handle(shared_context)?;

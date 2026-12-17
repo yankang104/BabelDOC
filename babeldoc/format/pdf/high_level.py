@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import copy
 import hashlib
 import json
@@ -409,7 +410,7 @@ async def async_translate(translation_config: TranslationConfig):
         loop=loop,
         report_interval=translation_config.report_interval,
     ) as pm:
-        future = loop.run_in_executor(None, do_translate, pm, translation_config)
+        future = loop.run_in_executor(None, contextvars.copy_context().run, do_translate, pm, translation_config)
         terminal_event = None
         try:
             async for event in callback:
@@ -822,6 +823,9 @@ def do_translate(
         links.write_outputs(result, translation_config)
         if translation_config.deterministic_output:
             finalize_deterministic_pdf_outputs(result)
+        translated_at = getattr(pm, "last_translation_end", None)
+        if translated_at is not None:
+            logger.info("translation_to_output_ms=%d", (time.monotonic() - translated_at) * 1000)
         pm.translate_done(result)
         return result
 
