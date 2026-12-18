@@ -1710,9 +1710,7 @@ impl Typesetting {
         Ok((out, fit))
     }
 
-    fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
-        let crop = self.visible_bounds(page);
-        let mut limit = if bottom { crop.y } else { crop.x2 - (crop.x2 - crop.x) * 0.1 };
+    fn obstacles(b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize) -> Vec<BoundingBox> {
         let mut boxes = Vec::new();
         for (i, p) in page.paragraphs().iter().enumerate() {
             if i == exclude_para_idx {
@@ -1747,8 +1745,14 @@ impl Typesetting {
                 boxes.push(*layout.bounding_box());
             }
         }
+        boxes
+    }
+
+    fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
+        let crop = self.visible_bounds(page);
+        let mut limit = if bottom { crop.y } else { crop.x2 - (crop.x2 - crop.x) * 0.1 };
         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
-        for candidate in boxes {
+        for candidate in Self::obstacles(b, page, exclude_para_idx) {
             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
             if bottom {
                 if y2 <= cy && x < cx2 && x2 > cx {
@@ -1759,6 +1763,31 @@ impl Typesetting {
             }
         }
         limit
+    }
+
+    // Latin cap-height boxes can be much shorter than one translated CJK line.
+    // Reserve space for the following line (including a raised bold run) and
+    // limit upward movement to the nearest obstacle in the same column.
+    fn heading_limits(&self, page: &TypesettingIrPage, index: usize, b: &BoundingBox,
+                      plan: ParagraphPlan, units: &[TypesettingUnit]) -> Option<(f64, f64)> {
+        if !self.is_cjk || !matches!(plan.role, Some(Role::Heading | Role::Title)) { return None; }
+        let size = units.iter().filter_map(|u| u.font_size).max_by(f64::total_cmp)?;
+        if b.y2 - b.y >= 1.6 * size { return None; }
+        let crop = self.visible_bounds(page);
+        let mut ceiling = crop.y2.min(b.y2 + size);
+        let mut floor = crop.y;
+        for r in Self::obstacles(b, page, index).into_iter()
+            .chain(page.curves().iter().map(|c| *c.bounding_box()))
+            .chain(page.forms().iter().map(|f| *f.bounding_box()))
+        {
+            if r.x >= b.x2 || r.x2 <= b.x { continue; }
+            if r.y2 <= b.y + 0.1 {
+                floor = floor.max(r.y2 + (0.25 * size).clamp(1.5, 3.));
+            } else if r.y >= b.y2 - 0.1 {
+                ceiling = ceiling.min(r.y - 2.);
+            }
+        }
+        (floor > b.y2 - 1.5 * size).then_some((floor, ceiling.max(b.y2)))
     }
 
     // Small inline identity badges and their URI rectangles are fixed PDF
@@ -1833,6 +1862,27 @@ impl Typesetting {
             else { 0.95 * preferred };
         let minimum = if plan.byline { 0.8 } else { 0.1 };
         let segments = if plan.byline { Self::byline_segments(page, b, units) } else { Vec::new() };
+        let heading = self.heading_limits(page, exclude_para_idx, &b, plan, units);
+        // A greedy wrap can leave a one-character final line in a large CJK
+        // title. Only adjust uniform text when one extra glyph fits with a
+        // small change. Keep explicit typography, formulas and indents intact.
+        if self.is_cjk && !first_line_indent && !plan.single_line && units.len() >= 12
+            && matches!(plan.role, Some(Role::Title | Role::Heading)) && self.style_for(plan.role).scale.is_none()
+            && units.iter().all(|u| u.unicode.is_some() && u.calc_is_cjk_char())
+        {
+            let width = units[0].width()?;
+            if width > 0. && b.x2 > b.x && scale > 0. {
+                let capacity = ((b.x2 - b.x) / (scale * width)).floor() as usize;
+                if capacity >= 5 && units.len() > capacity && units.len() % capacity == 1 {
+                    let adjusted = (b.x2 - b.x) / ((capacity + 1) as f64 * width) * 0.99999;
+                    if adjusted >= 0.92 * scale && units.iter_mut().all(|u| {
+                        u.width().is_ok_and(|w| (w - width).abs() < 0.001)
+                    }) {
+                        scale = adjusted;
+                    }
+                }
+            }
+        }
         while scale >= minimum {
             let trial = if !segments.is_empty() {
                 let mut placed = Vec::new();
@@ -1850,7 +1900,26 @@ impl Typesetting {
                     if !plan.byline && plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
                     if apply { plan.alignment } else { Alignment::Left }, !plan.single_line)
             };
-            if let Ok((placed, fit)) = trial {
+            if let Ok((mut placed, mut fit)) = trial {
+                if fit && let Some((floor, ceiling)) = heading {
+                    let mut bottom = f64::INFINITY;
+                    let mut top = b.y2;
+                    for u in &mut placed {
+                        if u.is_space() { continue; }
+                        let visible = u.visible_box()?;
+                        bottom = bottom.min(visible.y);
+                        top = top.max(visible.y2);
+                    }
+                    let lift = floor - bottom;
+                    if top + lift.max(0.) > ceiling + 0.01 {
+                        fit = false;
+                    } else if lift > 0.01 {
+                        // Re-run placement so inline glyphs and formulas move together.
+                        b.y2 += lift;
+                        *expanded_box = true;
+                        continue;
+                    }
+                }
                 if fit {
                     let mut failed = false;
                     let mut out_chars = Vec::new();
@@ -1900,7 +1969,7 @@ impl Typesetting {
             scale = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
             if scale < expansion_threshold && !plan.single_line && !plan.byline {
                 let mut expanded = false;
-                if expand == 0 {
+                if expand == 0 && heading.is_none() {
                     let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
                     if y < b.y {
                         b.y = y;
@@ -1908,7 +1977,7 @@ impl Typesetting {
                         expanded = true;
                     }
                     expand = 1;
-                } else if expand == 1 {
+                } else if expand <= 1 {
                     let x = self.conflict(&b, page, exclude_para_idx, false) - 5.;
                     let x = plan.column_right.map_or(x, |right| right.min(x));
                     if plan.alignment == Alignment::Left && x > b.x2 {
@@ -2930,6 +2999,19 @@ impl Typesetting {
                 )?;
             }
         }
+        // Freeze the bibliography at the measured document-wide scale first.
+        // Adjacent headings must avoid its reflowed lines, including a final
+        // entry that now occupies more vertical space than its source box.
+        for page_idx in reference_pages {
+            ctx.check_cancelled()?;
+            self.render_references(
+                &mut ts_pages[page_idx],
+                &mut prepared_pages[page_idx],
+                reference_size,
+                reference_scale,
+                true,
+            )?;
+        }
         let total = ts_pages.len() as u64 * 2;
         for (page_idx, page) in ts_pages.iter_mut().enumerate() {
             ctx.check_cancelled()?;
@@ -2943,16 +3025,6 @@ impl Typesetting {
             if self.report_progress {
                 ctx.report_progress(1, Some(total))?;
             }
-        }
-        for page_idx in reference_pages {
-            ctx.check_cancelled()?;
-            self.render_references(
-                &mut ts_pages[page_idx],
-                &mut prepared_pages[page_idx],
-                reference_size,
-                reference_scale,
-                true,
-            )?;
         }
         Ok(document.into_typesetting(ts_pages))
     }

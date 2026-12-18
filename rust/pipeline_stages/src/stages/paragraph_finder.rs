@@ -7,6 +7,7 @@ use crate::shared::layout_helper::{
     UnicodePart,
 };
 use crate::shared::style::{INDIGO, PaletteColor};
+use crate::translation::paragraph_helpers::{preserve_source_text, sentence_continues};
 use crate::{StageContext, StageError};
 use babeldoc_ir::{
     BoundingBox, DebugId, DebugRectangleGeometry, FontPool, GraphicOpPool, GraphicStateId,
@@ -134,29 +135,15 @@ fn is_body_layout_label(label: &str) -> bool {
 }
 
 fn paragraph_text(paragraph: &WorkingParagraph) -> String {
+    if let Some(text) = &paragraph.unicode {
+        return text.clone();
+    }
     paragraph
         .lines
         .iter()
         .map(|line| text_chars(line.characters()))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn ends_with_sentence_terminator(text: &str) -> bool {
-    text.trim_end_matches(|character: char| {
-        matches!(character, '\"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»' | '」' | '』')
-    })
-    .trim_end()
-    .chars()
-    .last()
-    .is_some_and(|character| matches!(character, '.' | '?' | '!' | '。' | '？' | '！'))
-}
-
-fn starts_with_continuation(text: &str) -> bool {
-    text.trim_start().chars().next().is_some_and(|character| {
-        character.is_lowercase()
-            || matches!(character, ',' | ';' | ':' | ')' | ']' | '}' | '-' | '–' | '—')
-    })
 }
 
 fn typical_character_height(paragraph: &WorkingParagraph) -> Option<f64> {
@@ -211,28 +198,60 @@ fn is_cross_column_continuation(
     let second_width = second_box.x2 - second_box.x;
 
     first_box.x2 + 8.0 < second_box.x
-        && second_box.y2 - first_box.y2 > 20.0
+        && second_box.y2 - first_box.y > 20.0
         && first_width > 0.0
         && second_width > 0.0
         && (first_width - second_width).abs() <= 0.3 * first_width.max(second_width)
         && (first_height - second_height).abs() <= 0.2 * first_height.max(second_height)
         && first_text.chars().count() >= 8
-        && !ends_with_sentence_terminator(&first_text)
-        && starts_with_continuation(&second_text)
+        && !preserve_source_text(&first_text)
+        && !preserve_source_text(&second_text)
+        && sentence_continues(&first_text, &second_text)
+}
+
+// A PDF content stream can paint the right column before the left. Only
+// rotate contiguous runs when geometry AND a continuation agree. Leave
+// figures, full-width headings, unrelated regions and drawing order alone.
+fn order_reversed_columns(rows: &mut [WorkingParagraph]) {
+    let in_column = |p: &WorkingParagraph, column: BoundingBox| {
+        !p.vertical && (is_body_layout_label(&p.raw_layout_label)
+            || matches!(p.raw_layout_label.as_str(), "title" | "title_hybrid" | "paragraph_title"))
+            && p.bounding_box.is_some_and(|b| b.x >= column.x - 5. && b.x2 <= column.x2 + 5.)
+    };
+    for left in 1..rows.len() {
+        let Some(l) = rows[left].bounding_box else { continue };
+        if !is_body_layout_label(&rows[left].raw_layout_label) || rows[left].vertical
+            || rows.get(left + 1).is_some_and(|p| in_column(p, l)) { continue; }
+        let mut middle = left;
+        while middle > 0 && in_column(&rows[middle - 1], l) { middle -= 1; }
+        if middle == 0 { continue; }
+        let Some(r) = rows[middle - 1].bounding_box else { continue };
+        if r.x <= l.x2 + 8. || r.y >= l.y2 { continue; }
+        let mut right = middle;
+        while right > 0 && in_column(&rows[right - 1], r) { right -= 1; }
+        if right < middle && is_cross_column_continuation(&rows[left], &rows[right])
+            && rows[right..=left].iter().all(|p| p.scope == rows[left].scope)
+        {
+            rows[right..=left].rotate_left(middle - right);
+        }
+    }
 }
 
 fn mark_cross_column_continuations(paragraphs: &mut [WorkingParagraph]) {
+    order_reversed_columns(paragraphs);
     let body_indices = paragraphs
         .iter()
         .enumerate()
         .filter_map(|(index, paragraph)| {
-            is_body_layout_label(&paragraph.raw_layout_label).then_some(index)
+            (is_body_layout_label(&paragraph.raw_layout_label)
+                && !preserve_source_text(&paragraph_text(paragraph))).then_some(index)
         })
         .collect::<Vec<_>>();
     let mut group = 0usize;
     for pair in body_indices.windows(2) {
         let (first_index, second_index) = (pair[0], pair[1]);
-        if is_cross_column_continuation(
+        if !paragraphs[first_index + 1..second_index].iter().any(|p| matches!(p.raw_layout_label.as_str(),
+            "title" | "doc_title" | "paragraph_title" | "title_hybrid")) && is_cross_column_continuation(
             &paragraphs[first_index],
             &paragraphs[second_index],
         ) {
@@ -491,6 +510,81 @@ impl WorkingParagraph {
         }
         self.update(false)
     }
+}
+
+// Numbered pseudocode is often one body region. Preserve the indentation and
+// math of loop statements while keeping prose steps and comments translatable.
+fn split_algorithms(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn DebugIdSource)
+    -> Result<Vec<WorkingParagraph>, StageError>
+{
+    static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d{1,3}\s*:\s*\S").unwrap());
+    static LOOP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:for\s+\w+\s+in\s+|while\s+.+[:{])").unwrap());
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:,\s+|//\s*|#\s*)([A-Za-z]{3,}\s+[A-Za-z]{2,}.*)$").unwrap());
+    let mut result = Vec::with_capacity(paragraphs.len());
+    for mut p in paragraphs {
+        if p.vertical || !is_body_layout_label(&p.raw_layout_label) || p.lines.len() < 4 {
+            result.push(p);
+            continue;
+        }
+        let texts = p.lines.iter().map(|line| text_chars(line.characters())).collect::<Vec<_>>();
+        if !STEP.is_match(&texts[0]) || texts.iter().filter(|s| STEP.is_match(s)).count() < 3
+            || !texts.iter().any(|s| LOOP.is_match(s))
+        {
+            result.push(p);
+            continue;
+        }
+        let lines = std::mem::take(&mut p.lines);
+        let mut groups = Vec::<(&str, Vec<ParagraphFinderLine>)>::new();
+        let mut accents = Vec::new();
+        let mut in_loop = false;
+        for (mut line, text) in lines.into_iter().zip(texts) {
+            if STEP.is_match(&text) { in_loop = false; }
+            if LOOP.is_match(&text) { in_loop = true; }
+            if in_loop && text.chars().all(|c| c.is_whitespace() || matches!(c, 'ˆ' | '^' | '˜' | '¯')) {
+                accents.push(line);
+                continue;
+            }
+            if !in_loop {
+                if STEP.is_match(&text) { groups.push(("algorithm_step", Vec::new())); }
+                let group = &mut groups.last_mut().expect("numbered first row").1;
+                group.append(&mut accents);
+                group.push(line);
+                continue;
+            }
+            let mut comment = None;
+            if let Some(capture) = COMMENT.captures(&text).and_then(|m| m.get(1)) {
+                let mut offset = 0;
+                let split = line.characters().iter().position(|ch| {
+                    let start = offset;
+                    offset += ch.char_unicode_cow().map_or(0, |s| s.len());
+                    start == capture.start()
+                });
+                if let Some(index) = split.filter(|&index| index > 0) {
+                    let suffix = line.characters_mut().split_off(index);
+                    let bounds = |cs: &[ParagraphFinderCharacter]| union_boxes(
+                        &cs.iter().map(char_visual).collect::<Result<Vec<_>, _>>()?);
+                    line.set_bounding_box(bounds(line.characters())?);
+                    comment = Some(ParagraphFinderLine::new(bounds(&suffix)?, suffix));
+                }
+            }
+            // A following unnumbered prose paragraph may share the detector box.
+            let code = comment.is_some() || LOOP.is_match(&text) || text.starts_with("if ")
+                || text.contains(['=', '←', '→', '<', '>']) || !accents.is_empty();
+            accents.push(line);
+            groups.push((if code { "algorithm_code" } else { "algorithm_step" }, std::mem::take(&mut accents)));
+            if let Some(line) = comment { groups.push(("algorithm_comment", vec![line])); }
+        }
+        if !accents.is_empty() { groups.push(("algorithm_code", accents)); }
+        for (i, (label, rows)) in groups.into_iter().enumerate() {
+            let mut part = p.clone();
+            if i > 0 { part.debug_id = id(ids)?; }
+            part.raw_layout_label = label.into();
+            part.lines = rows;
+            part.update(false)?;
+            result.push(part);
+        }
+    }
+    Ok(result)
 }
 
 /// PDF glyph streams often omit the spaces between words. Match the fixed label
@@ -818,9 +912,69 @@ fn clipped_line_layouts(layouts: &[ParagraphFinderLayoutRegion], crop: &Bounding
                 && crate::translation::llm_only::preserve_source_layout(Some(layout.class_name()));
             ((margin_row || width > 0.5 * (b.x2 - b.x)) && height >= 0.85 * (b.y2 - b.y))
                 .then_some((*layout, width * height))
-        }).max_by(|a,b| a.1.total_cmp(&b.1))?.0;
+        }).max_by(|a,b| a.1.total_cmp(&b.1)).map(|(layout, _)| layout).or_else(|| {
+            // The detector sometimes trims a few letters from a body region.
+            // Only reattach a row with one unambiguous, nearly full-width owner.
+            let h = b.y2 - b.y;
+            if b.y > crop.y2 - margin || b.y2 < crop.y + margin { return None; }
+            let mut candidates = layouts.iter().filter(|layout| {
+                let a = layout.bounding_box();
+                is_body_layout_label(layout.class_name()) && a.x < b.x2 && a.x2 > b.x
+                    && b.y2.min(a.y2) - b.y.max(a.y) >= 0.85 * h
+            });
+            let body = candidates.next()?;
+            let a = body.bounding_box();
+            (candidates.next().is_none() && a.x - b.x <= 2.5 * h && b.x2 - a.x2 <= 2.5 * h
+                && b.x2.min(a.x2) - b.x.max(a.x) >= 0.8 * (b.x2 - b.x)).then_some(body)
+        })?;
         Some((*line.id(), Layout::new(*target.id(), target.class_name().clone())))
     }).collect()
+}
+
+// Both glyphs must be horizontal, on one baseline and separated by less
+// than a normal word space. Never undo a formula or font transition.
+fn cut_inside_word(a: &WorkingParagraph, b: &WorkingParagraph) -> bool {
+    let (Some(last), Some(first)) = (a.direct_chars.last(), b.direct_chars.first()) else {
+        return false;
+    };
+    let (l, r) = (last.bounding_box(), first.bounding_box());
+    let em = l.y2 - l.y;
+    em > 0. && (l.y - r.y).abs() <= 0.05 * em && (r.x - l.x2).abs() < 0.12 * em
+        && !*first.vertical() && !*last.vertical() && first.style() == last.style()
+        && first.formula_layout_id().is_none() && last.formula_layout_id().is_none()
+        && first.char_unicode_cow().is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase())
+        && last.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+// An overlapping region may take one letter, or a narrow body box can
+// split words at both ends of a single physical line. Restore the body
+// owner before line splitting inserts spaces at the cuts.
+fn rejoin_word_ends(paras: &mut Vec<WorkingParagraph>) {
+    let mut i = 1;
+    while i + 1 < paras.len() {
+        let (prev, part, next) = (&paras[i - 1], &paras[i], &paras[i + 1]);
+        if prev.layout_id == next.layout_id && prev.scope == part.scope && prev.scope == next.scope
+            && is_body_layout_label(&part.raw_layout_label) && cut_inside_word(prev, part)
+        {
+            let letter = is_body_layout_label(&prev.raw_layout_label)
+                && part.direct_chars.iter().skip(1).all(|c| c.char_unicode_cow().is_some_and(|s| space(&s)));
+            let clipped = prev.raw_layout_label == "fallback_line" && next.raw_layout_label == "fallback_line"
+                && cut_inside_word(part, next);
+            if letter || clipped {
+                let mut middle = paras.remove(i);
+                let mut tail = paras.remove(i);
+                let head = &mut paras[i - 1];
+                if clipped {
+                    head.layout_id = middle.layout_id;
+                    head.raw_layout_label = middle.raw_layout_label;
+                }
+                head.direct_chars.append(&mut middle.direct_chars);
+                head.direct_chars.append(&mut tail.direct_chars);
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 #[derive(Default)]
@@ -1050,6 +1204,7 @@ fn process_page(
         paras[paragraph].direct_chars.push(ch);
     }
 
+    rejoin_word_ends(&mut paras);
     for p in &mut paras {
         p.update(false)?;
     }
@@ -1088,6 +1243,7 @@ fn process_page(
     if inputs.config.page_offset == 0 && lp_page.page_number().0 == 0 {
         paras = extract_masthead_labels(paras, &mut skipped, inputs.debug_ids)?;
     }
+    paras = split_algorithms(paras, inputs.debug_ids)?;
 
     let mut widths = vec![];
     for p in &paras {
@@ -1199,11 +1355,12 @@ fn process_page(
         }
     }
 
-    mark_cross_column_continuations(&mut paras);
-
     for p in &mut paras {
         p.update(p.raw_layout_label != "journal_masthead_label")?;
     }
+    // Match metadata and word boundaries on the same spaced, normalized text
+    // as translation. Raw glyphs may still contain ligatures such as ﬁ.
+    mark_cross_column_continuations(&mut paras);
 
     let final_skipped = skipped;
 
@@ -1432,6 +1589,62 @@ mod masthead_tests {
     }
 
     #[test]
+    fn a_clipped_body_row_keeps_both_ends_but_never_bridges_columns() {
+        let region = |id, label: &str, x, y, x2, y2| ParagraphFinderLayoutRegion::new(
+            LayoutId(id), BoundingBox { x, y, x2, y2 }, label.into(),
+        );
+        let lines = clipped_line_layouts(&[
+            region(1, "plain text", 180., 210., 549., 233.),
+            region(2, "fallback_line", 168., 221., 556., 232.),
+            region(3, "fallback_line", 156., 211., 310., 222.),
+            region(4, "fallback_line", 40., 221., 556., 232.),
+            region(5, "plain text", 40., 210., 148., 233.),
+            region(6, "fallback_line", 145., 211., 310., 222.),
+        ], &BoundingBox { x: 0., y: 0., x2: 612., y2: 792. });
+        assert_eq!(lines[&LayoutId(2)].id, LayoutId(1));
+        assert_eq!(lines[&LayoutId(3)].id, LayoutId(1));
+        assert!(!lines.contains_key(&LayoutId(4)));
+        assert!(!lines.contains_key(&LayoutId(6)));
+    }
+
+    #[test]
+    fn a_body_box_cutting_two_words_rejoins_the_same_unassigned_line() {
+        let run = |layout, label: &str, s: &str, x, y| WorkingParagraph {
+            layout_id: LayoutId(layout), raw_layout_label: label.into(), debug_id: "ABCDE".into(),
+            direct_chars: row_at(s, "", y, x, 1.).characters().clone(), lines: vec![],
+            bounding_box: None, scope: RenderScope::PageMainStream, unicode: None, vertical: false,
+            first_line_indent: false, render_order: None,
+        };
+        for (id, x, y, expected) in [(1, 39.02, 50., 1), (3, 39.02, 50., 3), (1, 39.6, 50., 3), (1, 39., 46., 3)] {
+            let mut rows = vec![run(1, "fallback_line", "Keywords: spec", 10., 50.),
+                run(2, "plain text", "trum, waveguide", 24., 50.),
+                run(id, "fallback_line", "s.", x, y)];
+            rejoin_word_ends(&mut rows);
+            assert_eq!(rows.len(), expected);
+            if expected == 1 {
+                assert_eq!(rows[0].raw_layout_label, "plain text");
+                assert_eq!(text_chars(&rows[0].direct_chars), "Keywords: spectrum, waveguides.");
+            }
+        }
+    }
+
+    #[test]
+    fn a_detached_last_letter_rejoins_only_at_the_same_baseline_and_word_spacing() {
+        let run = |layout, s: &str, x, y| WorkingParagraph {
+            layout_id: LayoutId(layout), raw_layout_label: "plain text".into(), debug_id: "ABCDE".into(),
+            direct_chars: row_at(s, "", y, x, 1.).characters().clone(), lines: vec![],
+            bounding_box: None, scope: RenderScope::PageMainStream, unicode: None, vertical: false,
+            first_line_indent: false, render_order: None,
+        };
+        for (x, y, count) in [(19.02, 50., 1), (19.8, 50., 3), (19., 49., 3)] {
+            let mut p = vec![run(1, "structura", 10., 50.), run(2, "l ", x, y), run(1, "design", 0., 45.)];
+            rejoin_word_ends(&mut p);
+            assert_eq!(p.len(), count);
+            if count == 1 { assert_eq!(text_chars(&p[0].direct_chars), "structural design"); }
+        }
+    }
+
+    #[test]
     fn fractional_word_gaps_do_not_fuse_a_unit_with_the_following_word() {
         let mut line = row_at("0.37", "", 10., 0., 1.);
         line.characters_mut().extend(row_at("mm", "", 10., 6.485, 1.).characters().iter().cloned());
@@ -1512,6 +1725,69 @@ mod cross_column_tests {
             vertical: false,
             first_line_indent: false,
             render_order: None,
+        }
+    }
+
+    #[test]
+    fn numbered_pseudocode_retains_indented_rows_and_translates_the_comment() {
+        let mut p = paragraph("plain text", "", BoundingBox { x: 0., y: 0., x2: 100., y2: 100. });
+        p.lines = ["2: Input: batch", "and threshold", "3: Output: scores", "4: repeat:",
+                   "for i in range (1, N)", "ˆ", "R = f(x), Predict optical response", "if MSE < v:", "D = R"]
+            .iter().enumerate().map(|(i, s)| super::masthead_tests::row(s, "", 95. - i as f64 * 5.)).collect();
+        let mut ids = super::super::paragraph_finder_inputs::RandomDebugIdSource;
+        let mut prose = p.clone();
+        prose.lines.truncate(4);
+        assert_eq!(split_algorithms(vec![prose], &mut ids).unwrap().len(), 1);
+        let steps = split_algorithms(vec![p], &mut ids).unwrap();
+        assert_eq!(steps[0].lines.len(), 2);
+        assert_eq!(steps[3].raw_layout_label, "algorithm_code");
+        assert_eq!(paragraph_text(&steps[4]), "ˆ R = f(x), ");
+        assert_eq!(paragraph_text(&steps[5]), "Predict optical response");
+        assert_eq!(steps[5].raw_layout_label, "algorithm_comment");
+        assert_eq!(steps.len(), 8);
+    }
+
+    #[test]
+    fn column_continuations_follow_geometry_even_when_the_right_column_was_extracted_first() {
+        let mut rows = vec![
+            paragraph("plain text", "the incident angle.", BoundingBox {x: 302., y: 284., x2: 536., y2: 310.}),
+            paragraph("plain text", "The features include the shape and", BoundingBox {x: 302., y: 75., x2: 536., y2: 280.}),
+            paragraph("title", "Introduction", BoundingBox {x: 50., y: 299., x2: 134., y2: 311.}),
+            paragraph("plain text", "Our instrument is sensitive to", BoundingBox {x: 50., y: 187., x2: 284., y2: 293.}),
+        ];
+        mark_cross_column_continuations(&mut rows);
+        assert_eq!(rows[0].raw_layout_label, "title");
+        assert_eq!(rows[1].raw_layout_label, "cross_column_body:0:start");
+        assert_eq!(rows[2].raw_layout_label, "cross_column_body:0:continuation");
+        assert!(paragraph_text(&rows[3]).ends_with("shape and"));
+    }
+
+    #[test]
+    fn normalized_metadata_between_columns_does_not_break_a_word() {
+        let mut rows = vec![
+            paragraph("text", "In modern opto-", BoundingBox {x: 40., y: 75., x2: 250., y2: 118.}),
+            paragraph("text", "Digital Object Identiﬁer 10.1234/xyz", BoundingBox {x: 40., y: 45., x2: 235., y2: 54.}),
+            paragraph("text", "electronics these results hold.", BoundingBox {x: 270., y: 230., x2: 480., y2: 280.}),
+        ];
+        for row in &mut rows {
+            row.unicode = Some(paragraph_text(row).replace('ﬁ', "fi"));
+        }
+        mark_cross_column_continuations(&mut rows);
+        assert_eq!(rows[0].raw_layout_label, "cross_column_body:0:start");
+        assert_eq!(rows[1].raw_layout_label, "text");
+        assert_eq!(rows[2].raw_layout_label, "cross_column_body:0:continuation");
+    }
+
+    #[test]
+    fn an_equation_introduction_and_a_doi_are_not_column_continuations() {
+        for (a,b) in [("The error is defined as:", "where w is a weight."),
+                      ("Digital Object Identifier 10.1001/abc123", "dependent on the input.")] {
+            let mut rows = vec![
+                paragraph("text", a, BoundingBox {x: 40., y: 50., x2: 250., y2: 110.}),
+                paragraph("text", b, BoundingBox {x: 270., y: 230., x2: 480., y2: 280.}),
+            ];
+            mark_cross_column_continuations(&mut rows);
+            assert!(rows.iter().all(|p| p.raw_layout_label == "text"));
         }
     }
 

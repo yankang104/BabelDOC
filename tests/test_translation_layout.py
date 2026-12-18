@@ -107,7 +107,7 @@ class BodyTranslator(LocalTranslator):
 
 class BodyQualityTest(unittest.TestCase):
     def run_pdf(self, translator, sheets=(("Apples are red.", "Oceans are blue."),), *, layout=None,
-                auto_extract_glossary=False, pool_max_workers=1, **options):
+                auto_extract_glossary=False, pool_max_workers=1, page_separator="", **options):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             source = Path(directory) / "body.pdf"
             with pymupdf.open() as pdf:
@@ -125,7 +125,7 @@ class BodyQualityTest(unittest.TestCase):
             if result.mono_pdf_path is None:
                 return result, None
             with pymupdf.open(result.mono_pdf_path) as pdf:
-                text = "".join(page.get_text() for page in pdf)
+                text = page_separator.join(page.get_text() for page in pdf)
             return result, text
 
     def test_missing_source_font_keeps_decoded_text_and_counts_one_unresolved(self):
@@ -544,6 +544,226 @@ class BodyQualityTest(unittest.TestCase):
     def test_cross_page_pair_counts_each_source_paragraph(self):
         result, _ = self.run_pdf(BodyTranslator(1), [("Apples are red.",), ("Oceans are blue.",)])
         self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [2]})
+
+    def test_cross_page_sentence_is_one_translation_and_two_physical_paragraphs(self):
+        class Passage(LocalTranslator):
+            def __init__(self):
+                self.calls = []
+
+            def llm_translate(self, prompt, **kwargs):
+                rows = json.loads(prompt.split("## Here is the input:")[-1])
+                self.calls.append(rows)
+                # Independent fragments produced an unfinished clause and a restart.
+                if len(rows) == 2:
+                    return json.dumps([{"id": 0, "output": "级联网络用于正向与"},
+                                       {"id": 1, "output": "级联网络用于正向与逆向设计。"}])
+                return json.dumps([{"id": 0, "output": "级联网络用于正向与<page-break/>逆向设计。"}])
+
+        sheets = [("Cascaded networks support forward and",), ("inverse design.",)]
+        translator, cache = Passage(), BodyCache()
+        for _ in range(2):
+            result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+            self.assertEqual(["".join(s.split()) for s in text.split("\f")], ["级联网络用于正向与", "逆向设计。"])
+            self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+        self.assertEqual(len(translator.calls), 1)
+        self.assertEqual([item["input"] for item in translator.calls[0]],
+                         ["Cascaded networks support forward and <page-break/> inverse design."])
+        self.assertEqual(cache.writes, ["batch"])
+
+    def test_cross_page_passage_with_an_interior_page_keeps_each_break_in_order(self):
+        class Passage(LocalTranslator):
+            def __init__(self):
+                self.calls = []
+
+            def llm_translate(self, prompt, **kwargs):
+                rows = json.loads(prompt.split("## Here is the input:")[-1])
+                self.calls.append(rows)
+                output = "我们将信号送入<page-break-1/>滤波器，再测量<page-break-2/>输出功率。"
+                if len(self.calls) == 1:
+                    output = output.replace("break-1", "break-2")
+                return json.dumps([{"id": 0, "output": output}])
+
+        sheets = [("We send the signal through",), ("a filter and measure the",), ("output power.",)]
+        translator, cache = Passage(), BodyCache()
+        for _ in range(2):
+            result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+            self.assertEqual(["".join(s.split()) for s in text.split("\f")],
+                             ["我们将信号送入", "滤波器，再测量", "输出功率。"])
+            self.assertEqual(result.quality["translated"], 3)
+        self.assertEqual(len(translator.calls), 2)
+        self.assertEqual(translator.calls[0], translator.calls[1])
+        self.assertEqual([row["input"] for row in translator.calls[0]], [
+            "We send the signal through <page-break-1/> a filter and measure the <page-break-2/> output power."
+        ])
+        self.assertEqual(cache.writes, ["batch"])
+
+    def test_cross_page_malformed_boundary_is_repaired_together_or_left_uncached(self):
+        class Broken(LocalTranslator):
+            def __init__(self, recover):
+                self.calls = []
+                self.recover = recover
+
+            def llm_translate(self, prompt, **kwargs):
+                if "## Here is the input:" not in prompt:
+                    self.calls.append([prompt.rsplit("Now translate the following text:", 1)[-1].strip()])
+                    return "逆向设计。"
+                items = json.loads(prompt.split("## Here is the input:")[-1])
+                self.calls.append([item["input"] for item in items])
+                output = "网络用于正向和逆向设计。"
+                if self.recover and len(self.calls) == 2:
+                    output = "网络用于正向和<page-break/>逆向设计。"
+                return json.dumps([{"id": 0, "output": output}])
+
+        sheets = [("Networks support forward and",), ("inverse design.",)]
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                translator, cache = Broken(recover), BodyCache()
+                result, text = self.run_pdf(translator, sheets, body_cache=cache)
+                self.assertEqual(len(translator.calls), 2)
+                self.assertEqual(translator.calls[0], translator.calls[1])
+                self.assertEqual(len(translator.calls[1]), 1)
+                self.assertNotIn("<page-break", text)
+                if recover:
+                    self.assertEqual("".join(text.split()), "网络用于正向和逆向设计。")
+                    self.assertEqual(cache.writes, ["batch"])
+                    self.run_pdf(translator, sheets, body_cache=cache)
+                    self.assertEqual(len(translator.calls), 2)
+                else:
+                    self.assertEqual(result.quality["pages"], [1, 2])
+                    self.assertIn("Networks support", text)
+                    self.assertIn("inverse design", text)
+                    self.assertEqual(cache.writes, [])
+
+    def test_cross_page_measurements_cannot_move_between_sides(self):
+        class Swapped(LocalTranslator):
+            def llm_translate(self, prompt, **kwargs):
+                return json.dumps([{"id": 0, "output": "波长从 900 nm 变为<page-break/>400 nm。"}])
+
+        cache = BodyCache()
+        result, text = self.run_pdf(Swapped(), [("The wavelength changes from 400 nm to",),
+                                                ("900 nm in this experiment.",)], body_cache=cache)
+        self.assertEqual(result.quality["pages"], [1, 2])
+        self.assertIn("400 nm", text)
+        self.assertIn("900 nm", text)
+        self.assertEqual(cache.writes, [])
+
+    def test_multiline_cjk_title_avoids_stranding_a_single_character(self):
+        class Layout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "doc_title", 1: "plain text"}, boxes=[
+                        YoloBox(xyxy=np.array([15., 15., 310., 120.]), conf=np.float64(1), cls=0),
+                        YoloBox(xyxy=np.array([15., 122., 310., 153.]), conf=np.float64(1), cls=1),
+                    ])
+
+        class Title(LocalTranslator):
+            def translate(self, text, **kwargs):
+                if "body paragraph" in text:
+                    return "清晰的正文段落。"
+                return "分布式光纤传感网络中信号处理方法与实验测量结果分析研究"
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "title.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=340, height=160)
+                for y, line in zip((38, 62, 86, 110), ("Principles of optical sensing", "in distributed systems", "with experiments", "and analysis")):
+                    page.insert_text((25 if y == 38 else 29, y), line, fontsize=20, fontname="hebo")
+                page.insert_text((25, 140), "A clear body paragraph.", fontsize=10)
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                Title(), source, "en", "zh-CN", Layout(), no_dual=True, output_dir=directory,
+                working_dir=Path(directory) / "work", pool_max_workers=1, auto_extract_glossary=False,
+                use_rich_pbar=False, skip_scanned_detection=True, skip_clean=True,
+            ))
+            with pymupdf.open(result.mono_pdf_path) as pdf:
+                lines = pdf[0].get_text(clip=pymupdf.Rect(0, 0, 340, 122)).strip().splitlines()
+                self.assertEqual("".join(lines), Title().translate(""))
+                self.assertEqual([len(s) for s in lines], [14, 13])
+
+    def test_section_heading_leaves_visible_space_above_cjk_body(self):
+        class Layout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult(
+                        {0: "plain text", 1: "title"},
+                        boxes=[YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=kind)
+                               for kind, area in [(0, [20., 18., 270., 37.]), (1, [20., 52., 115., 61.]),
+                                                  (0, [20., 62., 270., 99.])]],
+                    )
+
+        class Heading(LocalTranslator):
+            def translate(self, text, **kwargs):
+                return text.replace("Earlier paragraph.", "前面的正文。").replace(
+                    "METHODS", "方法").replace("Dataset preparation.", "数据集准备。")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "heading.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=300, height=130)
+                page.insert_text((25, 32), "Earlier paragraph.", fontsize=9)
+                page.insert_text((25, 60), "METHODS", fontsize=11, fontname="hebo")
+                page.insert_text((25, 70), "Dataset preparation.", fontsize=10, fontname="hebo")
+                pdf.save(source)
+            result = translate(TranslationConfig(
+                Heading(), source, "en", "zh-CN", Layout(), no_dual=True, output_dir=directory,
+                working_dir=Path(directory) / "work", pool_max_workers=1, auto_extract_glossary=False,
+                use_rich_pbar=False, skip_scanned_detection=True, skip_clean=True,
+            ))
+            with pymupdf.open(result.mono_pdf_path) as pdf:
+                page = pdf[0]
+                spans = [s for b in page.get_text("dict", flags=0)["blocks"] for ln in b["lines"] for s in ln["spans"]]
+                title = next(s for s in spans if "方法" in s["text"])
+                body = next(s for s in spans if "数据集" in s["text"])
+                self.assertGreaterEqual(title["size"], 10.9)
+                self.assertGreaterEqual(body["origin"][1] - title["origin"][1], body["size"] + 1)
+                strip = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), colorspace=pymupdf.csGRAY,
+                                        clip=pymupdf.Rect(22, 36, 49, 78))
+                ink = np.frombuffer(strip.samples, dtype=np.uint8).reshape(strip.height, strip.width) < 150
+                rows = np.flatnonzero(ink.any(axis=1))
+                self.assertGreaterEqual(np.diff(rows).max(), 5)
+
+    def test_cross_column_sentence_uses_one_id_and_returns_to_both_columns(self):
+        class Layout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "plain text"}, boxes=[
+                        YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=0)
+                        for area in ([15., 105., 160., 143.], [180., 15., 328., 47.])
+                    ])
+
+        class Passage(LocalTranslator):
+            def __init__(self):
+                self.calls = []
+
+            def llm_translate(self, prompt, **kwargs):
+                self.calls.append(prompt)
+                return json.dumps([{"id": 0, "output": "光信号经过<column-break/>一段传感光纤。"}])
+
+        translator, cache = Passage(), BodyCache()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "columns.pdf"
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=340, height=180)
+                page.insert_text((25, 125), "The signal travels through", fontsize=10)
+                page.insert_text((190, 35), "a length of sensing fiber.", fontsize=10)
+                pdf.save(source)
+            for _ in range(2):
+                result = translate(TranslationConfig(
+                    translator, source, "en", "zh-CN", Layout(), no_dual=True, body_cache=cache,
+                    output_dir=directory, working_dir=Path(directory) / "work", pool_max_workers=1,
+                    auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+                    skip_clean=True,
+                ))
+                self.assertEqual(result.quality["translated"], 2)
+                with pymupdf.open(result.mono_pdf_path) as pdf:
+                    self.assertEqual(pdf[0].get_text(clip=pymupdf.Rect(0, 95, 162, 150)).strip(), "光信号经过")
+                    self.assertEqual(pdf[0].get_text(clip=pymupdf.Rect(165, 0, 340, 60)).strip(), "一段传感光纤。")
+            self.assertEqual(len(translator.calls), 1)
+            self.assertNotIn("Keep each paragraph independent", translator.calls[0])
+            rows = json.loads(translator.calls[0].rsplit("## Here is the input:", 1)[1])
+            self.assertEqual([row["input"] for row in rows],
+                             ["The signal travels through <column-break/> a length of sensing fiber."])
+            self.assertEqual(cache.writes, ["batch"])
 
     def test_cross_column_pair_and_formula_page(self):
         class Columns:

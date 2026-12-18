@@ -540,9 +540,11 @@ fn python_string_repr(value: &str) -> String {
 }
 
 pub(crate) fn formula_hint(input: &stage::TranslateInput) -> Option<String> {
-    let entries = input
-        .placeholders
-        .iter()
+    formula_hints_for(input.placeholders.iter())
+}
+
+pub(crate) fn formula_hints_for<'a>(placeholders: impl Iterator<Item = &'a stage::InputPlaceholder>) -> Option<String> {
+    let entries = placeholders
         .filter_map(|placeholder| match placeholder {
             stage::InputPlaceholder::Formula(formula) if formula.hint_source => Some(format!(
                 "{}: {}",

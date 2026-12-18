@@ -83,6 +83,35 @@ fn preserve_formula_fragments_without_hiding_prose() {
     }
 }
 
+/// A physical break is weak evidence. Require prose on both sides and a
+/// continuation, allowing a quantity or an acronym after a connecting word.
+pub fn sentence_continues(left: &str, right: &str) -> bool {
+    let end = left.trim_end().trim_end_matches(['\'', '"', '’', '”', ')', ']', '}', '»', '」', '』']).trim_end();
+    let start = right.trim_start().trim_start_matches(['(', '“', '‘']).trim_start();
+    if end.is_empty() || start.is_empty()
+        || end.ends_with(['.', '?', '!', ':', ';', '。', '！', '？', '：', '；', '…'])
+        || !end.chars().any(char::is_alphabetic) || !start.chars().any(char::is_alphabetic)
+    {
+        return false;
+    }
+    if start.starts_with(char::is_lowercase) || start.starts_with([',', ')', ']', '–', '—']) {
+        return true;
+    }
+    let connector = end.split_whitespace().next_back().unwrap_or("").to_ascii_lowercase();
+    if !matches!(connector.as_str(), "and" | "or" | "of" | "to" | "for" | "with" | "by" | "at" |
+            "using" | "in" | "on" | "from" | "through" | "between" | "the" | "via" | "into" | "as") {
+        return false;
+    }
+    let first = start.split_whitespace().next().unwrap_or("");
+    if matches!(first, "Fig." | "Figs." | "Figure" | "Figures" | "Table" | "Tables" | "Eq." | "Eqs.")
+        && start[first.len()..].trim_start().trim_start_matches('(').starts_with(|c: char| c.is_ascii_digit())
+    {
+        return true;
+    }
+    (first.starts_with(|c: char| c.is_ascii_digit()) || first.chars().filter(|c| c.is_uppercase()).count() >= 2)
+        && start.chars().any(char::is_lowercase)
+}
+
 /// Text-only fallback for unlabelled publication furniture and bibliographies.
 /// Keep prose that merely mentions a URL, an institution or a funding agency.
 pub fn preserve_source_text(text: &str) -> bool {

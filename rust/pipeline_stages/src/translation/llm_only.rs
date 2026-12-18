@@ -16,9 +16,71 @@ use super::python_semantics::{
 use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
+pub const PAGE_BREAK: &str = "<page-break/>";
+pub const COLUMN_BREAK: &str = "<column-break/>";
+
+// A publisher may insert a whole sheet of figures or tables mid-sentence.
+// Require a caption and no intervening prose, section, bibliography or
+// unidentified region. Short axis labels and numeric cells are harmless.
+fn illustration_sheet(rows: &[ParagraphFacts]) -> bool {
+    let mut caption = false;
+    for row in rows {
+        if row.title { return false; }
+        match row.layout_label.as_deref() {
+            Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title") => caption = true,
+            Some("abandon" | "header" | "page_header" | "page_header_hybrid" | "footer" | "page_footer" | "page_footer_hybrid") => (),
+            Some("fallback_line") if row.unicode.as_deref().is_none_or(|t| t.chars().count() <= 32 && t.split_whitespace().count() <= 4) => (),
+            _ => return false,
+        }
+    }
+    caption
+}
+
+/// A cross-page batch is only a scheduling decision. Join the prose only when
+/// the next page continues an unfinished sentence, with no section in between.
+pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: ParagraphId) -> bool {
+    let left = &pages[a.page][a.index];
+    let right = &pages[b.page][b.index];
+    let adjacent = a.page + 1 == b.page
+        || (a.page + 2 == b.page && illustration_sheet(&pages[a.page + 1]));
+    if !adjacent || pages[a.page][a.index + 1..].iter()
+        .chain(&pages[b.page][..b.index]).any(|p| p.title || (p.unicode.is_some() && is_body(p.layout_label.as_deref()))
+            || matches!(p.layout_label.as_deref(), Some("title" | "doc_title" | "paragraph_title" | "title_hybrid")))
+        || [left, right].iter().any(|p| p.title || !is_body(p.layout_label.as_deref()))
+    {
+        return false;
+    }
+    super::paragraph_helpers::sentence_continues(
+        left.unicode.as_deref().unwrap_or_default(), right.unicode.as_deref().unwrap_or_default(),
+    )
+}
+
+/// Require every break exactly once and in order, before interpreting local
+/// placeholders. Reject a restart instead of editing the model's prose.
+pub fn split_passage_output<'a>(mut output: &'a str, markers: &[String]) -> Option<Vec<&'a str>> {
+    let mut parts = Vec::with_capacity(markers.len() + 1);
+    for marker in markers {
+        let (left, right) = output.split_once(marker.as_str())?;
+        parts.push(left.trim());
+        output = right;
+    }
+    parts.push(output.trim());
+    if parts.iter().any(|s| s.is_empty() || s.contains("<page-break") || s.contains("<column-break")) {
+        return None;
+    }
+    let stops = ['.', '?', '!', '。', '！', '？'];
+    for pair in parts.windows(2) {
+        let left = pair[0].trim_end_matches("</style>").trim_end();
+        let tail = left.rsplit(stops).next()?.trim();
+        if left.ends_with(stops) || (tail.chars().count() >= 6 && pair[1].starts_with(tail)) {
+            return None;
+        }
+    }
+    Some(parts)
+}
 
 const PROMPT_TEMPLATE: &str = r#"$role_block
-Translate all prose into fluent, professional $lang_out. Keep each paragraph independent. Preserve meaning, data, units, signs, citations, placeholder spelling and tag order. Keep markers with their clauses. Translate text within tags except code. Never invent tags.
+Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs, citations, placeholder spelling and tag order. Keep markers with their clauses. Translate text within tags except code. Never invent tags.
 - values maps each placeholder to the text it replaces. Put each placeholder where its value belongs in the sentence. Never translate, alter, merge, split or drop a value.
 $special_rules
 $glossary_usage_rules_block$contextual_hints_block
@@ -85,9 +147,21 @@ pub fn render_batch_prompt(
     }
     let glossary_tables_block = tables.join("\n");
     let mut values = std::collections::HashMap::new();
+    let paragraph_rule = if json_input.contains("\"layout_label\": \"cross_boundary_body\"") {
+        "This is one continuous passage. Translate each sentence once. Copy each numbered page or column break exactly once, in source order, inside the sentence. Keep text on both sides and all tags, measurements and placeholders in their original part. Never restart a sentence after a break."
+    } else if json_input.contains("\"layout_label\": \"cross_page_body\"") {
+        "This is one continuous passage. Translate the sentence spanning the page break exactly once. Copy <page-break/> exactly once inside that sentence, keeping each side's tags and placeholders on its original page. The two parts must read smoothly when concatenated. Never restart the sentence on the next page."
+    } else if json_input.contains("\"layout_label\": \"cross_column_body\"") {
+        "This is one continuous passage. Translate the sentence spanning the column break exactly once. Copy <column-break/> exactly once inside that sentence, keeping each side's tags and placeholders in its original column. The two parts must read smoothly when concatenated. Never restart the sentence in the next column."
+    } else if json_input.contains("cross_column_body:") && json_input.contains(":start\"") && json_input.contains(":continuation\"") {
+        "Translate each cross-column start/continuation pair as one continuous sentence. Return both parts in order, keeping each part’s markers and id. Do not omit or duplicate text."
+    } else {
+        "Keep each paragraph independent."
+    };
+    values.insert("paragraph_rule", paragraph_rule);
     let mut rules = String::new();
-    if json_input.contains("cross_column_body:") {
-        rules.push_str("Translate each cross-column start/continuation pair as one continuous sentence. Return both parts in order, keeping each part’s markers and id. Do not omit or duplicate text.\n");
+    if json_input.contains("- <page-break") || json_input.contains("- <column-break") {
+        rules.push_str("Read a word split by hyphenation at a break as one word. Keep the break between nearby translated words.\n");
     }
     if json_input.contains("<ref-part-") {
         rules.push_str("Translate bibliography titles and venues in context. Keep <ref-N/> fields and <ref-part-N> span boundaries exactly. Write nothing outside the spans.\n");
@@ -146,6 +220,19 @@ pub struct BatchPlan {
     pub token_count: usize,
 }
 
+impl BatchPlan {
+    pub fn markers(&self) -> Vec<String> {
+        self.paragraphs.windows(2).enumerate().map(|(i, pair)| {
+            let tag = if pair[0].page == pair[1].page { COLUMN_BREAK } else { PAGE_BREAK };
+            if self.paragraphs.len() == 2 {
+                tag.to_owned()
+            } else {
+                format!("{}-{}/>", tag.trim_end_matches("/>"), i + 1)
+            }
+        }).collect()
+    }
+}
+
 pub fn is_body(label: Option<&str>) -> bool {
     matches!(label, Some("text" | "plain text" | "paragraph_hybrid"))
         || label.is_some_and(|label| label.starts_with("cross_column_body:"))
@@ -181,6 +268,7 @@ pub fn preserve_source_layout(label: Option<&str>) -> bool {
                     | "page_footer"
                     | "page_footer_hybrid"
                     | "affiliation"
+                    | "algorithm_code"
             )
         )
 }
@@ -296,99 +384,73 @@ pub fn plan_body_batches(
         |page, index| page == 0 && byline.is_some_and(|b| b.rows.iter().any(|(i, _)| *i == index));
     let mut batches = Vec::new();
     let mut next_id = 1usize;
-    for page in 0..pages.len().saturating_sub(1) {
-        let left = pages[page]
-            .iter()
-            .enumerate()
+    // Build continuations in reading order before batching unrelated page
+    // neighbours. A column can be the end of one sentence and start of another.
+    let mut passages: Vec<Vec<ParagraphId>> = Vec::new();
+    let mut independent = Vec::new();
+    let mut previous: Option<ParagraphId> = None;
+    let mut connect = |a, b| {
+        if let Some(chain) = passages.last_mut().filter(|chain| chain.last() == Some(&a)) {
+            chain.push(b);
+        } else {
+            passages.push(vec![a, b]);
+        }
+    };
+    for (page, values) in pages.iter().enumerate() {
+        let body = values.iter().enumerate()
             .filter(|(index, p)| eligible(p, min_text_length, true, author(page, *index)))
-            .map(|(index, _)| ParagraphId { page, index })
-            .filter(|id| !translated.contains(id))
-            .last();
-        let right = pages[page + 1]
-            .iter()
-            .enumerate()
-            .find(|(index, p)| eligible(p, min_text_length, true, author(page + 1, *index)))
-            .map(|(index, _)| ParagraphId {
-                page: page + 1,
-                index,
-            })
-            .filter(|id| !translated.contains(id));
-        if let (Some(left), Some(right)) = (left, right) {
-            let token_count = [left, right]
-                .iter()
-                .map(|id| {
-                    pages[id.page][id.index]
-                        .unicode
-                        .as_deref()
-                        .unwrap_or_default()
-                })
-                .map(count_tokens)
-                .sum();
-            translated.insert(left);
-            translated.insert(right);
-            batches.push(BatchPlan {
-                kind: GroupKind::CrossPage,
-                id: next_id,
-                paragraphs: vec![left, right],
-                token_count,
-            });
-            next_id += 1;
+            .map(|(index, _)| ParagraphId { page, index }).collect::<Vec<_>>();
+        if let (Some(a), Some(&b)) = (previous, body.first()) {
+            if continues_across_pages(pages, a, b) {
+                connect(a, b);
+            } else if b.page == a.page + 1 {
+                independent.push(vec![a, b]);
+            }
+        }
+        if !body.is_empty() || !illustration_sheet(values) || previous.is_some_and(|p| p.page + 1 != page) {
+            previous = body.last().copied();
+        }
+        for pair in body.windows(2) {
+            let (a, b) = (&values[pair[0].index], &values[pair[1].index]);
+            if matches!((cross_column_part(a.layout_label.as_deref()), cross_column_part(b.layout_label.as_deref())),
+                (Some((i, "start")), Some((j, "continuation"))) if i == j)
+                && matches!((a.box_x, b.box_x), (Some(left), Some(right)) if right - left > 40.0)
+                && super::paragraph_helpers::sentence_continues(
+                    a.unicode.as_deref().unwrap_or_default(), b.unicode.as_deref().unwrap_or_default())
+            {
+                connect(pair[0], pair[1]);
+            }
         }
     }
-    for (page, values) in pages.iter().enumerate() {
-        let body = values
-            .iter()
-            .enumerate()
-            .filter(|(index, p)| eligible(p, min_text_length, true, author(page, *index)))
-            .map(|(index, _)| ParagraphId { page, index })
-            .filter(|id| !translated.contains(id))
-            .collect::<Vec<_>>();
-        for pair in body.windows(2) {
-            let first = pair[0];
-            let second = pair[1];
-            if translated.contains(&first) || translated.contains(&second) {
-                continue;
+    // Bound the size of a request even if every column contains one large
+    // paragraph. Reserve each source paragraph only once, including at a cut.
+    let mut groups = Vec::new();
+    for passage in passages {
+        for chunk in passage.chunks(6) {
+            if chunk.len() > 1 {
+                translated.extend(chunk);
+                groups.push(chunk.to_vec());
             }
-            let first_facts = &pages[first.page][first.index];
-            let second_facts = &pages[second.page][second.index];
-            let marked_pair = matches!(
-                (
-                    cross_column_part(first_facts.layout_label.as_deref()),
-                    cross_column_part(second_facts.layout_label.as_deref()),
-                ),
-                (Some((first_group, "start")), Some((second_group, "continuation")))
-                    if first_group == second_group
-            );
-            if !marked_pair
-                || !matches!((first_facts.box_x, second_facts.box_x), (Some(left), Some(right)) if right - left > 40.0)
-            {
-                continue;
-            }
-            let y1 = first_facts.box_y2;
-            let y2 = second_facts.box_y2;
-            if !matches!((y1, y2), (Some(a), Some(b)) if b - a > 20.0) {
-                continue;
-            }
-            let token_count = [first, second]
-                .iter()
-                .map(|id| {
-                    pages[id.page][id.index]
-                        .unicode
-                        .as_deref()
-                        .unwrap_or_default()
-                })
-                .map(count_tokens)
-                .sum();
-            translated.insert(first);
-            translated.insert(second);
-            batches.push(BatchPlan {
-                kind: GroupKind::CrossColumn,
-                id: next_id,
-                paragraphs: vec![first, second],
-                token_count,
-            });
-            next_id += 1;
         }
+    }
+    for pair in independent {
+        if pair.iter().all(|id| !translated.contains(id)) {
+            translated.extend(&pair);
+            groups.push(pair);
+        }
+    }
+    groups.sort_by_key(|ids| (ids[0].page == ids.last().unwrap().page, ids[0].page, ids[0].index));
+    for paragraphs in groups {
+        let kind = if paragraphs[0].page == paragraphs.last().unwrap().page {
+            GroupKind::CrossColumn
+        } else {
+            GroupKind::CrossPage
+        };
+        let token_count = paragraphs.iter().map(|id| {
+            count_tokens(pages[id.page][id.index].unicode.as_deref().unwrap_or_default())
+        }).sum();
+        batches.push(BatchPlan { kind, id: next_id, paragraphs, token_count });
+        next_id += 1;
     }
     for (page, values) in pages.iter().enumerate() {
         let mut group = Vec::new();
@@ -660,6 +722,104 @@ mod cross_column_tests {
             box_x: Some(x),
             box_y2: Some(y2),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_an_uninterrupted_unfinished_sentence_crosses_the_page() {
+        let a = ParagraphId { page: 0, index: 0 };
+        let b = ParagraphId { page: 1, index: 1 };
+        for (end, label, start, join) in [
+            ("forward and", "figure_caption", "inverse design", true),
+            ("predict the response through", "footer", "FEM with a mesh", true),
+            ("the model with", "page_header", "AE layers performed well.", true),
+            ("the range from", "page_header", "400 nm to 800 nm", true),
+            ("the response.", "footer", "FEM analysis", false),
+            ("measurement results", "footer", "NEW SECTION", false),
+            ("the image", "page_header", "(input) to the response", true),
+            ("as follows:", "page_header", "where x is a variable", false),
+            ("last sentence.)", "footer", "more prose", false),
+            ("unfinished", "title_hybrid", "another section", false),
+            ("unfinished", "plain text", "after an intervening paragraph", false),
+            ("unfinished", "page_header", "New paragraph.", false),
+        ] {
+            let pages = vec![vec![paragraph(1, "text", end, 0., 30.)], vec![
+                paragraph(2, label, " intervening ", 0., 800.), paragraph(3, "plain text", start, 0., 700.)]];
+            assert_eq!(continues_across_pages(&pages, a, b), join, "{end} / {label} / {start}");
+        }
+    }
+
+    #[test]
+    fn speculative_page_pair_cannot_claim_one_half_of_a_column_continuation() {
+        let pages = vec![
+            vec![paragraph(0, "text", "The first page ends.", 20., 45.)],
+            vec![paragraph(1, "cross_column_body:0:start", "We measure the output of", 20., 35.),
+                 paragraph(2, "cross_column_body:0:continuation", "another system.", 280., 500.)],
+            vec![paragraph(3, "text", "The final page.", 20., 500.)],
+        ];
+        let plans = plan_batches(&pages, 1);
+        let column = plans.iter().find(|p| p.kind == GroupKind::CrossColumn).unwrap();
+        assert_eq!(column.paragraphs, [ParagraphId { page: 1, index: 0 }, ParagraphId { page: 1, index: 1 }]);
+        let ids: Vec<_> = plans.iter().flat_map(|p| &p.paragraphs).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.into_iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn a_middle_fragment_can_continue_both_a_page_and_a_column() {
+        let pages = vec![
+            vec![paragraph(0, "text", "The best model is", 300., 60.)],
+            vec![paragraph(1, "cross_column_body:0:start", "selected. Cross validation", 20., 500.),
+                 paragraph(2, "cross_column_body:0:continuation", "is performed on", 300., 500.)],
+            vec![paragraph(3, "text", "the training set.", 20., 500.)],
+        ];
+        let plans = plan_batches(&pages, 1);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].paragraphs.len(), 4);
+        assert_eq!(plans[0].kind, GroupKind::CrossPage);
+        let markers = plans[0].markers();
+        assert_eq!(markers, ["<page-break-1/>", "<column-break-2/>", "<page-break-3/>"]);
+        let good = "最佳模型<page-break-1/>已选出。交叉验证<column-break-2/>使用<page-break-3/>训练集。";
+        assert_eq!(split_passage_output(good, &markers).unwrap().len(), 4);
+        assert!(split_passage_output(&good.replace("<column-break-2/>", ""), &markers).is_none());
+        assert!(split_passage_output(&good.replace("-1/>", "-3/>"), &markers).is_none());
+        assert!(split_passage_output(&good.replace("使用", ""), &markers).is_none());
+    }
+
+    #[test]
+    fn a_figure_sheet_can_interrupt_a_sentence_but_a_section_or_blank_page_cannot() {
+        let figure = paragraph(1, "figure_caption", "Figure 2. Model performance.", 30., 200.);
+        for (middle, joined) in [
+            (vec![figure.clone(), paragraph(2, "fallback_line", "42.8", 53., 210.)], true),
+            (vec![figure.clone(), paragraph(2, "title", "Results", 30., 700.)], false),
+            (vec![figure.clone(), paragraph(2, "fallback_line", "An unrelated line of running prose.", 20., 110.)], false),
+            (vec![], false),
+        ] {
+            let pages = vec![vec![paragraph(0, "text", "As shown in", 30., 70.)], middle,
+                vec![paragraph(3, "text", "Fig. 3, the error decreases.", 30., 720.)]];
+            let batches = plan_batches(&pages, 1);
+            assert_eq!(batches.iter().any(|b| b.kind == GroupKind::CrossPage), joined);
+        }
+    }
+
+    #[test]
+    fn independent_page_does_not_steal_a_later_continuation() {
+        let pages: Vec<_> = ["The summary ends.", "The result depends on", "the measured power."]
+            .into_iter().enumerate().map(|(i,s)| vec![paragraph(i, "text", s, 10., 100.)]).collect();
+        let plans = plan_batches(&pages, 1);
+        assert!(plans.iter().any(|p| p.kind == GroupKind::CrossPage && p.paragraphs[0].page == 1));
+        assert_eq!(plans.iter().map(|p| p.paragraphs.len()).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn require_one_boundary_inside_the_sentence_without_a_restart() {
+        assert_eq!(split_passage_output("正向和 <page-break/> 逆向设计。", &[PAGE_BREAK.into()]), Some(vec!["正向和", "逆向设计。"]));
+        assert_eq!(split_passage_output("传播到<column-break/>输出端。", &[COLUMN_BREAK.into()]), Some(vec!["传播到", "输出端。"]));
+        assert_eq!(split_passage_output("传播到<page-break/>输出端。", &[COLUMN_BREAK.into()]), None);
+        for output in ["没有分页符", "<page-break/>只有后半句", "只有前半句<page-break/>",
+            "重复<page-break/>分页<page-break/>符", "已结束。</style><page-break/>再次翻译。",
+            "此前一句。网络用于正向与<page-break/>网络用于正向与逆向设计。"] {
+            assert_eq!(split_passage_output(output, &[PAGE_BREAK.into()]), None, "{output}");
         }
     }
 
