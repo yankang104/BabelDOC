@@ -511,6 +511,30 @@ fn caption_and_citation_markers_are_not_extra_measurements() {
 }
 
 #[test]
+fn count_words_can_be_written_as_digits_without_relaxing_measurement_checks() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let mut input = TranslateInput {
+        text: "Nineteen holes, two elliptical, four modes at {v1}, group 31.".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "1.282 μm".into(), hint_source: true,
+        })],
+        original_tokens: vec![],
+    };
+    for valid in ["第31组，19个孔，2个椭圆孔，{v1} 时有4种模式。", "19个孔，两个椭圆孔，四种模式 {v1}，第31组。"] {
+        assert!(parse_output(&input, valid).is_some(), "{valid}");
+    }
+    for bad in ["第31组，18个孔 {v1}", "第31组，2个孔，2个纤芯 {v1}", "4种模式 {v1}",
+                "第31组，19 μm {v1}", "第31组，4% {v1}", "第31组，19个孔 {v1} {v1}"] {
+        assert!(parse_output(&input, bad).is_none(), "{bad}");
+    }
+    input.text = "Fig. {v1} Four super modes".into();
+    assert!(parse_output(&input, "图 {v1} 4种超模").is_some());
+    input.text = "Twenty-four modes at {v1}".into();
+    assert!(parse_output(&input, "{v1} 时有4种模式").is_none());
+}
+
+#[test]
 fn reordered_measurements_still_pass() {
     use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
     let input = TranslateInput {
@@ -622,6 +646,62 @@ fn rich_text_is_bound_to_the_local_style_by_its_delimiters() {
         }])
     );
     assert!(parse_output(&input, "<b1>标题").is_none());
+    assert!(parse_output(&input, "<b1>标题</b1></b1>").is_none());
+}
+
+#[test]
+fn recover_only_whitespace_styles_attached_to_an_identifiable_object() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, RichInput};
+    let style = |id: i64, source: &str| InputPlaceholder::Rich(RichInput {
+        id, composition_index: id as usize, left: format!("<style id='{id}'>"),
+        right: "</style>".into(), left_pattern: String::new(), right_pattern: String::new(),
+        source_text: source.into(),
+    });
+    let mut input = TranslateInput {
+        text: "Fig. {v1}<style id='2'> </style>Test samples".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 1, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "4.".into(), hint_source: true,
+        }), style(2, "   ")],
+        original_tokens: vec![],
+    };
+    let expected = parse_output(&input, "图 {v1}<style id='2'> </style>测试样本").unwrap();
+    for output in ["图 {v1}测试样本", "图 {v1} 测试样本"] {
+        assert_eq!(parse_output(&input, output), Some(expected.clone()));
+    }
+    for bad in ["图 测试样本", "图 {v1}</style>测试样本", "图 {v1}<style id='2'>测试样本",
+                "图 {v1}<style id='3'> </style>测试样本"] {
+        assert!(parse_output(&input, bad).is_none(), "{bad}");
+    }
+    input.text = "<style id='1'>.1784</style><style id='2'> </style><style id='3'> </style><style id='4'>(2014).</style>".into();
+    input.placeholders = vec![style(1, ".1784"), style(2, " "), style(3, " "), style(4, "(2014).")];
+    let expected = parse_output(&input, &input.text).unwrap();
+    assert_eq!(parse_output(&input, "<style id='1'>.1784</style><style id='4'>(2014).</style>"), Some(expected));
+    assert!(parse_output(&input, "<style id='1'>.1784</style> (2014).").is_none());
+    input.text = "Heading <style id='2'> </style>Title".into();
+    input.placeholders = vec![style(2, " ")];
+    assert!(parse_output(&input, "标题").is_none());
+}
+
+#[test]
+fn bind_an_unambiguous_decimal_literal_back_to_its_source_glyphs() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let mut input = TranslateInput {
+        text: "Creative Commons Attribution {v1}International License".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 3, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "4.0".into(), hint_source: true,
+        })],
+        original_tokens: vec![],
+    };
+    let expected = parse_output(&input, "署名 {v1} 国际许可").unwrap();
+    assert_eq!(parse_output(&input, "署名 4.0 国际许可"), Some(expected));
+    for bad in ["署名 3.0 国际许可", "署名 4.00 国际许可", "署名 14.0 国际许可", "署名 -4.0 国际许可",
+                "署名 4.0% 国际许可", "署名 4.0 4.0 国际许可", "署名 4.0 μm 国际许可", "署名 {v2} 4.0 国际许可"] {
+        assert!(parse_output(&input, bad).is_none(), "{bad}");
+    }
+    input.text.push_str(" and 4.0");
+    assert!(parse_output(&input, "署名 4.0 国际许可").is_none());
 }
 
 #[test]

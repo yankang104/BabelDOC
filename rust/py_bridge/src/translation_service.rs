@@ -8,7 +8,64 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyTuple},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Batch and repair pools share a stop condition, separate from user cancellation.
+/// A failed request closes admission before releasing its permit. Already admitted
+/// requests can still return through the normal validation and cache path.
+#[derive(Clone, Default)]
+pub(crate) struct BodyRequests(Arc<OnceLock<PyErr>>);
+
+impl BodyRequests {
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn finish(&self) -> PyResult<()> {
+        match self.0.get() {
+            Some(error) => Err(Python::attach(|py| error.clone_ref(py))),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn request(
+        &self,
+        pool: &TranslatorPoolPair,
+        job: String,
+        args: Py<PyTuple>,
+        priority: i64,
+        admitted: impl FnOnce() -> bool + Send,
+        handle_content_filter: bool,
+    ) -> Result<Option<Py<PyAny>>, CallbackError> {
+        let _permit = pool.gate.acquire(priority).await;
+        if !admitted() || self.stopped() {
+            return Ok(None);
+        }
+        match pool.dispatch("request_body", job, args, None).await {
+            Err(CallbackError::Python(error)) => {
+                let fatal = Python::attach(|py| -> PyResult<bool> {
+                    // Control-flow exceptions propagate immediately. The ordinary
+                    // translator handles content filters as an individual outcome.
+                    if !error.is_instance_of::<pyo3::exceptions::PyException>(py) {
+                        return Ok(false);
+                    }
+                    if handle_content_filter {
+                        let class = py.import("babeldoc.babeldoc_exception.BabelDOCException")?
+                            .getattr("ContentFilterError")?;
+                        return Ok(!error.is_instance(py, &class));
+                    }
+                    Ok(true)
+                }).map_err(CallbackError::Python)?;
+                if !fatal {
+                    return Err(CallbackError::Python(error));
+                }
+                let _ = self.0.set(error);
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+}
 
 pub struct TranslatorPoolPair {
     service: PythonService,
@@ -50,17 +107,26 @@ impl TranslatorPoolPair {
         if !admitted() {
             return Ok(None);
         }
+        self.dispatch(method, job.into(), args, kwargs).await.map(Some)
+    }
+
+    async fn dispatch(
+        &self,
+        method: &str,
+        job: String,
+        args: Py<PyTuple>,
+        kwargs: Option<Py<PyDict>>,
+    ) -> Result<Py<PyAny>, CallbackError> {
         self.service
             .request(Request {
                 stage: self.stage.clone(),
-                job: job.into(),
+                job,
                 service: "translator".into(),
                 method: method.into(),
                 args,
                 kwargs,
             })
             .await
-            .map(Some)
     }
 
     pub fn readings(&self) -> crate::priority_gate::GateReadings {

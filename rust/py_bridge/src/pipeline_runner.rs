@@ -401,6 +401,7 @@ impl PipelineSession {
             flag,
             monitor,
             None,
+            0,
         )?;
         self.state = Some(PipelineSessionState::Translation(next));
         Ok(counts)
@@ -654,6 +655,7 @@ impl PipelineSession {
         }
 
         let skip_translation = config.getattr("skip_translation")?.extract::<bool>()?;
+        let page_offset = stages["paragraph"]["page_offset"].as_u64().unwrap_or(0);
         let stage = crate::production_stages::build_typesetting_stage(&stages["typesetting"], &mapper)?;
         let typesetting_monitor = monitor.clone_ref(py);
         let typesetting_flag = flag.clone();
@@ -678,7 +680,7 @@ impl PipelineSession {
                         crate::translation::llm_only::process(
                             py, doc, config, shared_context.bind(py), &mapper,
                             dispatcher_a, dispatcher_b, translation_service,
-                            flag.clone(), monitor.clone_ref(py), Some(drafts),
+                            flag.clone(), monitor.clone_ref(py), Some(drafts), page_offset,
                         ).map(|(doc, _)| doc)
                     } else {
                         crate::translation::ordinary::process(
@@ -719,6 +721,9 @@ impl PipelineSession {
             capture_ir(&ts_doc, &capture_paths, "typesetting")?;
         }
         let mut writer_doc = typesetting_into_writer(ts_doc);
+        if !skip_translation {
+            log_unrendered(&writer_doc, page_offset);
+        }
         let result = write_part(
             py,
             &mut writer_doc,
@@ -731,6 +736,38 @@ impl PipelineSession {
         );
         self.state = Some(PipelineSessionState::Writer(writer_doc));
         result
+    }
+}
+
+// Keep the public quality summary stable while identifying the stage at which
+// a physical paragraph failed, using the original page number in split jobs.
+fn log_unrendered(doc: &WriterIrDocument, page_offset: u64) {
+    use babeldoc_ir::{
+        ParagraphTranslationOutcome as Translation, ParagraphTypesettingOutcome as Layout,
+        PassthroughReason as Reason, SkipTranslationReason,
+    };
+    for page in doc.pages() {
+        for (index, paragraph) in page.paragraphs().iter().enumerate() {
+            if matches!(paragraph.origin(), ParagraphOrigin::ContentFilterHint { .. }) {
+                continue;
+            }
+            let (stage, reason) = match paragraph.translation_outcome() {
+                Translation::Translated { .. } => ("layout", match paragraph.typesetting_outcome() {
+                    Layout::Fitted { .. } => continue,
+                    Layout::MissingBoxFallback { .. } => "missing_box",
+                    Layout::ExhaustedNoFit { .. } => "no_fit",
+                    Layout::PartialRenderFailed { .. } => "partial_render",
+                    Layout::MissingStyleSkipped => "missing_style",
+                    Layout::PassthroughPreserved => "source_preserved",
+                }),
+                Translation::Passthrough { reason: Reason::Skipped {
+                    reason: SkipTranslationReason::MissingFontStyle { .. },
+                }, .. } => ("not_submitted", "missing_font_style"),
+                _ => continue,
+            };
+            log::warn!(target: "babeldoc.translation", "page={} paragraph={} stage={stage} reason={reason}",
+                page_offset + u64::from(page.page_number().0) + 1, index + 1);
+        }
     }
 }
 

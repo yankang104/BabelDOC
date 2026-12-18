@@ -3,7 +3,7 @@ use super::{BodyRequest, BodyResponse, llm_only::{AppliedLlmParagraph, apply_out
 use crate::{
     callbacks::{self, CancelFlag, ProgressError, PythonProgress, PythonService, Recorder},
     font_mapper::FontMapperHandle,
-    translation_service::TranslatorPoolPair,
+    translation_service::{BodyRequests, TranslatorPoolPair},
 };
 use babeldoc_ir::{
     BoundingBox, CharacterStyle, FormulaPool, GraphicOp, GraphicOpPool, GraphicState,
@@ -1014,32 +1014,41 @@ fn combine_reference_jobs(jobs: &mut [Job]) {
     }
 }
 
+type ExpandedOutput<'a> = (usize, usize, &'a stage::TranslateInput, Option<Cow<'a, str>>);
+
+fn restore_fields<'a>(fragment: &ReferenceFragment, part: &'a str) -> Option<Cow<'a, str>> {
+    // Check marker multiplicity before inserting any original metadata. A
+    // missing field must not look like the model returned the source verbatim.
+    if part.matches("<ref-").count() != fragment.protected.len() || part.contains("</ref-") {
+        return None;
+    }
+    let mut text = Cow::Borrowed(part);
+    for (token, value) in &fragment.protected {
+        let (before, after) = text.split_once(token)?;
+        text = Cow::Owned(format!("{before}{value}{after}"));
+    }
+    Some(text)
+}
+
 fn reference_outputs<'a>(
     fragments: &'a [ReferenceFragment],
     output: &'a str,
-) -> Vec<(usize, usize, &'a stage::TranslateInput, Cow<'a, str>)> {
-    let parts = reference::reference_parts(output).unwrap_or_default();
+) -> Vec<ExpandedOutput<'a>> {
+    let parts = reference::reference_parts(output).filter(|parts| parts.len() == fragments.len());
     fragments.iter().enumerate()
         .filter(|(_, fragment)| !fragment.metadata_only)
         .map(|(index, fragment)| {
-            let mut text = Cow::Borrowed(parts.get(index).copied().unwrap_or(&fragment.input.text));
-            for (token, value) in &fragment.protected {
-                let Some((before, after)) = text.split_once(token) else {
-                    text = Cow::Borrowed(&fragment.input.text);
-                    break;
-                };
-                text = Cow::Owned(format!("{before}{value}{after}"));
-            }
+            let text = parts.as_ref().and_then(|parts| restore_fields(fragment, parts[index]));
             (fragment.page, fragment.paragraph, &fragment.input, text)
         }).collect()
 }
 
 pub(crate) fn expanded_job_output<'a>(
     job: &'a Job, input: &'a stage::TranslateInput, output: &'a str,
-) -> Vec<(usize, usize, &'a stage::TranslateInput, Cow<'a, str>)> {
+) -> Vec<ExpandedOutput<'a>> {
     match &job.reference {
         Some(fragments) => reference_outputs(fragments, output),
-        None => vec![(job.page, job.paragraph, input, Cow::Borrowed(output))],
+        None => vec![(job.page, job.paragraph, input, Some(Cow::Borrowed(output)))],
     }
 }
 
@@ -1665,6 +1674,7 @@ pub fn process(
                     .collect(),
             };
             let mut page_error = None;
+            let requests = BodyRequests::default();
             let mut current_page = None;
             let mut submitted = 0usize;
             let mut response_by_id = HashMap::new();
@@ -1672,7 +1682,7 @@ pub fn process(
             // Keep one waiting request per worker so the gate can immediately refill,
             // without queuing an entire book ahead of completed paragraphs.
             loop {
-                while page_error.is_none() && tasks.len() < workers.saturating_mul(2) {
+                while page_error.is_none() && !requests.stopped() && tasks.len() < workers.saturating_mul(2) {
                     let Some(job) = jobs.next() else { break };
                     if current_page != Some(job.page) {
                         current_page = Some(job.page);
@@ -1729,7 +1739,7 @@ pub fn process(
                         input.text.clone()
                     };
                     let admitted = spawn_request(
-                        &mut tasks, Arc::clone(&pool), job.clone(), request_text, supports_llm,
+                        &mut tasks, Arc::clone(&pool), requests.clone(), job.clone(), request_text, supports_llm,
                         flag.clone(), progress.clone(),
                     );
                     submitted += 1;
@@ -1757,7 +1767,7 @@ pub fn process(
                 for (page, paragraph, input, text) in expanded_job_output(&job, input, &response.raw) {
                     let src = &source_document.pages()[page].paragraphs()[paragraph];
                     let slot = &mut tracking.page[page].paragraph[paragraph];
-                    let applied = apply_output(src, input, &text, TranslationPath::Ordinary, None, slot)?;
+                    let applied = apply_output(src, input, text.as_deref(), TranslationPath::Ordinary, slot)?.0;
                     accepted &= applied.send_draft(drafts.as_ref(), page, paragraph, src)?;
                     response_by_id.insert((page, paragraph), AppliedOutcome::Response(applied));
                 }
@@ -1769,6 +1779,7 @@ pub fn process(
                 return Err(error);
             }
             flag.checkpoint()?;
+            requests.finish()?;
             Ok((response_by_id, tracking))
         });
         match result {
@@ -1970,6 +1981,7 @@ enum RequestOutcome {
 fn spawn_request(
     tasks: &mut tokio::task::JoinSet<PyResult<Option<(Job, RequestOutcome)>>>,
     pool: Arc<TranslatorPoolPair>,
+    requests: BodyRequests,
     job: Job,
     input: String,
     llm: bool,
@@ -1982,10 +1994,10 @@ fn spawn_request(
         let priority = 1_048_576 - job.token_count as i64;
         let request_id = format!("translate:{}:{}", job.page, job.paragraph);
         let args = request.args(job.token_count)?;
-        let result = match pool.request("request_body", request_id, args, None, priority, || {
+        let result = match requests.request(&pool, request_id, args, priority, || {
             let _ = admitted_tx.send(());
             !flag.is_cancelled()
-        }).await {
+        }, true).await {
             Ok(Some(value)) => RequestOutcome::Response(request.response(value)?),
             Ok(None) => return Ok(None),
             Err(crate::callbacks::CallbackError::Python(error)) => {
@@ -2027,9 +2039,10 @@ mod tests {
         let parts = reference_outputs(&fragments, text);
         assert_eq!(parts.len(), 1);
         assert_eq!((parts[0].0, parts[0].1), (2, 0));
-        assert_eq!(parts[0].3, "Signaux 2024");
-        for missing in [text.replace("<ref-1/>", ""), String::new()] {
-            assert_eq!(reference_outputs(&fragments, &missing)[0].3, "Signals 2024");
+        assert_eq!(parts[0].3.as_deref(), Some("Signaux 2024"));
+        for invalid in [text.replace("<ref-1/>", ""), text.replace("<ref-1/>", "<ref-1/><ref-1/>"),
+                        text.replace("<ref-1/>", "<ref-0/>"), String::new()] {
+            assert!(reference_outputs(&fragments, &invalid)[0].3.is_none());
         }
     }
 }

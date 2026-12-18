@@ -4,7 +4,7 @@
 //! bridge's I/O-bound adapter; the data shape and deterministic request policy
 //! live here so the LLM-only fallback can reuse them.
 
-use std::num::NonZeroUsize;
+use std::{borrow::Cow, num::NonZeroUsize};
 
 use babeldoc_ir::{
     AddDebugInformationIrDocument, AddDebugInformationParagraphContent, FormulaDisposition,
@@ -221,6 +221,32 @@ fn normalize_measurement(value: &str) -> String {
         .collect()
 }
 
+// A bare integer before a Chinese classifier can be the translation of a
+// spelled-out count. Never spend such a count on a unit, decimal, or sign.
+fn count_words(prose: &str) -> [usize; 21] {
+    const WORDS: [&str; 21] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen", "twenty",
+    ];
+    let mut counts = [0; 21];
+    for word in prose.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '‐' | '‑' | '_')) {
+        if let Some(i) = WORDS.iter().position(|w| word.eq_ignore_ascii_case(w)) {
+            counts[i] += 1;
+        }
+    }
+    counts
+}
+
+fn quantity_pattern() -> &'static regex::Regex {
+    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let unit = measurement_unit_pattern();
+        let number = r"[+−-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:\s*[×x]\s*10\s*\^?\s*[+−-]?\d+)?";
+        regex::Regex::new(&format!(r"{number}(?:\s*{unit})?")).expect("measurement pattern is valid")
+    });
+    &QUANTITY
+}
+
 fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
     if !input.placeholders.iter().any(|p| matches!(p,
         InputPlaceholder::Formula(f) if is_measurement_source(&f.source_chars))) {
@@ -229,7 +255,7 @@ fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
     // parse_output binds each marker to its immutable source glyphs. Compare
     // only literal numbers outside those markers on both sides. Re-parsing
     // their contents as prose miscounts Fig. 7., [12] and stacked indices.
-    let literal_values = |text: &str| {
+    let literal_prose = |text: &str| {
         let mut prose = text.to_owned();
         for placeholder in &input.placeholders {
             match placeholder {
@@ -241,46 +267,177 @@ fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
                 }
             }
         }
-        static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            let unit = measurement_unit_pattern();
-            let number = r"[+−-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:\s*[×x]\s*10\s*\^?\s*[+−-]?\d+)?";
-            regex::Regex::new(&format!(r"{number}(?:\s*{unit})?")).expect("measurement pattern is valid")
-        });
         static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").expect("tag and citation pattern is valid")
         });
-        let without_tags = TAGS.replace_all(&prose, " ");
-        let mut values = QUANTITY.find_iter(&without_tags)
-            .map(|found| normalize_measurement(found.as_str()))
-            .collect::<Vec<_>>();
-        values.sort();
-        values
+        TAGS.replace_all(&prose, " ").into_owned()
     };
-    literal_values(&input.text) == literal_values(output)
+    let source = literal_prose(&input.text);
+    let target = literal_prose(output);
+    let mut expected = std::collections::HashMap::<String, usize>::new();
+    for value in quantity_pattern().find_iter(&source) {
+        *expected.entry(normalize_measurement(value.as_str())).or_default() += 1;
+    }
+    let mut words = None;
+    // Match mandatory literals first, then allow one extra count per source word.
+    let mut counts = Vec::new();
+    for found in quantity_pattern().find_iter(&target) {
+        let value = normalize_measurement(found.as_str());
+        if target[found.end()..].trim_start().starts_with(['个', '個', '种', '種', '组', '組', '项', '項', '类', '類', '条', '條', '次', '对', '對']) {
+            counts.push(value);
+        } else if let Some(n) = expected.get_mut(&value).filter(|n| **n > 0) {
+            *n -= 1;
+        } else {
+            return false;
+        }
+    }
+    for value in counts {
+        if let Some(n) = expected.get_mut(&value).filter(|n| **n > 0) {
+            *n -= 1;
+        } else if let Ok(i) = value.parse::<usize>()
+            && i.to_string() == value
+            && let Some(n) = words.get_or_insert_with(|| count_words(&source)).get_mut(i).filter(|n| **n > 0)
+        {
+            *n -= 1;
+        } else {
+            return false;
+        }
+    }
+    expected.values().all(|n| *n == 0)
 }
 
-/// Resolve the positions of local objects in translated reading order.
-pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
-    if output.trim().is_empty() || !preserves_measurement_values(input, output) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputError {
+    Empty,
+    MissingFormula,
+    InvalidStyle,
+    DuplicateMarker,
+    MeasurementMismatch,
+    InvalidReference,
+    Unassigned,
+    Unchanged,
+    NoTranslatedText,
+}
+
+impl OutputError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Empty => "empty_output",
+            Self::MissingFormula => "missing_formula",
+            Self::InvalidStyle => "invalid_style",
+            Self::DuplicateMarker => "duplicate_marker",
+            Self::MeasurementMismatch => "measurement_mismatch",
+            Self::InvalidReference => "invalid_reference",
+            Self::Unassigned => "unassigned_id",
+            Self::Unchanged => "unchanged",
+            Self::NoTranslatedText => "no_translated_text",
+        }
+    }
+}
+
+// A styled separator is a real source object (sometimes even linked). Restore
+// it at its original boundary, never discard the style or guess a prose offset.
+fn after_marker(text: &str, marker: &InputPlaceholder) -> Option<usize> {
+    let (left, right) = match marker {
+        InputPlaceholder::Formula(f) => (f.token.as_str(), None),
+        InputPlaceholder::Rich(r) => (r.left.as_str(), Some(r.right.as_str())),
+    };
+    let (prefix, tail) = text.split_once(left)?;
+    if tail.contains(left) {
         return None;
     }
+    let end = prefix.len() + left.len();
+    Some(match right {
+        None => end,
+        Some(close) => end + tail.find(close)? + close.len(),
+    })
+}
+
+/// Only recover objects whose identity and position are both known. The
+/// result still goes through the full marker, quantity and echo checks.
+fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(output);
+    for pair in input.placeholders.windows(2) {
+        let InputPlaceholder::Rich(space) = &pair[1] else { continue };
+        if space.source_text.is_empty() || !space.source_text.chars().all(|c| c == ' ')
+            || text.contains(&space.left) {
+            continue;
+        }
+        let Some(source_end) = after_marker(&input.text, &pair[0]) else { continue };
+        let separator = format!("{} {}", space.left, space.right);
+        if !input.text[source_end..].starts_with(&separator) {
+            continue;
+        }
+        let Some(end) = after_marker(&text, &pair[0]) else { continue };
+        let skip = text[end..].starts_with(' ') as usize;
+        text.to_mut().replace_range(end..end + skip, &separator);
+    }
+
+    // A version such as 4.0 may be copied from `values` in place of its
+    // marker. Require one object, one exact standalone decimal and no unit.
+    let mut formulas = input.placeholders.iter().filter_map(|item| match item {
+        InputPlaceholder::Formula(f) => Some(f),
+        _ => None,
+    });
+    if let (Some(f), None) = (formulas.next(), formulas.next())
+        && !text.contains(&f.token) && !text.contains("{v")
+        && let Some((a, b)) = f.source_chars.split_once('.')
+        && !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+        && !input.text.contains(&f.source_chars)
+        && let Some((before, after)) = text.split_once(&f.source_chars)
+        && !after.contains(&f.source_chars)
+        && !before.ends_with(|c: char| c.is_alphanumeric() || ".+-−".contains(c))
+        && !before.trim_end().ends_with(['+', '-', '−', '±'])
+        && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || ".%％‰°".contains(c))
+        && !after.trim_start().starts_with(|c: char| c.is_ascii_alphabetic() || "%％‰°μµΩ".contains(c))
+        && quantity_pattern().find_at(&text, before.len()).is_some_and(|m| m.as_str() == f.source_chars)
+    {
+        text = Cow::Owned(format!("{before}{}{after}", f.token));
+    }
+    text
+}
+
+pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
+    try_parse_output(input, output).ok().map(|(_, parts)| parts)
+}
+
+/// Resolve local objects before comparing values so a dropped marker is
+/// distinguishable from a changed quantity in the response diagnostics.
+pub fn try_parse_output<'a>(
+    input: &TranslateInput,
+    output: &'a str,
+) -> Result<(Cow<'a, str>, Vec<ParsedPart>), OutputError> {
+    if output.trim().is_empty() {
+        return Err(OutputError::Empty);
+    }
+    let output = restore_output_markers(input, output);
     let mut markers = Vec::with_capacity(input.placeholders.len());
     let mut token_offsets = std::collections::HashMap::<&str, usize>::new();
+    let mut closings = std::collections::HashMap::<&str, usize>::new();
     for placeholder in &input.placeholders {
-        let token = match placeholder {
-            InputPlaceholder::Formula(f) => &f.token,
-            InputPlaceholder::Rich(r) => &r.left,
+        let (token, missing) = match placeholder {
+            InputPlaceholder::Formula(f) => (&f.token, OutputError::MissingFormula),
+            InputPlaceholder::Rich(r) => {
+                *closings.entry(&r.right).or_default() += 1;
+                (&r.left, OutputError::InvalidStyle)
+            }
         };
         let from = token_offsets.entry(token).or_default();
-        let start = *from + output.get(*from..)?.find(token)?;
+        let start = *from + output[*from..].find(token).ok_or(missing)?;
         *from = start + token.len();
         markers.push((start, token.len(), placeholder));
+    }
+    if token_offsets.iter().any(|(token, end)| output[*end..].contains(*token)) {
+        return Err(OutputError::DuplicateMarker);
+    }
+    if closings.iter().any(|(token, count)| output.matches(*token).count() != *count) {
+        return Err(OutputError::InvalidStyle);
     }
     markers.sort_unstable_by_key(|&(start, _, _)| start);
     let mut parts = Vec::new();
     let mut cursor = 0;
     for (start, len, placeholder) in markers {
-        let preceding = output.get(cursor..start)?;
+        let preceding = output.get(cursor..start).ok_or(OutputError::InvalidStyle)?;
         if !preceding.is_empty() {
             parts.push(ParsedPart::Text(preceding.to_owned()));
         }
@@ -290,7 +447,7 @@ pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPa
                 composition_index: f.composition_index,
             },
             InputPlaceholder::Rich(r) => {
-                let (text, _) = output[cursor..].split_once(&r.right)?;
+                let (text, _) = output[cursor..].split_once(&r.right).ok_or(OutputError::InvalidStyle)?;
                 cursor += text.len() + r.right.len();
                 ParsedPart::Rich {
                     composition_index: r.composition_index,
@@ -303,7 +460,10 @@ pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPa
     if cursor < output.len() {
         parts.push(ParsedPart::Text(output[cursor..].to_owned()));
     }
-    Some(parts)
+    if !preserves_measurement_values(input, &output) {
+        return Err(OutputError::MeasurementMismatch);
+    }
+    Ok((output, parts))
 }
 
 /// Render the exact glossary table format used by ILTranslator.
