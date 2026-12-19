@@ -979,9 +979,9 @@ fn restore_fields<'a>(fragment: &ReferenceFragment, part: &'a str) -> Option<Cow
 
 fn reference_outputs<'a>(
     fragments: &'a [ReferenceFragment],
-    output: &'a str,
+    output: Option<&'a str>,
 ) -> Vec<ExpandedOutput<'a>> {
-    let parts = reference::reference_parts(output).filter(|parts| parts.len() == fragments.len());
+    let parts = output.and_then(reference::reference_parts).filter(|parts| parts.len() == fragments.len());
     fragments.iter().enumerate()
         .filter(|(_, fragment)| !fragment.metadata_only)
         .map(|(index, fragment)| {
@@ -991,11 +991,11 @@ fn reference_outputs<'a>(
 }
 
 pub(crate) fn expanded_job_output<'a>(
-    job: &'a Job, input: &'a stage::TranslateInput, output: &'a str,
+    job: &'a Job, input: &'a stage::TranslateInput, output: Option<&'a str>,
 ) -> Vec<ExpandedOutput<'a>> {
     match &job.reference {
         Some(fragments) => reference_outputs(fragments, output),
-        None => vec![(job.page, job.paragraph, input, Some(Cow::Borrowed(output)))],
+        None => vec![(job.page, job.paragraph, input, output.map(Cow::Borrowed))],
     }
 }
 
@@ -1715,7 +1715,7 @@ pub fn process(
                     RequestOutcome::Response(response) => response,
                 };
                 let mut accepted = true;
-                for (page, paragraph, input, text) in expanded_job_output(&job, input, &response.raw) {
+                for (page, paragraph, input, text) in expanded_job_output(&job, input, response.raw.as_deref()) {
                     let src = &source_document.pages()[page].paragraphs()[paragraph];
                     let slot = &mut tracking.page[page].paragraph[paragraph];
                     let applied = apply_output(src, input, text.as_deref(), TranslationPath::Ordinary, slot)?.0;
@@ -1987,13 +1987,13 @@ mod tests {
                 protected: vec![("<ref-1/>".into(), "2024".into())], metadata_only: false },
         ];
         let text = "<ref-part-0><ref-0/></ref-part-0><ref-part-1>Signaux <ref-1/></ref-part-1>";
-        let parts = reference_outputs(&fragments, text);
+        let parts = reference_outputs(&fragments, Some(text));
         assert_eq!(parts.len(), 1);
         assert_eq!((parts[0].0, parts[0].1), (2, 0));
         assert_eq!(parts[0].3.as_deref(), Some("Signaux 2024"));
         for invalid in [text.replace("<ref-1/>", ""), text.replace("<ref-1/>", "<ref-1/><ref-1/>"),
                         text.replace("<ref-1/>", "<ref-0/>"), String::new()] {
-            assert!(reference_outputs(&fragments, &invalid)[0].3.is_none());
+            assert!(reference_outputs(&fragments, Some(&invalid))[0].3.is_none());
         }
     }
 }

@@ -98,7 +98,7 @@ impl PendingBatch {
         let rows = self.outputs.into_iter().enumerate().map(|(id, output)| {
             serde_json::json!({"id": id, "output": output.expect("all outputs accepted")})
         }).collect::<Vec<_>>();
-        self.response.raw = serde_json::to_string(&rows).map_err(py_error)?;
+        self.response.raw = Some(serde_json::to_string(&rows).map_err(py_error)?);
         Python::attach(|py| self.response.commit(translator.bind(py)))
     }
 }
@@ -117,6 +117,7 @@ fn py_error(error: impl std::fmt::Display) -> PyErr {
 type ParagraphMap = HashMap<(usize, usize), AppliedParagraph>;
 
 enum BatchFailure {
+    RequestRejected,
     Reply(OutputError),
     MissingGlossaryTerm(GlossaryEntry),
     Measurement {
@@ -132,6 +133,7 @@ enum BatchFailure {
 impl BatchFailure {
     fn code(&self) -> &'static str {
         match self {
+            Self::RequestRejected => "http_400",
             Self::Reply(issue) => issue.code(),
             Self::MissingGlossaryTerm(_) => "missing_glossary_term",
             Self::Measurement { .. } => OutputError::MeasurementMismatch.code(),
@@ -164,6 +166,23 @@ impl BatchFailure {
             Self::Measurement { fragment, difference, .. } => Some(format!("{MEASUREMENT_REPAIR}\nPhysical fragment {fragment}: {difference}. Restore missing literals, omit extra ones. A dash means none. Do not copy this diagnostic.")),
             Self::MissingGlossaryTerm(entry) => Some(format!("Translate the full clause containing \"{}\". Use the complete term \"{}\" exactly as given. Keep any associated quantity with it.", entry.source, entry.target)),
             _ => None,
+        }
+    }
+}
+
+impl BodyResponse {
+    fn batch_outputs(&self, count: usize) -> Vec<Option<String>> {
+        match &self.raw {
+            Some(reply) => stage::interpret_response(reply.trim(), count),
+            None => vec![None; count],
+        }
+    }
+
+    fn tracking(&self) -> ordinary_stage::LlmTracking {
+        ordinary_stage::LlmTracking {
+            input: self.request.text.clone(),
+            output: self.raw.clone().unwrap_or_default(),
+            ..Default::default()
         }
     }
 }
@@ -215,17 +234,22 @@ impl AppliedJob {
     fn parse(
         job: &ordinary::Job,
         input: &ordinary_stage::TranslateInput,
-        output: Option<&str>,
+        reply: Result<&str, BatchFailure>,
         document: &StylesAndFormulasIrDocument,
         slot: &mut ordinary_stage::ParagraphTracking,
         terms: Option<&TermCheck<'_>>,
     ) -> PyResult<Self> {
         let mut parts = Vec::new();
-        let mut error = None;
+        let (output, mut error) = match reply {
+            Ok(text) => (Some(text), None),
+            Err(failure) => (None, Some(failure)),
+        };
         let mut restored = false;
-        for (page, paragraph, input, text) in
-            ordinary::expanded_job_output(job, input, output.unwrap_or_default())
-        {
+        for (page, paragraph, input, text) in ordinary::expanded_job_output(job, input, output) {
+            if output.is_none() {
+                parts.push(((page, paragraph), AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText)));
+                continue;
+            }
             let src = &document.pages()[page].paragraphs()[paragraph];
             let (mut applied, failure) = apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?;
             if let AppliedParagraph::Translated { text: accepted, .. } = &applied {
@@ -247,9 +271,7 @@ impl AppliedJob {
             }
             parts.push(((page, paragraph), applied));
         }
-        if output.is_none() {
-            error = Some(BatchFailure::Reply(OutputError::Unassigned));
-        } else if output.is_some_and(|s| s.trim().is_empty()) {
+        if output.is_some_and(|s| s.trim().is_empty()) {
             error = Some(BatchFailure::Reply(OutputError::Empty));
         }
         if let Some(issue) = &error
@@ -326,7 +348,7 @@ fn parse_joined_passage(
     write_tracking: bool,
     terms: &TermCheck<'_>,
 ) -> PyResult<Result<Vec<AppliedJob>, BatchFailure>> {
-    let outputs = stage::interpret_response(response.raw.trim(), 1);
+    let outputs = response.batch_outputs(1);
     let parts = outputs[0].as_deref().and_then(|s| stage::split_passage_output(s, &work.batch.markers()));
     let mut parsed = Vec::with_capacity(work.jobs.len());
     let mut error = None;
@@ -344,12 +366,10 @@ fn parse_joined_passage(
         slot.multi_paragraph_id = Some(work.batch.id);
         slot.multi_paragraph_index = Some(0);
         if write_tracking {
-            slot.llm_translate_trackers.push(ordinary_stage::LlmTracking {
-                input: work.prompt.clone(), output: response.raw.clone(), ..Default::default()
-            });
+            slot.llm_translate_trackers.push(response.tracking());
         }
         let Some(parts) = parts.as_ref() else {
-            BatchFailure::InvalidBreak.record(&mut error);
+            error = Some(if response.raw.is_none() { BatchFailure::RequestRejected } else { BatchFailure::InvalidBreak });
             continue;
         };
         // The ordinary parser sees only the local marker map, so also check
@@ -364,7 +384,7 @@ fn parse_joined_passage(
             BatchFailure::CrossedMarker.record(&mut error);
             continue;
         }
-        let mut result = AppliedJob::parse(job, input, Some(parts[i]), document, slot, None)?;
+        let mut result = AppliedJob::parse(job, input, Ok(parts[i]), document, slot, None)?;
         if let Some(mut failure) = result.error.take() {
             if let BatchFailure::Measurement { fragment, .. } = &mut failure {
                 *fragment = i + 1;
@@ -974,17 +994,14 @@ pub fn process(
                             let Repair { job, input, tracker, batch, pos, previous } = repair;
                             let slot = tracker.slot(&mut result_tracking);
                             if write_tracking {
-                                slot.llm_translate_trackers.push(ordinary_stage::LlmTracking {
-                                    input: response.request.text.clone(),
-                                    output: response.raw.clone(),
-                                    ..Default::default()
-                                });
+                                slot.llm_translate_trackers.push(response.tracking());
                             }
-                            let mut result = AppliedJob::parse(&job, &input, Some(&response.raw), source_doc, slot, Some(&terms))?;
+                            let reply = response.raw.as_deref().ok_or(BatchFailure::RequestRejected);
+                            let mut result = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                             let accepted = result.error.is_none();
                             log::warn!(target: "babeldoc.translation",
                                 "{} batch={batch} id={pos} stage=single cache_hit={} has_han={} repair={} reason={}",
-                                BatchFailure::location(result.error.as_ref(), &job, page_number), response.hit, contains_han(&response.raw),
+                                BatchFailure::location(result.error.as_ref(), &job, page_number), response.hit, response.raw.as_deref().is_some_and(contains_han),
                                 if accepted { "accepted" } else { "rejected" }, result.error.as_ref().map_or("ok", BatchFailure::code));
                             if !accepted {
                                 repairing.remove(&batch);
@@ -999,7 +1016,7 @@ pub fn process(
                             result.publish(source_doc, &mut applied, drafts.as_ref())?;
                             if accepted {
                                 if let Some(batch_cache) = repairing.get_mut(&batch) {
-                                    batch_cache.outputs[pos] = Some(response.raw.clone());
+                                    batch_cache.outputs[pos] = response.raw.clone();
                                     if batch_cache.outputs.iter().all(Option::is_some) {
                                         let ready = repairing.remove(&batch).expect("pending batch");
                                         if !ready.response.hit {
@@ -1038,7 +1055,8 @@ pub fn process(
                                     BatchFailure::location(Some(&failure), &work.jobs[0], page_number), work.batch.id, work.batch.kind);
                                 if retry {
                                     work.flow = PassageFlow::Repair { original_prompt: response.request.text };
-                                    if let Some(pos) = work.prompt.rfind("\n## Here is the input:\n") {
+                                    if !matches!(failure, BatchFailure::RequestRejected)
+                                        && let Some(pos) = work.prompt.rfind("\n## Here is the input:\n") {
                                         let markers = work.batch.markers().join(" ");
                                         let correction = if let Some(instruction) = failure.repair_instruction() {
                                             format!("\n{instruction}\nCount fragments from 1, splitting at each break. Return one id with each break exactly once in order: {markers}. Translate both sides once, in source order. Keep clauses, markers, measurements and formulas on their source side of each break.")
@@ -1061,7 +1079,7 @@ pub fn process(
                         progress.report(work.jobs.len() as u64, None).map_err(|e| e.into_python())?;
                         continue;
                     }
-                    let mut outputs = stage::interpret_response(response.raw.trim(), work.input_count);
+                    let mut outputs = response.batch_outputs(work.input_count);
                     let mut submitted = outputs.iter_mut().enumerate();
                     let mut cacheable = true;
                     let batch = work.batch.id;
@@ -1088,13 +1106,13 @@ pub fn process(
                         slot.multi_paragraph_id = Some(batch);
                         slot.multi_paragraph_index = Some(pos);
                         if write_tracking {
-                            slot.llm_translate_trackers.push(ordinary_stage::LlmTracking {
-                                input: work.prompt.clone(),
-                                output: response.raw.clone(),
-                                ..Default::default()
-                            });
+                            slot.llm_translate_trackers.push(response.tracking());
                         }
-                        let previous = AppliedJob::parse(&job, &input, text.as_deref(), source_doc, slot, Some(&terms))?;
+                        let reply = match &response.raw {
+                            None => Err(BatchFailure::RequestRejected),
+                            Some(_) => text.as_deref().ok_or(BatchFailure::Reply(OutputError::Unassigned)),
+                        };
+                        let previous = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                         let Some(issue) = &previous.error else {
                             if previous.restored {
                                 log::info!(target: "babeldoc.translation",

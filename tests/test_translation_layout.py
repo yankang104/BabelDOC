@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import tempfile
@@ -7,7 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import numpy as np
+import openai
 import pymupdf
 from babeldoc.babeldoc_exception.BabelDOCException import ExtractTextError
 from babeldoc.docvision.base_doclayout import YoloBox
@@ -103,6 +106,34 @@ class BodyTranslator(LocalTranslator):
         if self.count >= 2:
             text = text.replace("Oceans are blue.", "海洋是蓝色的。")
         return text
+
+
+class RejectingTranslator(BodyTranslator):
+    def __init__(self, *, reject_batch=True, reject_single=None, code=None, param=None):
+        super().__init__(2)
+        self.reject_batch = reject_batch
+        self.reject_single = reject_single
+        self.batches = []
+        self.singles = []
+        message = "The request could not be processed. Please check the request parameters."
+        if code == "context_length_exceeded":
+            message = "The input exceeds the context window."
+        body = {"message": message, "type": "invalid_request_error", "code": code, "param": param}
+        response = httpx.Response(400, request=httpx.Request("POST", "https://translator.invalid"), json={"error": body})
+        self.rejection = openai.BadRequestError(message, response=response, body=body)
+
+    def llm_translate(self, prompt, **kwargs):
+        if "## Here is the input:" in prompt:
+            inputs = [row["input"] for row in json.loads(prompt.rsplit("## Here is the input:", 1)[1])]
+            self.batches.append(inputs)
+            if self.reject_batch and ("Apples are red." in inputs or "<page-break/>" in inputs[0]):
+                raise self.rejection
+        else:
+            source = prompt.rsplit("Now translate the following text:", 1)[1].strip()
+            self.singles.append(source)
+            if source == self.reject_single:
+                raise self.rejection
+        return super().llm_translate(prompt, **kwargs)
 
 
 class BodyQualityTest(unittest.TestCase):
@@ -962,6 +993,98 @@ class BodyQualityTest(unittest.TestCase):
             with patch.object(ResultMerger, "_merge_pdfs", side_effect=OSError("disk full")):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     ResultMerger(config).merge_results({0: part})
+
+    def test_rejected_body_batch_rebuilds_cache_only_after_all_singles_pass(self):
+        for code in (None, "context_length_exceeded"):
+            with self.subTest(code=code):
+                translator, cache = RejectingTranslator(code=code), BodyCache()
+                for _ in range(2):
+                    result, text = self.run_pdf(translator, body_cache=cache)
+                    self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+                    self.assertEqual("".join(text.split()), "苹果是红色的。海洋是蓝色的。")
+                self.assertEqual(translator.batches, [["Apples are red.", "Oceans are blue."]])
+                self.assertCountEqual(translator.singles, translator.batches[0])
+                self.assertCountEqual(cache.writes, ["llm-single", "llm-single", "batch"])
+
+    def test_rejected_body_single_keeps_original_and_continues_other_batches(self):
+        sheets = [("Apples are red.", "Oceans are blue."),
+                  ("Apples are red. Oceans are blue.", "Oceans are blue. Apples are red."),
+                  ("Apples are red. Apples are red.", "Oceans are blue. Oceans are blue.")]
+        translator, cache = RejectingTranslator(reject_single="Apples are red."), BodyCache()
+        with self.assertLogs("babeldoc.translation", level="INFO") as logs:
+            result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 5, "unresolved": 1, "pages": [1]})
+        self.assertEqual(len(translator.batches), 4)
+        self.assertEqual(translator.singles, ["Apples are red."])
+        self.assertEqual(cache.writes, ["batch"] * 3)
+        first, middle, last = text.split("\f")
+        self.assertIn("Apples are red.", first)
+        self.assertIn("海洋", first)
+        self.assertIn("苹果", middle)
+        self.assertIn("海洋", last)
+        self.assertRegex("\n".join(logs.output), r"page=1 paragraph=1 .*stage=single .*reason=http_400")
+        self.assertNotIn("Apples", "\n".join(logs.output))
+
+    def test_rejected_body_repair_keeps_accepted_neighbor_without_caching_partial_batch(self):
+        translator, cache = RejectingTranslator(reject_batch=False, reject_single="Apples are red."), BodyCache()
+        translator.bad_batch = '[{"id":1,"output":"海水呈蓝色。"}]'
+        result, text = self.run_pdf(translator, body_cache=cache)
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        self.assertEqual(translator.singles, ["Apples are red."])
+        self.assertIn("海水呈蓝色。", text)
+        self.assertIn("Apples are red.", text)
+        self.assertEqual(cache.writes, [])
+
+    def test_rejected_body_partial_batch_reuses_only_the_successful_single(self):
+        translator, cache = RejectingTranslator(reject_single="Oceans are blue."), BodyCache()
+        result, text = self.run_pdf(translator, body_cache=cache, pool_max_workers=2)
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        self.assertIn("苹果是红色的。", text)
+        self.assertIn("Oceans are blue.", text)
+        self.assertCountEqual(translator.singles, ["Apples are red.", "Oceans are blue."])
+        self.assertEqual(cache.writes, ["llm-single"])
+        retry = RejectingTranslator()
+        result, text = self.run_pdf(retry, body_cache=cache)
+        self.assertEqual(retry.singles, ["Oceans are blue."])
+        self.assertEqual(result.quality["outcome"], "complete")
+        self.assertIn("海洋是蓝色的。", text)
+        self.assertCountEqual(cache.writes, ["llm-single", "llm-single", "batch"])
+
+    def test_rejected_body_repair_propagates_cancellation_auth_and_failover_exhaustion(self):
+        response = httpx.Response(401, request=httpx.Request("POST", "https://translator.invalid"))
+        auth_error = openai.AuthenticationError("Invalid API key", response=response, body=None)
+        for failure in (asyncio.CancelledError(), auth_error, RuntimeError("LLM_FAILOVER_EXHAUSTED")):
+            with self.subTest(failure=type(failure)):
+                translator, cache = RejectingTranslator(), BodyCache()
+                with patch.object(translator, "translate", side_effect=failure):
+                    with self.assertRaises(type(failure)):
+                        self.run_pdf(translator, sheets=[("Apples are red.",)], body_cache=cache)
+                self.assertEqual(translator.singles, ["Apples are red."])
+                self.assertEqual(cache.writes, [])
+
+    def test_rejected_body_passage_stays_joined_and_reports_both_pages(self):
+        sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
+        translator, cache = RejectingTranslator(), BodyCache()
+        with self.assertLogs("babeldoc.translation", level="INFO") as logs:
+            result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
+        initial, retry = translator.batches
+        self.assertEqual(initial, retry)
+        self.assertIn("<page-break/>", initial[0])
+        self.assertEqual(translator.singles, [])
+        self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
+        self.assertEqual(cache.writes, [])
+        self.assertIn("reason=http_400 retry=false", "\n".join(logs.output))
+
+    def test_rejected_body_configuration_still_stops_with_original_error(self):
+        for code, param in [("unsupported_parameter", None), (None, "model"), ("insufficient_quota", None)]:
+            with self.subTest(code=code, param=param):
+                translator, cache = RejectingTranslator(code=code, param=param), BodyCache()
+                with self.assertRaises(openai.BadRequestError) as caught:
+                    self.run_pdf(translator, body_cache=cache)
+                self.assertIs(caught.exception, translator.rejection)
+                self.assertEqual(translator.singles, [])
+                self.assertEqual(cache.writes, [])
 
     def test_network_failure_never_commits(self):
         class Offline(BodyTranslator):

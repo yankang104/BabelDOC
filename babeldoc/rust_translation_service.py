@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from typing import Any
+
+from openai import BadRequestError
+
+
+def _can_retry_by_paragraph(error: BadRequestError) -> bool:
+    if error.code in ("context_length_exceeded", "input_too_long"):
+        return True
+    if error.code not in (None, "invalid_request_error") or error.param is not None:
+        return False
+    return (
+        error.type in (None, "invalid_request_error")
+        and isinstance(error.body, dict)
+        and error.body.get("message") == "The request could not be processed. Please check the request parameters."
+    )
 
 
 class RustTranslatorService:
@@ -116,7 +131,7 @@ class RustTranslatorService:
 
     def request_body(
         self, kind: str, text: str, params: dict
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, bool] | None:
         cache = self.translation_config.body_cache
         if cache is not None:
             response = cache.get(kind, text)
@@ -124,8 +139,17 @@ class RustTranslatorService:
                 return response, True
         if kind == "batch":
             params = {**params, "body_batch": True}
-        request = self.translate if kind == "plain" else self.llm_translate
-        return request(text, params, ignore_cache=cache is not None), False
+        if kind == "plain":
+            return self.translate(text, params, ignore_cache=cache is not None), False
+        try:
+            return self.llm_translate(text, params, ignore_cache=cache is not None), False
+        except BadRequestError as error:
+            if not _can_retry_by_paragraph(error):
+                raise
+            logging.getLogger("babeldoc.translation").warning(
+                "HTTP 400 kind=%s code=%s request_id=%s", kind, error.code, error.request_id
+            )
+            return None
 
     def commit_body(self, kind: str, text: str, accepted_response: str) -> None:
         cache = self.translation_config.body_cache

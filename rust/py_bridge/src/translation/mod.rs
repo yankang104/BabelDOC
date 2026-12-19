@@ -27,20 +27,25 @@ impl BodyRequest {
     }
 
     fn response(self, value: Py<PyAny>) -> PyResult<BodyResponse> {
-        let (raw, hit) = Python::attach(|py| value.extract::<(String, bool)>(py))?;
+        let reply = Python::attach(|py| value.extract::<Option<(String, bool)>>(py))?;
+        let (raw, hit) = match reply {
+            Some((text, hit)) => (Some(text), hit),
+            None => (None, false),
+        };
         Ok(BodyResponse { request: self, raw, hit })
     }
 }
 
 struct BodyResponse {
     request: BodyRequest,
-    raw: String,
+    raw: Option<String>,
     hit: bool,
 }
 
 impl BodyResponse {
     fn commit(self, service: &Bound<'_, PyAny>) -> PyResult<()> {
-        service.call_method1("commit_body", (self.request.kind, self.request.text, self.raw))?;
+        let accepted = self.raw.expect("only accepted replies can be committed");
+        service.call_method1("commit_body", (self.request.kind, self.request.text, accepted))?;
         Ok(())
     }
 }
