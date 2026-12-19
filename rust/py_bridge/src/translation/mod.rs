@@ -14,6 +14,12 @@ struct BodyRequest {
     text: String,
 }
 
+#[derive(FromPyObject)]
+enum BodyReply {
+    Received(String, bool),
+    Rejected { can_resend: bool },
+}
+
 impl BodyRequest {
     fn args(&self, count: usize) -> PyResult<Py<pyo3::types::PyTuple>> {
         Python::attach(|py| {
@@ -27,12 +33,12 @@ impl BodyRequest {
     }
 
     fn response(self, value: Py<PyAny>) -> PyResult<BodyResponse> {
-        let reply = Python::attach(|py| value.extract::<Option<(String, bool)>>(py))?;
-        let (raw, hit) = match reply {
-            Some((text, hit)) => (Some(text), hit),
-            None => (None, false),
+        let reply = Python::attach(|py| value.extract::<BodyReply>(py))?;
+        let (raw, hit, can_resend) = match reply {
+            BodyReply::Received(text, hit) => (Some(text), hit, false),
+            BodyReply::Rejected { can_resend } => (None, false, can_resend),
         };
-        Ok(BodyResponse { request: self, raw, hit })
+        Ok(BodyResponse { request: self, raw, hit, can_resend })
     }
 }
 
@@ -40,6 +46,7 @@ struct BodyResponse {
     request: BodyRequest,
     raw: Option<String>,
     hit: bool,
+    can_resend: bool,
 }
 
 impl BodyResponse {

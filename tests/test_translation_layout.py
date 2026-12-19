@@ -994,15 +994,59 @@ class BodyQualityTest(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     ResultMerger(config).merge_results({0: part})
 
+    def test_rejected_body_resends_identical_batch_once_and_caches_valid_reply(self):
+        translator, cache = RejectingTranslator(), BodyCache()
+        reply = '[{"id":0,"output":"苹果是红色的。"},{"id":1,"output":"海洋是蓝色的。"}]'
+        with patch.object(translator, "llm_translate", side_effect=[translator.rejection, reply]) as send:
+            for _ in range(2):
+                result, text = self.run_pdf(translator, body_cache=cache)
+                self.assertEqual(result.quality["outcome"], "complete")
+                self.assertEqual("".join(text.split()), "苹果是红色的。海洋是蓝色的。")
+        initial, resent = send.call_args_list
+        self.assertEqual(initial, resent)
+        self.assertTrue(initial.kwargs["rate_limit_params"]["body_batch"])
+        self.assertEqual(cache.writes, ["batch"])
+
+    def test_rejected_body_resend_repairs_only_missing_translation(self):
+        translator, cache = RejectingTranslator(), BodyCache()
+        replies = [translator.rejection, '[{"id":1,"output":"海水呈蓝色。"}]', "苹果是红色的。"]
+        with patch.object(translator, "llm_translate", side_effect=replies) as send:
+            result, text = self.run_pdf(translator, body_cache=cache)
+        initial, resent, repair = send.call_args_list
+        self.assertEqual(initial, resent)
+        self.assertEqual(repair.args[0].rsplit("Now translate the following text:", 1)[1].strip(), "Apples are red.")
+        self.assertEqual(result.quality["outcome"], "complete")
+        self.assertEqual("".join(text.split()), "苹果是红色的。海水呈蓝色。")
+
+    def test_rejected_body_resend_propagates_fatal_errors_without_singles(self):
+        translator, cache = RejectingTranslator(), BodyCache()
+        failure = RejectingTranslator(code="unsupported_parameter").rejection
+        with patch.object(translator, "llm_translate", side_effect=[translator.rejection, failure]) as send:
+            with self.assertRaises(openai.BadRequestError) as caught:
+                self.run_pdf(translator, body_cache=cache)
+        self.assertIs(caught.exception, failure)
+        initial, resent = send.call_args_list
+        self.assertEqual(initial, resent)
+        self.assertEqual(cache.writes, [])
+
     def test_rejected_body_batch_rebuilds_cache_only_after_all_singles_pass(self):
-        for code in (None, "context_length_exceeded"):
-            with self.subTest(code=code):
+        for code, headers, attempts in [
+            (None, {}, 2),
+            ("context_length_exceeded", {}, 1),
+            ("input_too_long", {}, 1),
+            (None, {"x-should-retry": "true"}, 1),
+            (None, {"x-should-retry": "false"}, 1),
+            (None, {"Retry-After": "120"}, 1),
+            (None, {"Retry-After-Ms": "1500"}, 1),
+        ]:
+            with self.subTest(code=code, headers=headers):
                 translator, cache = RejectingTranslator(code=code), BodyCache()
+                translator.rejection.response.headers.update(headers)
                 for _ in range(2):
                     result, text = self.run_pdf(translator, body_cache=cache)
                     self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
                     self.assertEqual("".join(text.split()), "苹果是红色的。海洋是蓝色的。")
-                self.assertEqual(translator.batches, [["Apples are red.", "Oceans are blue."]])
+                self.assertEqual(translator.batches, [["Apples are red.", "Oceans are blue."]] * attempts)
                 self.assertCountEqual(translator.singles, translator.batches[0])
                 self.assertCountEqual(cache.writes, ["llm-single", "llm-single", "batch"])
 
@@ -1014,7 +1058,7 @@ class BodyQualityTest(unittest.TestCase):
         with self.assertLogs("babeldoc.translation", level="INFO") as logs:
             result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
         self.assertEqual(result.quality, {"outcome": "partial", "translated": 5, "unresolved": 1, "pages": [1]})
-        self.assertEqual(len(translator.batches), 4)
+        self.assertEqual(len(translator.batches), 5)
         self.assertEqual(translator.singles, ["Apples are red."])
         self.assertEqual(cache.writes, ["batch"] * 3)
         first, middle, last = text.split("\f")
@@ -1075,6 +1119,15 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
         self.assertEqual(cache.writes, [])
         self.assertIn("reason=http_400 retry=false", "\n".join(logs.output))
+
+    def test_rejected_body_oversized_passage_is_never_cut_or_resent(self):
+        sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
+        translator = RejectingTranslator(code="context_length_exceeded")
+        result, text = self.run_pdf(translator, sheets, page_separator="\f")
+        self.assertEqual(len(translator.batches), 1)
+        self.assertEqual(translator.singles, [])
+        self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
+        self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
 
     def test_rejected_body_configuration_still_stops_with_original_error(self):
         for code, param in [("unsupported_parameter", None), (None, "model"), ("insufficient_quota", None)]:

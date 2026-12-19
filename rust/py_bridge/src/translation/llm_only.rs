@@ -42,7 +42,7 @@ use std::{
 const MEASUREMENT_REPAIR: &str = "The previous translation changed numeric data. Copy each literal number, sign, unit and chemical formula exactly as written, with the same number of occurrences. Keep the original formula even if the glossary translates its name. Keep journal volume numbers inside their original style tags. For protected values, copy only the placeholder and never add its expansion.";
 
 enum PassageFlow {
-    Separate,
+    Separate { resent: bool },
     Joined,
     Repair { original_prompt: String },
 }
@@ -346,6 +346,7 @@ fn parse_joined_passage(
     document: &StylesAndFormulasIrDocument,
     tracking: &mut stage::DocumentTracking,
     write_tracking: bool,
+    retry_on_failure: bool,
     terms: &TermCheck<'_>,
 ) -> PyResult<Result<Vec<AppliedJob>, BatchFailure>> {
     let outputs = response.batch_outputs(1);
@@ -402,7 +403,7 @@ fn parse_joined_passage(
             if let Some(last) = slot.llm_translate_trackers.last_mut() {
                 last.has_error = true;
                 last.error_message = reason.code().to_owned();
-                last.fallback_to_translate = matches!(work.flow, PassageFlow::Joined);
+                last.fallback_to_translate = retry_on_failure;
             }
         }
         return Ok(Err(reason));
@@ -823,7 +824,7 @@ pub fn process(
             input_count: json_items.len(),
             tracker_group: group,
             skipped_count,
-            flow: if joined { PassageFlow::Joined } else { PassageFlow::Separate },
+            flow: if joined { PassageFlow::Joined } else { PassageFlow::Separate { resent: false } },
         });
     }
     let planned = works
@@ -1033,9 +1034,21 @@ pub fn process(
                             continue;
                         }
                     };
-                    if !matches!(work.flow, PassageFlow::Separate) {
-                        if !response.hit { counters_out.2.fetch_add(1, Ordering::Relaxed); }
-                        match parse_joined_passage(&work, &response, source_doc, &mut result_tracking, write_tracking, &terms)? {
+                    if !response.hit {
+                        counters_out.2.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let PassageFlow::Separate { resent } = &mut work.flow {
+                        if response.can_resend && !*resent && !requests.stopped() {
+                            log::warn!(target: "babeldoc.translation",
+                                "batch={} stage=batch reason=http_400 resend=true", work.batch.id);
+                            *resent = true;
+                            pending.push_front(work);
+                            continue;
+                        }
+                    } else {
+                        let retry = matches!(work.flow, PassageFlow::Joined)
+                            && (response.raw.is_some() || response.can_resend) && !requests.stopped();
+                        match parse_joined_passage(&work, &response, source_doc, &mut result_tracking, write_tracking, retry, &terms)? {
                             Ok(parts) => {
                                 for part in parts { part.publish(source_doc, &mut applied, drafts.as_ref())?; }
                                 let repaired = matches!(work.flow, PassageFlow::Repair { .. });
@@ -1049,7 +1062,6 @@ pub fn process(
                             }
                             Err(failure) => {
                                 let reason = failure.code();
-                                let retry = matches!(work.flow, PassageFlow::Joined) && !requests.stopped();
                                 log::warn!(target: "babeldoc.translation",
                                     "{} batch={} stage={:?} reason={reason} retry={retry}",
                                     BatchFailure::location(Some(&failure), &work.jobs[0], page_number), work.batch.id, work.batch.kind);
@@ -1213,9 +1225,6 @@ pub fn process(
                             }
                             Ok(Completed::Done(Repair { job, input, tracker, batch, pos, previous }, response))
                         });
-                    }
-                    if !response.hit {
-                        counters_out.2.fetch_add(1, Ordering::Relaxed);
                     }
                     if cacheable {
                         if outputs.iter().any(Option::is_none) {

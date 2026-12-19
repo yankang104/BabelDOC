@@ -5,21 +5,32 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from dataclasses import dataclass
 from typing import Any
 
 from openai import BadRequestError
 
 
-def _can_retry_by_paragraph(error: BadRequestError) -> bool:
+@dataclass(frozen=True)
+class BodyRejection:
+    can_resend: bool
+
+
+def _classify_body_rejection(error: BadRequestError) -> BodyRejection | None:
     if error.code in ("context_length_exceeded", "input_too_long"):
-        return True
+        return BodyRejection(can_resend=False)
     if error.code not in (None, "invalid_request_error") or error.param is not None:
-        return False
-    return (
+        return None
+    if (
         error.type in (None, "invalid_request_error")
         and isinstance(error.body, dict)
         and error.body.get("message") == "The request could not be processed. Please check the request parameters."
-    )
+    ):
+        headers = error.response.headers
+        retry_directed = headers.get("x-should-retry", "").strip().lower() in ("true", "false")
+        retry_delayed = "retry-after" in headers or "retry-after-ms" in headers
+        return BodyRejection(can_resend=not (retry_directed or retry_delayed))
+    return None
 
 
 class RustTranslatorService:
@@ -131,7 +142,7 @@ class RustTranslatorService:
 
     def request_body(
         self, kind: str, text: str, params: dict
-    ) -> tuple[str, bool] | None:
+    ) -> tuple[str, bool] | BodyRejection:
         cache = self.translation_config.body_cache
         if cache is not None:
             response = cache.get(kind, text)
@@ -144,12 +155,13 @@ class RustTranslatorService:
         try:
             return self.llm_translate(text, params, ignore_cache=cache is not None), False
         except BadRequestError as error:
-            if not _can_retry_by_paragraph(error):
+            rejection = _classify_body_rejection(error)
+            if rejection is None:
                 raise
             logging.getLogger("babeldoc.translation").warning(
                 "HTTP 400 kind=%s code=%s request_id=%s", kind, error.code, error.request_id
             )
-            return None
+            return rejection
 
     def commit_body(self, kind: str, text: str, accepted_response: str) -> None:
         cache = self.translation_config.body_cache
