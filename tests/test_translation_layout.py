@@ -1066,6 +1066,8 @@ class BodyQualityTest(unittest.TestCase):
         self.assertIn("海洋", first)
         self.assertIn("苹果", middle)
         self.assertIn("海洋", last)
+        self.assertIn("HTTP 400 kind=batch decision=recover", "\n".join(logs.output))
+        self.assertIn("HTTP 400 kind=llm-single decision=recover", "\n".join(logs.output))
         self.assertRegex("\n".join(logs.output), r"page=1 paragraph=1 .*stage=single .*reason=http_400")
         self.assertNotIn("Apples", "\n".join(logs.output))
 
@@ -1133,11 +1135,32 @@ class BodyQualityTest(unittest.TestCase):
         for code, param in [("unsupported_parameter", None), (None, "model"), ("insufficient_quota", None)]:
             with self.subTest(code=code, param=param):
                 translator, cache = RejectingTranslator(code=code, param=param), BodyCache()
-                with self.assertRaises(openai.BadRequestError) as caught:
-                    self.run_pdf(translator, body_cache=cache)
+                translator.rejection.request_id = "req-test"
+                with self.assertLogs("babeldoc.translation", level="WARNING") as logs:
+                    with self.assertRaises(openai.BadRequestError) as caught:
+                        self.run_pdf(translator, body_cache=cache)
                 self.assertIs(caught.exception, translator.rejection)
                 self.assertEqual(translator.singles, [])
                 self.assertEqual(cache.writes, [])
+                diagnostic, = [line for line in logs.output if "HTTP 400" in line]
+                for field in ("kind=batch", "decision=stop", f"code={code}", "type=invalid_request_error",
+                              f"param={param}", "request_id=req-test"):
+                    self.assertIn(field, diagnostic)
+                self.assertNotIn("Apples", diagnostic)
+                self.assertNotIn("The request could not be processed", diagnostic)
+
+    def test_rejected_body_logs_distinguish_empty_fields_and_omit_free_text(self):
+        translator = RejectingTranslator(code="", param="Apples are red.\nextra line")
+        translator.rejection.request_id = "sk-private-test-value"
+        with self.assertLogs("babeldoc.translation", level="WARNING") as logs:
+            with self.assertRaises(openai.BadRequestError):
+                self.run_pdf(translator, body_cache=BodyCache())
+        diagnostic, = [line for line in logs.output if "HTTP 400" in line]
+        self.assertIn('code=""', diagnostic)
+        self.assertIn("param=<redacted>", diagnostic)
+        self.assertIn("request_id=<redacted>", diagnostic)
+        self.assertNotIn("Apples", diagnostic)
+        self.assertNotIn("private-test-value", diagnostic)
 
     def test_network_failure_never_commits(self):
         class Offline(BodyTranslator):

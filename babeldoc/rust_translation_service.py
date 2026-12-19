@@ -16,6 +16,16 @@ class BodyRejection:
     can_resend: bool
 
 
+def _format_error_identifier(value: str | None) -> str:
+    if value is None:
+        return "None"
+    if value == "":
+        return '""'
+    if isinstance(value, str) and re.fullmatch(r"(?!sk-)[a-zA-Z0-9_.:\[\]-]{1,128}", value):
+        return value
+    return "<redacted>"
+
+
 def _classify_body_rejection(error: BadRequestError) -> BodyRejection | None:
     if error.code in ("context_length_exceeded", "input_too_long"):
         return BodyRejection(can_resend=False)
@@ -156,11 +166,17 @@ class RustTranslatorService:
             return self.llm_translate(text, params, ignore_cache=cache is not None), False
         except BadRequestError as error:
             rejection = _classify_body_rejection(error)
+            logging.getLogger("babeldoc.translation").warning(
+                "HTTP 400 kind=%s decision=%s code=%s type=%s param=%s request_id=%s",
+                kind,
+                "stop" if rejection is None else "recover",
+                _format_error_identifier(error.code),
+                _format_error_identifier(error.type),
+                _format_error_identifier(error.param),
+                _format_error_identifier(error.request_id),
+            )
             if rejection is None:
                 raise
-            logging.getLogger("babeldoc.translation").warning(
-                "HTTP 400 kind=%s code=%s request_id=%s", kind, error.code, error.request_id
-            )
             return rejection
 
     def commit_body(self, kind: str, text: str, accepted_response: str) -> None:
