@@ -1,5 +1,6 @@
 pub mod llm_only;
 pub mod ordinary;
+mod paragraph_output;
 
 use babeldoc_pipeline_stages::translation::{
     glossary::{self, Glossary, GlossaryEntry},

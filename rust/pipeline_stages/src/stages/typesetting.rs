@@ -1,5 +1,6 @@
 //! Paragraph drafts and document-wide typesetting over `babeldoc-ir`.
 use crate::shared::layout_helper::{CharacterLike, Layout, decode_status_text, reference_entry_label};
+use crate::translation::glossary::abbreviations;
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
 use crate::{StageContext, StageError};
@@ -589,19 +590,42 @@ impl TypesettingUnit {
         Ok(b)
     }
 
-    fn visible_box(&mut self) -> Result<BoundingBox, StageError> {
-        let mut b = self.box_value()?;
-        // The writer places target glyphs at (x, baseline), so their ink may
-        // extend below the line box or beyond either side of the advance.
-        if let (Some(font), Some(text), Some(size)) = (&self.font, &self.unicode, self.font_size)
-            && let Some([left, bottom, right, top]) = text.chars().next().and_then(|ch| font.glyph_bounds(ch, size))
-        {
-            b.x2 = b.x2.max(b.x + right);
-            b.y2 = b.y2.max(b.y + top);
-            b.x = b.x.min(b.x + left);
-            b.y = b.y.min(b.y + bottom);
+    fn glyph_ink(&self, placement: BoundingBox) -> BoundingBox {
+        let (Some(font), Some(text), Some(size)) = (&self.font, &self.unicode, self.font_size) else {
+            return placement;
+        };
+        let Some([left, bottom, right, top]) = text.chars().next().and_then(|glyph| font.glyph_bounds(glyph, size)) else {
+            return placement;
+        };
+        BoundingBox {
+            x: placement.x + left, x2: placement.x + right,
+            y: placement.y + bottom, y2: placement.y + top,
         }
-        Ok(b)
+    }
+
+    fn visible_box(&mut self) -> Result<BoundingBox, StageError> {
+        let placement = self.box_value()?;
+        let ink = self.glyph_ink(placement);
+        Ok(BoundingBox {
+            x: placement.x.min(ink.x), x2: placement.x2.max(ink.x2),
+            y: placement.y.min(ink.y), y2: placement.y2.max(ink.y2),
+        })
+    }
+
+    fn collect_ink(&mut self, ink: &mut Vec<BoundingBox>) -> Result<(), StageError> {
+        if let Some(formula) = &self.formula {
+            for glyph in &formula.pdf_character {
+                if !glyph.is_synthetic_space() && !glyph.char_unicode.as_deref().is_some_and(|text| !text.is_empty() && text.trim().is_empty()) {
+                    ink.push(glyph.visual_bbox.unwrap_or(glyph.r#box));
+                }
+            }
+            ink.extend(formula.pdf_curve.iter().map(|curve| curve.r#box));
+            ink.extend(formula.pdf_form.iter().map(|form| form.r#box));
+        } else if !self.is_space() {
+            let placement = self.box_value()?;
+            ink.push(self.glyph_ink(placement));
+        }
+        Ok(())
     }
 
     pub fn width(&mut self) -> Result<f64, StageError> {
@@ -612,6 +636,11 @@ impl TypesettingUnit {
         let v = b.x2 - b.x;
         self.width_cache = Some(v);
         Ok(v)
+    }
+
+    fn layout_width(&mut self) -> Result<f64, StageError> {
+        let gap = self.formula.as_ref().map_or(0., |formula| formula.x_offset.max(0.));
+        Ok(self.width()? + gap)
     }
 
     pub fn height(&mut self) -> Result<f64, StageError> {
@@ -1142,6 +1171,7 @@ struct PreparedParagraphUnits {
     fallback: Option<SourceFallback>,
     is_non_retryable: bool,
     trial: Option<(f64, bool)>,
+    trial_expanded: bool,
 }
 
 impl PreparedParagraphUnits {
@@ -1226,10 +1256,13 @@ impl Typesetting {
         if reference_entry(paragraph.origin(), paragraph.translation_outcome()).is_some() {
             return Ok(false);
         }
-        let content = tr_content_to_adi_content(std::mem::take(paragraph.content_mut()));
-        let paragraph = paragraph.into_add_debug_information(content, vec![]);
         let (page, fonts, plans) = &mut context.pages[page];
         let plan = plans[index];
+        if self.needs_abbreviation_fonts(plan, *paragraph.ocr_state(), paragraph.unicode().as_deref()) {
+            return Ok(false);
+        }
+        let content = tr_content_to_adi_content(std::mem::take(paragraph.content_mut()));
+        let paragraph = paragraph.into_add_debug_information(content, vec![]);
         let mut prepared = self.prepare_paragraph_units(&paragraph, page.formulas(), page.styles(), fonts, plan)?;
         let measured = has_translated_unicode_unit(&prepared.units);
         if measured {
@@ -1257,6 +1290,12 @@ impl Typesetting {
 
     fn style_for(&self, role: Option<Role>) -> RoleStyle {
         role.and_then(|r| self.typography.get(&r)).copied().unwrap_or_default()
+    }
+
+    fn needs_abbreviation_fonts(&self, plan: ParagraphPlan, ocr: babeldoc_ir::ParagraphOcrState, text: Option<&str>) -> bool {
+        plan.role == Some(Role::Body) && ocr == babeldoc_ir::ParagraphOcrState::VisibleVector
+            && self.style_for(plan.role).uses_original_latin_font()
+            && text.is_some_and(|text| abbreviations(text).next().is_some())
     }
 
     fn font_map(&self, page: &TypesettingIrPage, pool: &FontPool) -> FontTable {
@@ -1501,7 +1540,12 @@ impl Typesetting {
         let (mut units, fallback) = map(p.content())?;
         // References flow together across columns. Measure and place the complete
         // source entry in that flow when its translation cannot be rendered.
-        if fallback.is_some() && reference_entry(p.origin(), p.translation_outcome()).is_some() {
+        let bibliography = reference_entry(p.origin(), p.translation_outcome()).is_some();
+        if self.needs_abbreviation_fonts(plan, *p.ocr_state(), p.unicode().as_deref()) {
+            let (source, _) = map(p.source_content())?;
+            preserve_abbreviation_fonts(&source, &mut units);
+        }
+        if fallback.is_some() && bibliography {
             for unit in map(p.source_content())?.0 {
                 if let Some(space) = units.last().and_then(|last| self.reference_line_space(last, &unit)) {
                     units.push(space);
@@ -1509,7 +1553,10 @@ impl Typesetting {
                 units.push(unit);
             }
         }
-        if plan.role.is_some() { mark_short_spans(&mut units); }
+        if bibliography || plan.role.is_some() { mark_short_spans(&mut units, bibliography); }
+        if self.is_cjk && plan.role == Some(Role::Body) && !plan.single_line {
+            mark_body_tail(&mut units);
+        }
         Ok(PreparedParagraphUnits {
             units,
             fallback,
@@ -1529,6 +1576,7 @@ impl Typesetting {
         english: bool,
         alignment: Alignment,
         wrap: bool,
+        compact_formulas: bool,
     ) -> Result<(Vec<TypesettingUnit>, bool), StageError> {
         let mut sizes = Vec::new();
         for u in units.iter() {
@@ -1576,14 +1624,16 @@ impl Typesetting {
         line_heights.clear();
         let mut out: Vec<TypesettingUnit> = Vec::new();
         let mut positions = Vec::new();
-        let mut fit = scale <= 1. || y >= by - 0.1;
+        if !compact_formulas && scale > 1. && y < by - 0.1 {
+            return Ok((Vec::new(), false));
+        }
         if matches!(indent, LineIndent::FirstLine) {
             x += space * 4.;
         }
         for i in 0..units.len() {
             let at_body_start = matches!(indent, LineIndent::Hanging { body_start, .. } if i == body_start);
             if at_body_start { x = x.max(continuation_left); }
-            let w = units[i].width()? * scale;
+            let w = units[i].layout_width()? * scale;
             let h = units[i].height()? * scale;
             if x == line_left && units[i].is_space() {
                 continue;
@@ -1621,7 +1671,7 @@ impl Typesetting {
                         let cjk = u.is_cjk_char();
                         if let Some(was_cjk) = previous && was_cjk != cjk && !u.is_space() { width += space * 0.5; }
                         previous = if u.is_space() { None } else { Some(cjk) };
-                        width += u.width()? * scale;
+                        width += u.layout_width()? * scale;
                     }
                     if width <= right - continuation_left { width } else { 0. }
                 }
@@ -1643,17 +1693,14 @@ impl Typesetting {
             }
             if (numbered || !hung || clip.is_some_and(|crop| x + w > crop.x2))
                 && (x + required > right
-                    || (english && x + before > right)
+                    || x + before > right
                     || (units[i].is_cannot_appear_in_line_end_punctuation() && x + w * 2. > right))
             {
-                if !wrap {
+                if !wrap || line_heights.is_empty() || w > right - continuation_left {
                     return Ok((Vec::new(), false));
                 }
                 line_left = continuation_left;
                 x = line_left;
-                if line_heights.is_empty() {
-                    return Ok((vec![], false));
-                }
                 let maxh = line_heights
                     .iter()
                     .copied()
@@ -1664,8 +1711,8 @@ impl Typesetting {
                     .max(maxh * 1.05);
                 line_height = 0.;
                 line_heights.clear();
-                if y < by {
-                    fit = false;
+                if !compact_formulas && y < by {
+                    return Ok((Vec::new(), false));
                 }
                 if units[i].is_space() {
                     line_height = line_height.max(h);
@@ -1683,22 +1730,49 @@ impl Typesetting {
             if !units[i].is_space() {
                 line_heights.push(h);
             }
-            if alignment != Alignment::Left { positions.push((out.len(), i, previous_x, y, x)); }
+            if alignment != Alignment::Left || compact_formulas { positions.push((out.len(), i, previous_x, y, x)); }
             out.push(relocated);
         }
+        let mut previous_ink: Vec<BoundingBox> = Vec::new();
+        let mut ink = Vec::new();
+        let mut baseline = top - avg;
         for line in positions.chunk_by(|a, b| a.3 == b.3) {
             let end = line.iter().rev().find(|(_, i, ..)| !units[*i].is_space()).map(|r| r.4);
             if let Some(end) = end {
                 let spare = (right - end).max(0.);
-                let shift = if alignment == Alignment::Center { spare / 2. } else { spare };
-                for &(out_idx, i, x, y, _) in line {
-                    out[out_idx] = units[i].relocate(x + shift, y, scale, units[i].debug_info)?;
+                let shift = match alignment { Alignment::Center => spare / 2., Alignment::Left => 0., Alignment::Right => spare };
+                let original_y = line[0].3;
+                if compact_formulas {
+                    ink.clear();
+                    for &(out_idx, ..) in line { out[out_idx].collect_ink(&mut ink)?; }
+                    let em = dominant * scale;
+                    if !previous_ink.is_empty() { baseline -= em * line_skip; }
+                    for r in &mut ink {
+                        r.x += shift;
+                        r.x2 += shift;
+                        r.y -= original_y;
+                        r.y2 -= original_y;
+                        baseline = baseline.min(top - r.y2);
+                        for above in &previous_ink {
+                            if above.x < r.x2 && above.x2 > r.x {
+                                baseline = baseline.min(above.y - r.y2 - 0.1 * em);
+                            }
+                        }
+                    }
+                    for r in &mut ink { r.y += baseline; r.y2 += baseline; }
+                    if baseline < by || ink.iter().any(|r| r.y < by) { return Ok((vec![], false)); }
+                    std::mem::swap(&mut ink, &mut previous_ink);
+                } else {
+                    baseline = original_y;
+                }
+                for &(out_idx, i, x, _, _) in line {
+                    out[out_idx] = units[i].relocate(x + shift, baseline, scale, units[i].debug_info)?;
                 }
             }
         }
         // Alignment, superscripts and hanging punctuation can move ink past
         // the nominal line box even when wrapping succeeded.
-        if fit && let Some(crop) = clip {
+        if let Some(crop) = clip {
             for unit in &mut out {
                 if unit.is_space() { continue; }
                 let r = unit.visible_box()?;
@@ -1707,45 +1781,46 @@ impl Typesetting {
                 }
             }
         }
-        Ok((out, fit))
+        Ok((out, true))
     }
 
-    fn obstacles(b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize) -> Vec<BoundingBox> {
+    fn obstacles<'page>(bounds: &BoundingBox, page: &'page TypesettingIrPage, exclude_para_idx: usize)
+        -> impl Iterator<Item = BoundingBox> + 'page {
         let mut boxes = Vec::new();
-        for (i, p) in page.paragraphs().iter().enumerate() {
-            if i == exclude_para_idx {
+        for (index, paragraph) in page.paragraphs().iter().enumerate() {
+            if index == exclude_para_idx {
                 continue;
             }
-            if let Some(c) = p.bounding_box() {
-                if !same_box(c, b) {
-                    boxes.push(*c);
-                }
+            if let Some(neighbor) = paragraph.bounding_box() && !same_box(neighbor, bounds) {
+                boxes.push(*neighbor);
             }
         }
-        for l in page.debug_labels() {
-            let c = l.bounding_box();
-            if !same_box(c, b) {
-                boxes.push(*c);
+        for label in page.debug_labels() {
+            let label_box = label.bounding_box();
+            if !same_box(label_box, bounds) {
+                boxes.push(*label_box);
             }
         }
-        for c in page.ungrouped_characters() {
-            let is_invisible_tr3 = matches!(
-                c.payload(),
+        boxes.into_iter().chain(Self::fixed_obstacles(page))
+    }
+
+    fn fixed_obstacles(page: &TypesettingIrPage) -> impl Iterator<Item = BoundingBox> + '_ {
+        let characters = page.ungrouped_characters().iter().filter(|character| {
+            !matches!(
+                character.payload(),
                 TypesettingCharacterPayload::SourceGlyph {
                     render_mode: babeldoc_ir::SourceRenderMode::Invisible,
                     ..
                 }
-            );
-            if !is_invisible_tr3 {
-                boxes.push(*c.bounding_box());
-            }
-        }
-        for layout in page.layouts() {
-            if matches!(layout.class_name().as_str(), "figure" | "table" | "isolate_formula") {
-                boxes.push(*layout.bounding_box());
-            }
-        }
-        boxes
+            )
+        });
+        let graphics = page.layouts().iter().filter(|layout| {
+            matches!(layout.class_name().as_str(), "figure" | "table" | "isolate_formula")
+        });
+        characters.map(|character| *character.bounding_box())
+            .chain(graphics.map(|layout| *layout.bounding_box()))
+            .chain(page.curves().iter().map(|curve| *curve.bounding_box()))
+            .chain(page.forms().iter().map(|form| *form.bounding_box()))
     }
 
     fn conflict(&self, b: &BoundingBox, page: &TypesettingIrPage, exclude_para_idx: usize, bottom: bool) -> f64 {
@@ -1755,7 +1830,7 @@ impl Typesetting {
         for candidate in Self::obstacles(b, page, exclude_para_idx) {
             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
             if bottom {
-                if y2 <= cy && x < cx2 && x2 > cx {
+                if y <= cy && y2 < cy2 && x < cx2 && x2 > cx {
                     limit = limit.max(y2);
                 }
             } else if x > cx && y < cy2 && y2 > cy {
@@ -1776,10 +1851,7 @@ impl Typesetting {
         let crop = self.visible_bounds(page);
         let mut ceiling = crop.y2.min(b.y2 + size);
         let mut floor = crop.y;
-        for r in Self::obstacles(b, page, index).into_iter()
-            .chain(page.curves().iter().map(|c| *c.bounding_box()))
-            .chain(page.forms().iter().map(|f| *f.bounding_box()))
-        {
+        for r in Self::obstacles(b, page, index) {
             if r.x >= b.x2 || r.x2 <= b.x { continue; }
             if r.y2 <= b.y + 0.1 {
                 floor = floor.max(r.y2 + (0.25 * size).clamp(1.5, 3.));
@@ -1855,6 +1927,9 @@ impl Typesetting {
         }
         let mut scale = initial;
         let skip = if self.is_cjk { 1.5 } else { 1.3 };
+        let flexible_body = self.is_cjk && plan.role == Some(Role::Body)
+            && !plan.single_line && !plan.byline && !is_non_retryable;
+        let has_body_formula = flexible_body && units.iter().any(|unit| unit.formula.is_some());
         let mut expand = 0;
         let preferred = plan.preferred_scale.unwrap_or(1.);
         let expansion_threshold = if preferred > 1. { preferred }
@@ -1889,16 +1964,25 @@ impl Typesetting {
                 let mut start = 0;
                 for &(end, area, alignment) in &segments {
                     let Ok((part, true)) = self.layout(&mut units[start..end], &area, clip, scale, skip,
-                        LineIndent::None, english, alignment, false) else { break; };
+                        LineIndent::None, english, alignment, false, false) else { break; };
                     start = end;
                     placed.extend(part);
                 }
                 Ok((placed, start == units.len()))
             } else {
-                self.layout(units, &b, clip, scale,
-                    if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip },
-                    if !plan.byline && plan.alignment == Alignment::Left && first_line_indent { LineIndent::FirstLine } else { LineIndent::None }, english,
-                    if apply { plan.alignment } else { Alignment::Left }, !plan.single_line)
+                let indent = if !plan.byline && plan.alignment == Alignment::Left && first_line_indent {
+                    LineIndent::FirstLine
+                } else { LineIndent::None };
+                let mut place = |leading, compact_formulas| self.layout(units, &b, clip, scale, leading, indent, english,
+                    if apply { plan.alignment } else { Alignment::Left }, !plan.single_line, compact_formulas);
+                let mut trial = place(if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip }, false);
+                if flexible_body && scale > 0.8 {
+                    for (leading, compact_formulas) in [(1.35, false), (1.2, has_body_formula)] {
+                        if !matches!(trial, Ok((_, false))) { break; }
+                        trial = place(leading, compact_formulas);
+                    }
+                }
+                trial
             };
             if let Ok((mut placed, mut fit)) = trial {
                 if fit && let Some((floor, ceiling)) = heading {
@@ -1966,8 +2050,8 @@ impl Typesetting {
                 return Ok((scale, Vec::new(), false));
             }
             if scale == minimum { break; }
-            scale = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
-            if scale < expansion_threshold && !plan.single_line && !plan.byline {
+            let smaller = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
+            if (flexible_body || smaller < expansion_threshold) && !plan.single_line && !plan.byline && expand < 2 {
                 let mut expanded = false;
                 if expand == 0 && heading.is_none() {
                     let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
@@ -1987,13 +2071,12 @@ impl Typesetting {
                     }
                     expand = 2;
                 }
-                if expanded {
+                if expanded || expand < 2 {
+                    if !flexible_body { scale = if expanded { smaller } else { initial }; }
                     continue;
                 }
-                if expand < 2 {
-                    scale = initial;
-                }
             }
+            scale = smaller;
         }
         if english {
             // Retry non-English wrapping from the locally expanded trial box without
@@ -2243,32 +2326,7 @@ impl Typesetting {
         for label in page.debug_labels() {
             obstacles.push(*label.bounding_box());
         }
-        for character in page.ungrouped_characters() {
-            let invisible = matches!(
-                character.payload(),
-                TypesettingCharacterPayload::SourceGlyph {
-                    render_mode: babeldoc_ir::SourceRenderMode::Invisible,
-                    ..
-                }
-            );
-            if !invisible {
-                obstacles.push(*character.bounding_box());
-            }
-        }
-        for curve in page.curves() {
-            obstacles.push(*curve.bounding_box());
-        }
-        for form in page.forms() {
-            obstacles.push(*form.bounding_box());
-        }
-        for layout in page.layouts() {
-            if matches!(
-                layout.class_name().as_str(),
-                "figure" | "table" | "isolate_formula"
-            ) {
-                obstacles.push(*layout.bounding_box());
-            }
-        }
+        obstacles.extend(Self::fixed_obstacles(page));
 
         let clip = self.original_crop(page);
         let crop = clip.unwrap_or(*page.cropbox());
@@ -2375,7 +2433,7 @@ impl Typesetting {
             let units = &mut prepared[index].units;
             if fragment == 0 && let Some(end) = reference_marker_end(units) {
                 let mut width = 0.;
-                for unit in &mut units[..end] { width += unit.width()?; }
+                for unit in &mut units[..end] { width += unit.layout_width()?; }
                 marker_width = marker_width.max(width);
                 body_starts.insert(index, end);
                 numbered_column[column_by_index[&index]] = true;
@@ -2472,6 +2530,7 @@ impl Typesetting {
                             true,
                             Alignment::Left,
                             true,
+                            false,
                         )?;
                         let (mut placed, fits) = if fits {
                             (placed, true)
@@ -2486,6 +2545,7 @@ impl Typesetting {
                                 false,
                                 Alignment::Left,
                                 true,
+                                false,
                             )?
                         };
                         if fits && !placed.is_empty() {
@@ -2571,7 +2631,7 @@ impl Typesetting {
         let (scale, _, fitted) = self.optimal_on_box(
             page, index, *p.bounding_box(), *p.first_line_indent(), prepared.is_non_retryable,
             &mut prepared.units, plan.preferred_scale.unwrap_or(1.), true, false,
-            &mut false, &mut false, plan,
+            &mut prepared.trial_expanded, &mut false, plan,
         )?;
         Ok((scale, fitted))
     }
@@ -2943,7 +3003,9 @@ impl Typesetting {
                 let key = (*page.page_number(), *paragraph.id());
                 let mut prepared = match self.drafts.remove(&key) {
                     Some((draft_plan, mut draft)) if draft_plan == plan => {
-                        if added_obstacles { draft.trial = None; }
+                        if added_obstacles || (draft.trial_expanded && (!page.curves().is_empty() || !page.forms().is_empty())) {
+                            draft.trial = None;
+                        }
                         draft
                     }
                     _ => match self.prepare_paragraph_units(paragraph, page.formulas(), page.styles(), &fonts, plan) {
@@ -3231,6 +3293,158 @@ mod tests {
     use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
 
     #[test]
+    fn compact_body_leading_counts_ink_but_not_blank_formula_space() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        let letter = || TypesettingUnit::from_unicode("中".into(), face.clone(), 10., style.clone(),
+            RenderScope::PageMainStream, false);
+        let glyph = |text: &str, bounds: BoundingBox| LocalCharacter {
+            source: LocalCharSource::Source {
+                original_style: StyleId(0), cid: 1, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: text.into() },
+                visual_bbox: bounds, scope: RenderScope::PageMainStream, render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                visibility: babeldoc_ir::SourceVisibilitySignals { ca_zero: false, white_text: false, clipped: false, occluded_by_bg: false },
+            },
+            link_anchor_id: None, horizontal_aspect: None, r#box: bounds, visual_bbox: Some(bounds), pdf_style: style.clone(),
+            char_unicode: Some(text.into()), scale: None, vertical: false, advance: bounds.x2 - bounds.x, is_debug_overlay: false,
+            is_passthrough_unit: false,
+        };
+        let area = BoundingBox { x: 0., y: 0., x2: 15., y2: 23. };
+        for (depth, fits) in [(0., true), (9., false)] {
+            let nominal = BoundingBox { x: 0., y: -depth, x2: 5., y2: 18. };
+            let formula = TypesettingUnit::from_formula(LocalFormula {
+                r#box: nominal, pdf_character: vec![glyph("x", BoundingBox { x2: 4., y2: 6., ..nominal }),
+                    glyph(" ", BoundingBox { x: 4., y: 0., ..nominal })],
+                pdf_curve: vec![], pdf_form: vec![], x_offset: 0., y_offset: -depth, x_advance: 0.,
+            }, RenderScope::PageMainStream);
+            let mut units = [formula, letter(), letter(), letter(), letter()];
+            let (_, fit) = typesetter.layout(&mut units, &area, None, 1., 1.2, LineIndent::None, true,
+                Alignment::Left, true, true).unwrap();
+            assert_eq!(fit, fits, "formula descends {depth}pt");
+        }
+        let column = BoundingBox { x: 10., y: 0., x2: 50., y2: 60. };
+        let page = BoundingBox { x: 0., x2: 120., y2: 80., ..column };
+        for (width, gap, indent, fits) in [
+            (40., 0., LineIndent::None, true),
+            (55., 0., LineIndent::None, false),
+            (39., 2., LineIndent::None, false),
+            (35., 0., LineIndent::Hanging { body_start: 0, width: 5. }, true),
+            (36., 0., LineIndent::Hanging { body_start: 0, width: 5. }, false),
+        ] {
+            let bounds = BoundingBox { x: 0., y: 0., x2: width, y2: 8. };
+            let formula = TypesettingUnit::from_formula(LocalFormula {
+                r#box: bounds, pdf_character: vec![glyph("x", bounds)], pdf_curve: vec![], pdf_form: vec![],
+                x_offset: gap, y_offset: 0., x_advance: 0.,
+            }, RenderScope::PageMainStream);
+            let mut units = [letter(), formula];
+            let (mut placed, fit) = typesetter.layout(&mut units, &column, Some(page), 1., 1.2, indent,
+                true, Alignment::Left, true, false).unwrap();
+            assert_eq!(fit, fits, "formula width {width}, gap {gap}");
+            if fits {
+                assert!(placed[0].box_value().unwrap().y > placed[1].box_value().unwrap().y);
+                assert_eq!(placed[1].box_value().unwrap().x2, column.x2);
+            }
+        }
+        for (prefix, suffix) in [("图 ", ""), ("表", ""), ("", " nm")] {
+            let bounds = BoundingBox { x: 0., y: 0., x2: 5., y2: 8. };
+            let number = TypesettingUnit::from_formula(LocalFormula {
+                r#box: bounds, pdf_character: vec![glyph("7", bounds)], pdf_curve: vec![], pdf_form: vec![],
+                x_offset: 3., y_offset: 0., x_advance: 0.,
+            }, RenderScope::PageMainStream);
+            let text_unit = |symbol: char| TypesettingUnit::from_unicode(symbol.to_string(), face.clone(), 10.,
+                style.clone(), RenderScope::PageMainStream, false);
+            let mut units = vec![letter(), letter()];
+            units.extend(prefix.chars().map(text_unit));
+            units.push(number);
+            units.extend(suffix.chars().map(text_unit));
+            mark_short_spans(&mut units, false);
+            let natural = units.iter_mut().map(|unit| unit.width().unwrap()).sum::<f64>();
+            let spacing = if prefix == "图 " { 0. } else { letter().width().unwrap() * 0.25 };
+            let area = BoundingBox { x2: natural + spacing + 1., y2: 60., ..area };
+            let (mut placed, fit) = typesetter.layout(&mut units, &area, None, 1., 1.2, LineIndent::None,
+                true, Alignment::Left, true, false).unwrap();
+            assert!(fit, "{prefix}7{suffix}");
+            let last_line = placed.last_mut().unwrap().box_value().unwrap().y;
+            assert!(placed[1].box_value().unwrap().y > last_line, "{prefix}7{suffix}");
+            assert!(placed[2..].iter_mut().all(|unit| unit.box_value().unwrap().y == last_line), "{prefix}7{suffix}");
+        }
+        let mut units = vec![letter(); 9];
+        mark_body_tail(&mut units);
+        let area = BoundingBox { x2: 40., ..area };
+        let (mut placed, fit) = typesetter.layout(&mut units, &area, None, 1., 1.2, LineIndent::None, true,
+            Alignment::Left, true, false).unwrap();
+        assert!(fit && placed.len() == 9);
+        assert!(placed[4].box_value().unwrap().y > placed[5].box_value().unwrap().y);
+        assert_eq!(placed[5].box_value().unwrap().y, placed[8].box_value().unwrap().y);
+    }
+
+    #[test]
+    fn body_keeps_its_size_when_leading_or_free_space_suffices_and_respects_rules() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{CtmId, CurveKind, DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId,
+            PageOcrSignals, ParagraphLayoutRole, ParagraphOcrState, TranslationPath};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()],
+            script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let crop = BoundingBox { x: 0., y: 0., x2: 100., y2: 110. };
+        for (label, height, rule_y, graphic_left, full_size, expanded) in [
+            ("plain text", 34., 64., 35., true, false),
+            ("list_item", 20., 58., 35., true, true),
+            ("plain text", 20., 78., 35., false, false),
+            ("list_item", 20., 58., 10., false, false),
+        ] {
+            let bounds = BoundingBox { x: 10., y: 100. - height, x2: 30., y2: 100. };
+            let graphic = BoundingBox { x: graphic_left, y: 40., x2: graphic_left + 20., y2: 80.2 };
+            let layouts = vec![babeldoc_ir::TypesettingLayoutRegion::new(LayoutId(1), graphic, "figure".into())];
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
+                vec![], vec![], StylePool::default(), FormulaPool::default(), layouts, vec![], vec![], vec![],
+                vec![], vec![], vec![]);
+            let rule = BoundingBox { x: 0., y: rule_y, x2: 60., y2: rule_y };
+            page.curves_mut().push(TypesettingCurve::new(rule, GraphicStateId(0), None, RenderScope::PageMainStream,
+                RenderOrder::Original { order: 1, sub: 0 }, CtmId(0), None,
+                CurveKind::Path { fill_background: false, stroke_path: true, evenodd: false, primitive_rect: None,
+                    segments: vec![], render_in_normal_mode: true }));
+            let text = "中文".repeat(6);
+            let units = text.chars().map(|c| TypesettingUnit::from_unicode(c.to_string(), face.clone(), 10.,
+                LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                RenderScope::PageMainStream, false)).collect();
+            page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(1),
+                ParagraphOrigin::DocumentText { debug_id: DebugId("body".into()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label.into() }, Some(bounds), Some(bounds),
+                None, vec![], RenderScope::PageMainStream, Some(text), None, false, false, None,
+                ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
+                    path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
+                ParagraphTypesettingOutcome::PassthroughPreserved));
+            let plan = ParagraphPlan { column_right: Some(bounds.x2), ..page_plans(&page, crop, 0, &HashMap::new())[0] };
+            let mut prepared = PreparedParagraphUnits { units, ..Default::default() };
+            let (scale, fitted) = typesetter.measure_paragraph(&mut page, 0, &mut prepared, plan).unwrap();
+            assert!(fitted, "{label} at height {height}");
+            assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
+            assert_eq!(*page.paragraphs()[0].bounding_box(), Some(bounds));
+            page.paragraphs_mut()[0].set_optimal_scale(Some(scale));
+            typesetter.render_paragraph(&mut page, 0, &mut prepared, GraphicStateId(0), plan).unwrap();
+            let paragraph = &page.paragraphs()[0];
+            assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
+            assert_eq!(paragraph.content().len(), 12);
+            assert!(paragraph.bounding_box().unwrap().y >= rule_y + 2.);
+            for item in paragraph.content() {
+                let TypesettingParagraphContent::RenderedCharacter { value } = item else { panic!() };
+                assert!(value.bounding_box().y >= rule_y + 2.);
+                assert_eq!(page.styles().get(*value.style()).font_size, Some(10. * scale));
+            }
+        }
+    }
+
+    #[test]
     fn out_of_order_drafts_keep_repeated_paragraph_ids_on_their_own_pages_and_preserve_references() {
         use super::*;
         use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
@@ -3333,10 +3547,28 @@ mod tests {
             RenderScope::PageMainStream, false)).collect();
         let narrow = BoundingBox { x: 0., y: 0., x2: 27., y2: 60. };
         let (mut placed, fit) = typesetter.layout(&mut title, &narrow, None, 1., 1.2,
-            LineIndent::Hanging { body_start: 0, width: 5. }, true, Alignment::Left, true).unwrap();
+            LineIndent::Hanging { body_start: 0, width: 5. }, true, Alignment::Left, true, false).unwrap();
         assert!(fit && placed.len() == 6);
         assert!(placed.iter_mut().all(|u| u.box_value().unwrap().x2 <= narrow.x2));
         assert_eq!(placed[3].box_value().unwrap().y, placed[5].box_value().unwrap().y);
+        for citation in ["（1998）。", "(2024a).", "[2007],"] {
+            let mut entry = format!("{}{}", "文".repeat(8), citation).chars().map(|ch| {
+                TypesettingUnit::from_unicode(ch.to_string(), face.clone(), 10.,
+                    LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                    RenderScope::PageMainStream, false)
+            }).collect::<Vec<_>>();
+            mark_short_spans(&mut entry, true);
+            let width = entry[..11].iter_mut().map(|unit| unit.width().unwrap()).sum::<f64>();
+            let column = BoundingBox { x2: width, ..narrow };
+            for wrap_words in [true, false] {
+                let (mut placed, fit) = typesetter.layout(&mut entry, &column, None, 1., 1.2,
+                    LineIndent::Hanging { body_start: 0, width: 0. }, wrap_words, Alignment::Left, true, false).unwrap();
+                assert!(fit);
+                let year_line = placed[8].box_value().unwrap().y;
+                assert!(year_line < placed[7].box_value().unwrap().y);
+                assert!(placed[8..].iter_mut().all(|unit| unit.box_value().unwrap().y == year_line));
+            }
+        }
         typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
         let mut marker_starts = Vec::new();
         let mut body_starts = Vec::new();
@@ -3402,25 +3634,20 @@ mod tests {
 
 }
 
-fn mark_short_spans(units: &mut [TypesettingUnit]) {
-    use std::sync::LazyLock;
-    static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
-        let prefixes = "[qryzafpnµμumcdhkMGTPEZYRQ]?";
-        let unit = format!("(?:{prefixes}(?:Hz|Pa|mol|rad|bit|eV|W|V|A|Ω|J|N|K|g|m|s|F|H|T|C|L)|dBm?|°[CF]|%|‰)");
-        let power = "[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]*";
-        Regex::new(&format!(
-            r"[+−-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+−-]?[0-9]+)?[\p{{Zs}}\t]*{unit}{power}(?:[/·]{unit}{power})*"
-        )).expect("number with a measurement unit")
-    });
-    static FIGURE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[图圖表][\p{Zs}\t]*[A-Za-z]?[0-9]+(?:\.[0-9]+)*(?:[\p{Zs}\t]*(?:\([A-Za-z]\)|（[A-Za-z]）)|[A-Za-z])?")
-            .expect("figure or table number with an optional panel")
-    });
-    if !units.iter().any(|u| u.try_get_unicode().is_some_and(|s|
-        s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '图' | '圖' | '表'))
-    )) {
+fn mark_body_tail(units: &mut [TypesettingUnit]) {
+    let Some(end) = units.iter().rposition(|u| !u.calc_is_hung_punctuation() && !u.calc_is_space())
+        .map(|i| i + 1) else { return; };
+    let tail = units[..end].iter().rev().take(4).take_while(|u| {
+        u.keep_together_end.is_none() && u.calc_is_cjk_char()
+            && u.unicode.as_deref().is_some_and(|s| s.starts_with(char::is_alphabetic))
+    }).count();
+    if tail < 2 || end == tail || units[end - tail - 1].calc_is_cannot_appear_in_line_end_punctuation() {
         return;
     }
+    for unit in &mut units[end - tail..end] { unit.keep_together_end = Some(end); }
+}
+
+fn unit_text_offsets(units: &[TypesettingUnit]) -> (String, Vec<usize>) {
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(units.len() + 1);
     for unit in units.iter() {
@@ -3439,6 +3666,52 @@ fn mark_short_spans(units: &mut [TypesettingUnit]) {
         }
     }
     offsets.push(text.len());
+    (text, offsets)
+}
+
+fn abbreviation_spans(units: &[TypesettingUnit]) -> Vec<(String, std::ops::Range<usize>)> {
+    let (text, offsets) = unit_text_offsets(units);
+    abbreviations(&text).filter_map(|found| {
+        let word = found.word;
+        let start = offsets.binary_search(&word.start()).ok()?;
+        let end = offsets.binary_search(&word.end()).ok()?;
+        let span = &units[start..end];
+        if span.iter().any(|unit| unit.formula.is_some() || unit.link_anchor_id.is_some()) {
+            return None;
+        }
+        Some((word.as_str().to_owned(), start..end))
+    }).collect()
+}
+
+fn preserve_abbreviation_fonts(source: &[TypesettingUnit], translated: &mut [TypesettingUnit]) {
+    let mut originals = abbreviation_spans(source);
+    for (word, position) in abbreviation_spans(translated) {
+        let Some(index) = originals.iter().position(|(original, _)| *original == word) else { continue };
+        let (_, original) = originals.remove(index);
+        if original.len() == position.len() && translated[position.clone()].iter().all(|unit| unit.unicode.is_some()) {
+            translated[position].clone_from_slice(&source[original]);
+        }
+    }
+}
+
+fn mark_short_spans(units: &mut [TypesettingUnit], bibliography: bool) {
+    use std::sync::LazyLock;
+    static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+        let prefixes = "[qryzafpnµμumcdhkMGTPEZYRQ]?";
+        let unit = format!("(?:{prefixes}(?:Hz|Pa|mol|rad|bit|eV|W|V|A|Ω|J|N|K|g|m|s|F|H|T|C|L)|dBm?|°[CF]|%|‰)");
+        let power = "[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]*";
+        Regex::new(&format!(
+            r"[+−-]?[0-9]+(?:[.,][0-9]+)?(?:[eE][+−-]?[0-9]+)?[\p{{Zs}}\t]*{unit}{power}(?:[/·]{unit}{power})*"
+        )).expect("number with a measurement unit")
+    });
+    static FIGURE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[图圖表][\p{Zs}\t]*[A-Za-z]?[0-9]+(?:\.[0-9]+)*(?:[\p{Zs}\t]*(?:\([A-Za-z]\)|（[A-Za-z]）)|[A-Za-z])?")
+            .expect("figure or table number with an optional panel")
+    });
+    static YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[（(\[［]\s*[0-9]{4}[a-z]?\s*[）)\]］][。.,，;；]?").unwrap()
+    });
+    let (text, offsets) = unit_text_offsets(units);
     let mut mark = |found: regex::Match<'_>| {
         if let (Ok(start), Ok(end)) = (offsets.binary_search(&found.start()), offsets.binary_search(&found.end())) {
             for unit in &mut units[start..end] {
@@ -3446,6 +3719,10 @@ fn mark_short_spans(units: &mut [TypesettingUnit]) {
             }
         }
     };
+    if bibliography {
+        for found in YEAR.find_iter(&text) { mark(found); }
+        return;
+    }
     for found in QUANTITY.find_iter(&text) {
         let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
         if text[..found.start()].ends_with(identifier) || text[found.end()..].starts_with(identifier) {

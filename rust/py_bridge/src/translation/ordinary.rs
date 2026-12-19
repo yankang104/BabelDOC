@@ -1,5 +1,11 @@
 //! Ordinary paragraph translation over `StylesAndFormulasIrDocument -> TranslationIrDocument`.
-use super::{BodyRequest, BodyResponse, llm_only::{AppliedLlmParagraph, apply_output, materialize_applied_paragraph}};
+use super::{
+    BodyRequest, BodyResponse,
+    paragraph_output::{
+        AppliedParagraph, apply_output, materialize_applied_paragraph, sf_char_to_tr_char,
+        sf_content_to_tr_content,
+    },
+};
 use crate::{
     callbacks::{self, CancelFlag, ProgressError, PythonProgress, PythonService, Recorder},
     font_mapper::FontMapperHandle,
@@ -10,10 +16,8 @@ use babeldoc_ir::{
     GraphicStatePool, IneligibleReason, ParagraphId, ParagraphOrigin, PassthroughReason,
     RenderScope, SkipTranslationReason, StyleId, StylePool, StylesAndFormulasCharacter,
     StylesAndFormulasIrDocument, StylesAndFormulasIrPage, StylesAndFormulasParagraph,
-    StylesAndFormulasParagraphContent, TranslationCharacter, TranslationIrDocument,
-    TranslationParagraph, TranslationParagraphContent, TranslationPath,
-    TranslationStyledUnicodeText, UnicodeDecodeStatus, XobjId, graphic_states_equivalent,
-    push_graphic_ops,
+    StylesAndFormulasParagraphContent, TranslationIrDocument, TranslationParagraph, TranslationPath,
+    UnicodeDecodeStatus, XobjId, graphic_states_equivalent, push_graphic_ops,
 };
 use babeldoc_pipeline_stages::shared::layout_helper::reference_entry_label;
 use babeldoc_pipeline_stages::translation::reference;
@@ -337,7 +341,11 @@ pub(crate) fn build_input(
     }
     let originals =
         stage::original_placeholder_tokens(regex, patterns, &unicode).map_err(access)?;
-    let is_reference=match paragraph.origin() {ParagraphOrigin::DocumentText{raw_layout_label,..}=>reference_entry_label(Some(raw_layout_label)).is_some(),_=>false};
+    let layout = match paragraph.origin() {
+        ParagraphOrigin::DocumentText { raw_layout_label, .. } => Some(raw_layout_label.as_str()),
+        ParagraphOrigin::ContentFilterHint { .. } => None,
+    };
+    let is_reference = reference_entry_label(layout).is_some();
     if composition_len == 1 && !is_reference && !matches!(&content[0], StylesAndFormulasParagraphContent::StyledSourceText{value} if *value.literal_reference() || value.characters().iter().any(|ch|ch.link_anchor_id().is_some_and(|id|id>0))) {
         match &content[0] {
             StylesAndFormulasParagraphContent::StyledSourceText { .. } => {
@@ -367,17 +375,28 @@ pub(crate) fn build_input(
                     .filter(|ch| is_cid_placeholder(&sf_char_text(ch)))
                     .count();
                 let hint_source = cid_count as f64 <= formula.characters.len() as f64 * 0.8;
-                let source_chars = character_text(&formula.characters);
-                let placeholder = stage::formula_placeholder(
-                    regex,
-                    &unicode,
-                    next_id,
-                    index,
-                    |id| placeholder_result(service, "get_formular_placeholder", &id.to_string()),
-                    source_chars,
-                    hint_source,
-                )
-                .map_err(access)?;
+                let is_list_marker = formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::ListMarker);
+                let source_chars = if is_list_marker {
+                    raw_character_text(&formula.characters)
+                } else {
+                    character_text(&formula.characters)
+                };
+                let placeholder = if patterns.inline_measurements && !is_reference && !is_list_marker && hint_source
+                    && let Some(measurement) = stage::measurement_placeholder(&unicode, next_id, index, &source_chars)
+                {
+                    measurement
+                } else {
+                    stage::formula_placeholder(
+                        regex,
+                        &unicode,
+                        next_id,
+                        index,
+                        |id| placeholder_result(service, "get_formular_placeholder", &id.to_string()),
+                        source_chars,
+                        hint_source,
+                        is_list_marker,
+                    ).map_err(access)?
+                };
                 next_id = placeholder.id + 1;
                 parts.push(InputTextPart::Text(placeholder.token.clone()));
                 placeholders.push(stage::InputPlaceholder::Formula(placeholder));
@@ -386,7 +405,7 @@ pub(crate) fn build_input(
                 let source_text = raw_character_text(value.characters());
                 if *value.literal_reference() {
                     let placeholder=stage::formula_placeholder(regex,&unicode,next_id,index,
-                        |id| placeholder_result(service,"get_formular_placeholder",&id.to_string()),source_text,true)?;
+                        |id| placeholder_result(service,"get_formular_placeholder",&id.to_string()),source_text,true,false)?;
                     next_id=placeholder.id+1;parts.push(InputTextPart::Text(placeholder.token.clone()));
                     placeholders.push(stage::InputPlaceholder::Formula(placeholder));continue;
                 }
@@ -584,84 +603,6 @@ pub(crate) fn tracking_placeholders(
 
 pub(crate) fn access(error: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
-}
-
-pub(crate) fn sf_char_to_tr_char(ch: StylesAndFormulasCharacter) -> TranslationCharacter {
-    let payload = ch.payload().clone().into_translation();
-    ch.into_translation(payload)
-}
-
-pub(crate) fn sf_content_to_tr_content(
-    content: Vec<StylesAndFormulasParagraphContent>,
-) -> Vec<TranslationParagraphContent> {
-    content
-        .into_iter()
-        .map(|item| match item {
-            StylesAndFormulasParagraphContent::Formula { id } => {
-                TranslationParagraphContent::Formula { id }
-            }
-            StylesAndFormulasParagraphContent::StyledSourceText { mut value } => {
-                let chars = std::mem::take(value.characters_mut())
-                    .into_iter()
-                    .map(sf_char_to_tr_char)
-                    .collect();
-                TranslationParagraphContent::StyledSourceText {
-                    value: value.into_translation(chars),
-                }
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn build_translated_paragraph_content(
-    source_content: &[StylesAndFormulasParagraphContent],
-    paragraph_style: Option<StyleId>,
-    parsed: Vec<stage::ParsedPart>,
-) -> PyResult<Vec<TranslationParagraphContent>> {
-    let mut compositions = Vec::with_capacity(parsed.len());
-    for part in parsed {
-        let composition = match part {
-            stage::ParsedPart::Text(value) => TranslationParagraphContent::TranslatedText {
-                value: TranslationStyledUnicodeText::new(None, paragraph_style, value),
-            },
-            stage::ParsedPart::Formula { composition_index } => {
-                let source=source_content.get(composition_index).ok_or_else(||PyRuntimeError::new_err("formula placeholder source disappeared"))?;
-                match source {
-                    StylesAndFormulasParagraphContent::Formula{id}=>TranslationParagraphContent::Formula{id:*id},
-                    StylesAndFormulasParagraphContent::StyledSourceText{value}=>TranslationParagraphContent::StyledSourceText{value:value.clone().into_translation(value.characters().iter().cloned().map(sf_char_to_tr_char).collect())},
-                }
-            }
-            stage::ParsedPart::Rich {
-                composition_index,
-                text: value,
-                matches_source,
-            } => {
-                let Some(StylesAndFormulasParagraphContent::StyledSourceText { value: rich }) =
-                    source_content.get(composition_index)
-                else {
-                    return Err(PyRuntimeError::new_err(
-                        "rich placeholder source disappeared",
-                    ));
-                };
-                if !matches_source {
-                    TranslationParagraphContent::TranslatedText {
-                        value: TranslationStyledUnicodeText::new(
-                            rich.characters().iter().find_map(|ch| ch.link_anchor_id().filter(|id| *id > 0)),
-                            Some(*rich.style()),
-                            value,
-                        ),
-                    }
-                } else {
-                    let chars = rich.characters().iter().cloned().map(sf_char_to_tr_char).collect();
-                    TranslationParagraphContent::StyledSourceText {
-                        value: rich.clone().into_translation(chars),
-                    }
-                }
-            }
-        };
-        compositions.push(composition);
-    }
-    Ok(compositions)
 }
 
 fn add_page_font_styles(
@@ -868,6 +809,10 @@ pub(crate) struct Job {
 impl Job {
     pub(crate) fn is_reference(&self) -> bool {
         self.reference.is_some()
+    }
+
+    pub(crate) fn glossary_text<'job>(&'job self, input: &'job stage::TranslateInput) -> &'job str {
+        if self.is_reference() { &input.text } else { &self.tracker_unicode }
     }
 }
 
@@ -1293,7 +1238,7 @@ pub(crate) fn collect(
         for (paragraph_index, paragraph) in page.paragraphs().iter().enumerate() {
             count += 1;
             let unicode = paragraph.unicode().clone();
-            let tracker_unicode = if unicode.is_some() {
+            let mut tracker_unicode = if unicode.is_some() {
                 paragraph_unicode(paragraph, page.formulas())
             } else {
                 String::new()
@@ -1430,6 +1375,9 @@ pub(crate) fn collect(
                         &mut deferred_missing_font_style,
                         &mut ineligible_reason,
                     )?;
+                    if !translatable_reference && let Some(prepared) = &input {
+                        prepared.restore_word_spaces(&mut tracker_unicode);
+                    }
                     let mut deferred_fallback_font_style = None;
                     let mut ignored_fallback_reason = None;
                     let fallback_input = build_input(
@@ -1578,6 +1526,7 @@ pub fn process(
         formula: formula_pattern,
         rich_left: left_pattern,
         rich_right: right_pattern,
+        inline_measurements: supports_llm,
     };
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
     let (mut jobs, page_lengths, total) = collect(
@@ -1653,7 +1602,7 @@ pub fn process(
 
     enum AppliedOutcome {
         ContentFilter,
-        Response(AppliedLlmParagraph),
+        Response(AppliedParagraph),
     }
     let source_document = &document;
     let (mut response_by_id, tracking) = callbacks::run(py, workers, move |runtime, progress_run| {
@@ -1729,7 +1678,7 @@ pub fn process(
                         let prompt = stage::render_prompt(
                             &roles,
                             &lang_out,
-                            &stage::glossary_block(&input.text, &glossaries),
+                            &stage::glossary_block(job.glossary_text(input), &glossaries),
                             &context,
                             &input.text,
                         );

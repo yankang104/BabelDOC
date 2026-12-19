@@ -14,7 +14,8 @@ import httpx
 import numpy as np
 import pymupdf
 
-from babeldoc.docvision.base_doclayout import DocLayoutModel
+from babeldoc.docvision.base_doclayout import IMAGE_INPUTS
+from babeldoc.docvision.base_doclayout import FontMappedLayoutModel
 from babeldoc.docvision.base_doclayout import YoloBox
 from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.document_il import il_version_1
@@ -92,7 +93,7 @@ class _PageInput:
     line_results: list[dict[str, Any]] | None
 
 
-class RpcDocLayoutModel(DocLayoutModel):
+class RpcDocLayoutModel(FontMappedLayoutModel):
     def __init__(self, host: str, requires_line_extraction: bool = False):
         if not isinstance(host, str) or not host:
             raise ValueError("rpc_doclayout8 host is required")
@@ -117,6 +118,10 @@ class RpcDocLayoutModel(DocLayoutModel):
             600.0,
         )
         self.font_mapper: FontMapper | None = None
+
+    @property
+    def layout_inputs(self):
+        return super().layout_inputs if self.requires_line_extraction else IMAGE_INPUTS
 
     @property
     def stride(self) -> int:

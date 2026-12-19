@@ -22,6 +22,9 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+mod lists;
+pub(crate) use lists::list_marker_range;
+
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.paragraph_finder";
 static CID_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\(cid:\d+\)$").expect("literal CID regex"));
@@ -117,12 +120,11 @@ fn text_chars(cs: &[ParagraphFinderCharacter]) -> String {
 }
 
 fn layout_role_from_label(label: &str) -> ParagraphLayoutRole {
-    if label.starts_with("cross_column_body:") {
+    if is_body_layout_label(label) || lh::is_list_item(Some(label)) {
         return ParagraphLayoutRole::LlmBody;
     }
     match label {
         "title" => ParagraphLayoutRole::Title,
-        "text" | "plain text" | "paragraph_hybrid" => ParagraphLayoutRole::LlmBody,
         _ => ParagraphLayoutRole::OtherText {
             label: label.to_owned(),
         },
@@ -287,9 +289,8 @@ fn order_horizontal_line(mut cs: Vec<ParagraphFinderCharacter>) -> Vec<Paragraph
 }
 fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool, bibliography: bool) -> Vec<Vec<ParagraphFinderCharacter>> {
     if cs.iter().any(|ch| *ch.vertical()) { return vec![cs]; }
-    // Bibliography continuations can consist almost entirely of volume/page numbers.
     let mut letters = cs.iter().filter(|ch| ch.char_unicode_cow().is_some_and(|s| !s.is_empty()
-        && s.chars().all(|c| c.is_alphabetic() || (bibliography && c.is_ascii_digit()))))
+        && s.chars().all(|c| c.is_alphabetic() || ((bibliography || ch.link_anchor_id().is_some()) && c.is_ascii_digit()))))
         .filter_map(|ch| Some((ch.bounding_box().y, styles.get(*ch.style()).font_size?))).collect::<Vec<_>>();
     letters.sort_by(|a,b| b.0.total_cmp(&a.0));
     let mut bands=Vec::<(f64,f64,usize)>::new();
@@ -307,7 +308,11 @@ fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_
         *size = *row.select_nth_unstable_by(*count / 2, f64::total_cmp).1;
         remaining = rest;
     }
-    bands.retain(|band|band.2>=4);bands.sort_by_key(|band|std::cmp::Reverse(band.2));
+    let peers = bands.iter().copied().filter(|band| band.2 >= 4).collect::<Vec<_>>();
+    bands.retain(|&(y, size, count)| count >= 4 || (count == 3 && peers.iter().any(|&(py, ps, _)| {
+        (size - ps).abs() <= 0.12 * ps && (0.9 * ps..=1.8 * ps).contains(&(y - py).abs())
+    })));
+    bands.sort_by_key(|band|std::cmp::Reverse(band.2));
     let mut baselines=Vec::<(f64,f64)>::new();
     for (y,size,_) in bands { if baselines.iter().all(|&(oy,os)| (y-oy).abs()>=0.8*size.max(os)) {baselines.push((y,size));} }
     if baselines.len()<2 {return vec![cs];}
@@ -946,21 +951,38 @@ fn cut_inside_word(a: &WorkingParagraph, b: &WorkingParagraph) -> bool {
         && last.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_alphabetic()))
 }
 
+fn aligned_wrap(prev: &WorkingParagraph, part: &WorkingParagraph) -> bool {
+    let (Some(end), Some(start)) = (prev.direct_chars.last(), part.direct_chars.first()) else {
+        return false;
+    };
+    let (previous_end, next_start) = (end.bounding_box(), start.bounding_box());
+    let em = next_start.y2 - next_start.y;
+    if em <= 0. || !(0.7 * em..=1.8 * em).contains(&(previous_end.y - next_start.y))
+        || *end.vertical() || *start.vertical() || end.style() != start.style()
+    {
+        return false;
+    }
+    let previous_start = prev.direct_chars.iter().rev()
+        .take_while(|c| (c.bounding_box().y - previous_end.y).abs() <= 0.5 * em)
+        .last();
+    previous_start.is_some_and(|c| (c.bounding_box().x - next_start.x).abs() <= 0.5 * em)
+}
+
 // An overlapping region may take one letter, or a narrow body box can
-// split words at both ends of a single physical line. Restore the body
 // owner before line splitting inserts spaces at the cuts.
 fn rejoin_word_ends(paras: &mut Vec<WorkingParagraph>) {
     let mut i = 1;
     while i + 1 < paras.len() {
         let (prev, part, next) = (&paras[i - 1], &paras[i], &paras[i + 1]);
-        if prev.layout_id == next.layout_id && prev.scope == part.scope && prev.scope == next.scope
-            && is_body_layout_label(&part.raw_layout_label) && cut_inside_word(prev, part)
-        {
-            let letter = is_body_layout_label(&prev.raw_layout_label)
+        if prev.layout_id == next.layout_id && prev.scope == part.scope && prev.scope == next.scope {
+            let body_cut = is_body_layout_label(&part.raw_layout_label) && cut_inside_word(prev, part);
+            let letter = body_cut && is_body_layout_label(&prev.raw_layout_label)
                 && part.direct_chars.iter().skip(1).all(|c| c.char_unicode_cow().is_some_and(|s| space(&s)));
-            let clipped = prev.raw_layout_label == "fallback_line" && next.raw_layout_label == "fallback_line"
+            let clipped = body_cut && prev.raw_layout_label == "fallback_line" && next.raw_layout_label == "fallback_line"
                 && cut_inside_word(part, next);
-            if letter || clipped {
+            let wrapped = part.raw_layout_label == "fallback_line" && is_body_layout_label(&prev.raw_layout_label)
+                && cut_inside_word(part, next) && aligned_wrap(prev, part);
+            if letter || clipped || wrapped {
                 let mut middle = paras.remove(i);
                 let mut tail = paras.remove(i);
                 let head = &mut paras[i - 1];
@@ -1244,6 +1266,7 @@ fn process_page(
         paras = extract_masthead_labels(paras, &mut skipped, inputs.debug_ids)?;
     }
     paras = split_algorithms(paras, inputs.debug_ids)?;
+    paras = lists::split_lists(paras, inputs.debug_ids)?;
 
     let mut widths = vec![];
     for p in &paras {
@@ -1262,7 +1285,11 @@ fn process_page(
         })).flatten().map(|i| i + 1);
     let mut i = 0;
     while i < paras.len() {
-        if lh::reference_entry_label(Some(&paras[i].raw_layout_label)).is_some() {i+=1;continue;}
+        let label = Some(paras[i].raw_layout_label.as_str());
+        if lh::is_list_item(label) || lh::reference_entry_label(label).is_some() {
+            i += 1;
+            continue;
+        }
         let header=matches!(paras[i].raw_layout_label.as_str(), "abandon"|"header"|"page_header"|"page_header_hybrid");
         let lines_len = paras[i].lines.len();
         for j in 1..lines_len {
@@ -1629,6 +1656,43 @@ mod masthead_tests {
     }
 
     #[test]
+    fn clipped_wrapped_word_needs_an_aligned_adjacent_line_and_matching_body_owner() {
+        let mut styles = babeldoc_ir::StylePool::new();
+        styles.push(babeldoc_ir::CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: None, font_size: Some(1.),
+        });
+        let run = |layout, label: &str, s: &str, x, y| WorkingParagraph {
+            layout_id: LayoutId(layout), raw_layout_label: label.into(), debug_id: "ABCDE".into(),
+            direct_chars: row_at(s, "", y, x, 0.5).characters().clone(), lines: vec![],
+            bounding_box: None, scope: RenderScope::PageMainStream, unicode: None, vertical: false,
+            first_line_indent: false, render_order: None,
+        };
+        for (id, x, y, gap, suffix, expected) in [
+            (1, 10., 48.9, 0.01, "s.", 1),
+            (1, 10., 48.9, -0.01, "ning the sample.", 1),
+            (1, 10., 48.9, 0.40, "it again.", 3),
+            (1, 10., 46.0, 0.01, "s.", 3),
+            (1, 35., 48.9, 0.01, "s.", 3),
+            (3, 10., 48.9, 0.01, "s.", 3),
+        ] {
+            let mut rows = vec![
+                run(1, "text", "The instrument also", 10., 50.),
+                run(2, "fallback_line", "scan", x, y),
+                run(id, "text", suffix, x + 2. + gap, y),
+            ];
+            rejoin_word_ends(&mut rows);
+            assert_eq!(rows.len(), expected);
+            if expected == 1 {
+                assert_eq!(rows[0].layout_id, LayoutId(1));
+                rows[0].split_lines(&styles).unwrap();
+                assert_eq!(rows[0].lines.len(), 2);
+                assert_eq!(text_chars(rows[0].lines[0].characters()), "The instrument also");
+                assert_eq!(text_chars(rows[0].lines[1].characters()), format!("scan{suffix}"));
+            }
+        }
+    }
+
+    #[test]
     fn a_detached_last_letter_rejoins_only_at_the_same_baseline_and_word_spacing() {
         let run = |layout, s: &str, x, y| WorkingParagraph {
             layout_id: LayoutId(layout), raw_layout_label: "plain text".into(), debug_id: "ABCDE".into(),
@@ -1657,7 +1721,7 @@ mod masthead_tests {
         row_at(text, linked_suffix, y, 0., 1.)
     }
 
-    fn row_at(
+    pub(super) fn row_at(
         text: &str,
         linked_suffix: &str,
         y: f64,
@@ -1678,6 +1742,38 @@ mod masthead_tests {
         }).collect();
         let width = text.chars().count() as f64 * character_width;
         ParagraphFinderLine::new(BoundingBox { x: x_start, y, x2: x_start + width, y2: y + 1. }, chars)
+    }
+
+    #[test]
+    fn overlapping_short_line_needs_a_nearby_peer_of_the_same_size() {
+        let mut styles = babeldoc_ir::StylePool::new();
+        for size in [10., 6.] {
+            styles.push(babeldoc_ir::CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: None, font_size: Some(size),
+            });
+        }
+        for (text, offset, style, link, reference, expected) in [
+            ("(Fig. 4).", 10., 0, false, false, 2),
+            ("See", 9.5, 0, false, false, 2),
+            ("2201", 10., 0, true, false, 2),
+            ("2025", 10., 0, false, true, 2),
+            ("2025", 10., 0, false, false, 1),
+            ("abc", 10., 1, false, false, 1),
+            ("abc", 4., 0, false, false, 1),
+            ("ab", 10., 0, false, false, 1),
+            ("xyz", 35., 0, false, false, 1),
+        ] {
+            let mut chars = row("A continuous sentence", "", 60.).characters().clone();
+            let mut tail = row(text, if link { text } else { "" }, 60. - offset);
+            for ch in tail.characters_mut() { ch.set_style(babeldoc_ir::StyleId(style)); }
+            chars.append(tail.characters_mut());
+            let rows = split_overlapping_lines(chars, &styles, reference);
+            assert_eq!(rows.len(), expected, "{text} at offset {offset}");
+            if expected == 2 {
+                assert_eq!(text_chars(&rows[0]), "A continuous sentence");
+                assert_eq!(text_chars(&rows[1]), text);
+            }
+        }
     }
 
     #[test]

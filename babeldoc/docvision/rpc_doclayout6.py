@@ -19,7 +19,7 @@ from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
 import babeldoc
-from babeldoc.docvision.base_doclayout import DocLayoutModel
+from babeldoc.docvision.base_doclayout import FontMappedLayoutModel
 from babeldoc.docvision.base_doclayout import YoloBox
 from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.document_il.utils.extract_char import (
@@ -388,7 +388,7 @@ def filter_text(txt: str, font_mapper: FontMapper):
     return result
 
 
-class RpcDocLayoutModel(DocLayoutModel):
+class RpcDocLayoutModel(FontMappedLayoutModel):
     """DocLayoutModel implementation that uses RPC service."""
 
     def __init__(self, host: str = "http://localhost:8000;http://localhost:8001"):

@@ -1,4 +1,5 @@
 use super::{StageError, TypesettingIrPage, ParagraphOrigin};
+use crate::shared::layout_helper::is_list_item;
 use babeldoc_font_core::PrimaryFontFamily;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -31,6 +32,10 @@ pub(super) struct RoleStyle {
 }
 
 impl RoleStyle {
+    pub(super) fn uses_original_latin_font(self) -> bool {
+        matches!(self.latin_family.or(self.family), None | Some(PrimaryFontFamily::None))
+    }
+
     fn scale_for(self, font_size: f64, body_size: f64) -> Option<f64> {
         if let Some(scale) = self.scale {
             return Some(scale);
@@ -177,7 +182,7 @@ fn role(label: &str, first_page: bool, size: f64, body_size: f64) -> Option<Role
         "figure_caption" | "table_caption" | "caption" | "caption_hybrid"
         | "figure_title" | "chart_title" | "table_title" => Some(Role::Caption),
         "table_footnote" | "footnote" | "footnote_hybrid" => Some(Role::Footnote),
-        label if body_label(label) || matches!(label, "list_item" | "list_item_hybrid" | "fallback_line") => Some(Role::Body),
+        label if body_label(label) || is_list_item(Some(label)) || label == "fallback_line" => Some(Role::Body),
         _ => None,
     }
 }

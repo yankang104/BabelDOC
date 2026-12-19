@@ -3,6 +3,7 @@
 import sys
 import threading
 import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import cv2
 import numpy as np
 
 from babeldoc.const import close_process_pool
+from babeldoc.docvision.base_doclayout import IMAGE_INPUTS
 from babeldoc.rust_callback_bridge import CallbackRun
 
 
@@ -61,16 +63,12 @@ class ModelConfig:
         return self._config.get_working_file_path(name)
 
 
+def get_layout_inputs(model):
+    return getattr(model, "layout_inputs", IMAGE_INPUTS)
+
+
 def needs_characters(model):
-    modules = {cls.__module__ for cls in type(model).__mro__}
-    return (
-        "babeldoc.docvision.rpc_doclayout6" in modules
-        or "babeldoc.docvision.rpc_doclayout7" in modules
-        or (
-            "babeldoc.docvision.rpc_doclayout8" in modules
-            and model.requires_line_extraction
-        )
-    )
+    return get_layout_inputs(model).requires_characters
 
 
 def _save_debug_image(config, image: np.ndarray, layout, page_number: int):
@@ -131,8 +129,9 @@ def project_result(page, layouts, pdf, index):
         xyxy = layout.xyxy
         if len(xyxy) != 4:
             raise ValueError("expected four coordinates")
-        size = pdf[page.page_number].mediabox_size
-        mediabox = (size.x, size.y)
+        if mediabox is None:
+            size = pdf[page.page_number].mediabox_size
+            mediabox = (size.x, size.y)
         boxes.append(
             (
                 tuple(
@@ -157,8 +156,6 @@ class LayoutService:
         self.generator = None
         self.pages = []
         self.identities = {}
-        self._original_mapper = None
-        self._mapper_replaced = False
         self.flag = None
 
     def begin(self, inputs):
@@ -167,16 +164,8 @@ class LayoutService:
             id(page): (weakref.ref(page), index)
             for index, page in enumerate(self.pages)
         }
-        if self.characters:
-            if self.font_mapper is None:
-                raise ValueError(
-                    "layout character backend requires Rust FontMapperHandle"
-                )
-            self._original_mapper = self.model.font_mapper
-            self.model.font_mapper = self.font_mapper
-            self._mapper_replaced = True
         permit = getattr(self.config, "layout_permit", None)
-        self.generator = self._pages_with_permit(permit) if permit else iter(self._predictions())
+        self.generator = self._pages_with_permit(permit) if permit else self._predictions()
 
     def _pages_with_permit(self, permit):
         prepare = getattr(self.model, "prepare_layout", None)
@@ -187,14 +176,20 @@ class LayoutService:
             yield from self._predictions()
 
     def _predictions(self):
-        return self.model.handle_document(
-            self.pages,
-            self.pdf,
-            ModelConfig(self.config, self.flag),
-            lambda image, layout, page_number: _save_debug_image(
-                self.config, image, layout, page_number
-            ),
+        mapper_scope = (
+            self.model.use_font_mapper(self.font_mapper)
+            if get_layout_inputs(self.model).requires_font_mapper
+            else nullcontext()
         )
+        with mapper_scope:
+            yield from self.model.handle_document(
+                self.pages,
+                self.pdf,
+                ModelConfig(self.config, self.flag),
+                lambda image, layout, page_number: _save_debug_image(
+                    self.config, image, layout, page_number
+                ),
+            )
 
     def next_page(self):
         try:
@@ -219,9 +214,6 @@ class LayoutService:
             self.generator = None
             self.pages = []
             self.identities = {}
-            if self._mapper_replaced:
-                self.model.font_mapper = self._original_mapper
-                self._mapper_replaced = False
 
     def close_process_pool(self):
         close_process_pool()

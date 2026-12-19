@@ -6,6 +6,7 @@ use babeldoc_ir::{
     StylesAndFormulasParagraph, StylesAndFormulasParagraphContent,
 };
 
+use crate::shared::layout_helper::is_list_item;
 use super::ordinary::{PageTracking, ParagraphTracking};
 use super::paragraph_helpers::{
     is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
@@ -19,6 +20,10 @@ pub const STAGE_NAME: &str = "Translate Paragraphs";
 pub const PAGE_BREAK: &str = "<page-break/>";
 pub const COLUMN_BREAK: &str = "<column-break/>";
 
+pub fn is_caption(label: Option<&str>) -> bool {
+    matches!(label, Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title"))
+}
+
 // A publisher may insert a whole sheet of figures or tables mid-sentence.
 // Require a caption and no intervening prose, section, bibliography or
 // unidentified region. Short axis labels and numeric cells are harmless.
@@ -27,7 +32,7 @@ fn illustration_sheet(rows: &[ParagraphFacts]) -> bool {
     for row in rows {
         if row.title { return false; }
         match row.layout_label.as_deref() {
-            Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title") => caption = true,
+            label if is_caption(label) => caption = true,
             Some("abandon" | "header" | "page_header" | "page_header_hybrid" | "footer" | "page_footer" | "page_footer_hybrid") => (),
             Some("fallback_line") if row.unicode.as_deref().is_none_or(|t| t.chars().count() <= 32 && t.split_whitespace().count() <= 4) => (),
             _ => return false,
@@ -45,6 +50,7 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
         || (a.page + 2 == b.page && illustration_sheet(&pages[a.page + 1]));
     if !adjacent || pages[a.page][a.index + 1..].iter()
         .chain(&pages[b.page][..b.index]).any(|p| p.title || (p.unicode.is_some() && is_body(p.layout_label.as_deref()))
+            || is_list_item(p.layout_label.as_deref())
             || matches!(p.layout_label.as_deref(), Some("title" | "doc_title" | "paragraph_title" | "title_hybrid")))
         || [left, right].iter().any(|p| p.title || !is_body(p.layout_label.as_deref()))
     {
@@ -80,8 +86,8 @@ pub fn split_passage_output<'a>(mut output: &'a str, markers: &[String]) -> Opti
 }
 
 const PROMPT_TEMPLATE: &str = r#"$role_block
-Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs, citations, placeholder spelling and tag order. Keep markers with their clauses. Translate text within tags except code. Never invent tags.
-- values maps each placeholder to the text it replaces. Put each placeholder where its value belongs in the sentence. Never translate, alter, merge, split or drop a value.
+Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs, citations and tag order. Translate text within tags except code. Never invent tags.
+$marker_rule
 $special_rules
 $glossary_usage_rules_block$contextual_hints_block
 $glossary_tables_block
@@ -98,6 +104,7 @@ pub fn render_batch_prompt(
     title: Option<(&str, &str)>,
     local_title: Option<(&str, &str)>,
     glossaries: &[super::glossary::Glossary],
+    has_list_items: bool,
 ) -> String {
     let mut contextual_lines = Vec::new();
     if let Some((_, text)) = title {
@@ -160,15 +167,17 @@ pub fn render_batch_prompt(
     };
     values.insert("paragraph_rule", paragraph_rule);
     let mut rules = String::new();
+    if has_list_items {
+        rules.push_str("Keep each list item separate. Preserve its leading marker in first position. Translate the full text after it.\n");
+    }
     if json_input.contains("- <page-break") || json_input.contains("- <column-break") {
         rules.push_str("Read a word split by hyphenation at a break as one word. Keep the break between nearby translated words.\n");
     }
     if json_input.contains("<ref-part-") {
         rules.push_str("Translate bibliography titles and venues in context. Keep <ref-N/> fields and <ref-part-N> span boundaries exactly. Write nothing outside the spans.\n");
     }
-    if json_input.contains("\"values\"") {
-        rules.push_str("- After reordering clauses, a placeholder carrying a measurement must stay with the quantity it measures.\n");
-    }
+    let translation_rules = super::ordinary::translation_rules(batch_text_for_glossary);
+    values.insert("marker_rule", translation_rules.as_ref());
     values.insert("special_rules", rules.as_str());
     values.insert("role_block", role_block);
     values.insert("lang_out", lang_out);
@@ -414,6 +423,8 @@ pub fn plan_body_batches(
             let (a, b) = (&values[pair[0].index], &values[pair[1].index]);
             if matches!((cross_column_part(a.layout_label.as_deref()), cross_column_part(b.layout_label.as_deref())),
                 (Some((i, "start")), Some((j, "continuation"))) if i == j)
+                && !values[pair[0].index + 1..pair[1].index].iter()
+                    .any(|row| is_list_item(row.layout_label.as_deref()))
                 && matches!((a.box_x, b.box_x), (Some(left), Some(right)) if right - left > 40.0)
                 && super::paragraph_helpers::sentence_continues(
                     a.unicode.as_deref().unwrap_or_default(), b.unicode.as_deref().unwrap_or_default())
@@ -508,19 +519,11 @@ pub fn plan_body_batches(
     batches
 }
 
-pub fn batch_json(
-    values: &[(
-        String,
-        Option<String>,
-        Option<String>,
-        Vec<(String, String)>,
-    )],
-    formula_hints: bool,
-) -> String {
+pub fn batch_json(values: &[(String, Option<String>, Option<String>)]) -> String {
     let items = values
         .iter()
         .enumerate()
-        .map(|(id, (input, label, hint, measurements))| {
+        .map(|(id, (input, label, hint))| {
             let mut fields = vec![
                 ("id".into(), V::Integer(id.to_string())),
                 ("input".into(), V::String(input.clone())),
@@ -529,23 +532,8 @@ pub fn batch_json(
                     label.clone().map_or(V::Null, V::String),
                 ),
             ];
-            if formula_hints && let Some(hint) = hint {
+            if let Some(hint) = hint {
                 fields.push(("formula_placeholders_hint".into(), V::String(hint.clone())));
-            }
-            let measurements = measurements
-                .iter()
-                .filter(|(_, value)| super::ordinary::is_measurement_source(value))
-                .collect::<Vec<_>>();
-            if !measurements.is_empty() {
-                fields.push((
-                    "values".into(),
-                    V::Object(
-                        measurements
-                            .into_iter()
-                            .map(|(token, value)| (token.clone(), V::String(value.clone())))
-                            .collect(),
-                    ),
-                ));
             }
             V::Object(fields)
         })
@@ -722,6 +710,19 @@ mod cross_column_tests {
             box_x: Some(x),
             box_y2: Some(y2),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn intervening_lists_interrupt_page_and_column_continuations() {
+        for label in ["list_item", "list_item_hybrid"] {
+            let left = paragraph(0, "cross_column_body:0:start", "We measured the output of", 20., 80.);
+            let item = paragraph(1, label, "(v) Record the reading", 20., 50.);
+            let right = paragraph(2, "cross_column_body:0:continuation", "another system.", 280., 500.);
+            let columns = vec![vec![left.clone(), item.clone(), right.clone()]];
+            assert!(!plan_batches(&columns, 1).iter().any(|plan| plan.kind == GroupKind::CrossColumn));
+            let pages = vec![vec![left, item], vec![right]];
+            assert!(!continues_across_pages(&pages, ParagraphId {page:0,index:0}, ParagraphId {page:1,index:0}));
         }
     }
 

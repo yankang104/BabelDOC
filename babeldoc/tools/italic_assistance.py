@@ -6,7 +6,6 @@ from pathlib import Path
 import orjson
 from babeldoc.const import CACHE_FOLDER
 from babeldoc.format.pdf.document_il.utils.formular_helper import is_formulas_font
-from babeldoc.format.pdf.translation_config import TranslationConfig
 from rich.console import Console
 from rich.table import Table
 
@@ -247,11 +246,6 @@ def main():
                         fonts.append(
                             (page_index, each_name, paragraph_index, font_debug_id)
                         )
-
-    # Initialize checker
-    translation_config = TranslationConfig(
-        *[None for _ in range(3)], lang_out="zh_cn", doc_layout_model=1
-    )
 
     # Create table
     table = Table(title="Font Recognition Results")

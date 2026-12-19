@@ -549,38 +549,6 @@ def fix_filter(doc):
             doc.update_object(r, "<<>>")
             doc.update_stream(r, b" ".join(page_streams))
             doc.xref_set_key(page.xref, "Contents", f"{r} 0 R")
-    return
-    # skip rotate for now
-    for page in doc:
-        contents = page.get_contents()
-        t, v = doc.xref_get_key(page.xref, "Rotate")
-        rotate = -int(v) if t == "int" else 0
-        if len(contents) > 1 or rotate:
-            page_streams = [doc.xref_stream(i) for i in contents]
-            r = doc.get_new_xref()
-            page_prefix = b""
-            page_suffix = b""
-            if rotate:
-                m0 = pymupdf.Matrix(rotate)
-                b0 = page.mediabox * m0
-                m1 = m0 * pymupdf.Matrix(1, 0, 0, 1, b0.x0, -b0.y0)
-                page_prefix = (
-                    f" {m1.a} {m1.b} {m1.c} {m1.d} {m1.e} {m1.f} cm q ".encode()
-                )
-                page_suffix = b" Q "
-                update_page_bbox(doc, page, page.cropbox * m1, "CropBox")
-                update_page_bbox(doc, page, page.artbox * m1, "ArtBox")
-                update_page_bbox(doc, page, page.bleedbox * m1, "BleedBox")
-                update_page_bbox(doc, page, page.mediabox * m1, "MediaBox")
-                doc.xref_set_key(page.xref, "Rotate", "0")
-            doc.update_object(r, "<<>>")
-            doc.update_stream(r, page_prefix + b" ".join(page_streams) + page_suffix)
-            doc.xref_set_key(page.xref, "Contents", f"{r} 0 R")
-
-
-def update_page_bbox(doc, page, box, key):
-    if doc.xref_get_key(page.xref, key)[0] == "array":
-        doc.xref_set_key(page.xref, key, f"[{box.x0} {box.y0} {box.x1} {box.y1}]")
 
 
 def do_translate(
@@ -1151,7 +1119,7 @@ def _do_translate_single(
             )
             # Fix null xref in PDF file
             try:
-                _ = fix_null_page_content(doc_input)
+                fix_null_page_content(doc_input)
                 fix_filter(doc_input)
                 fix_null_xref(doc_input)
             except Exception:
@@ -1163,9 +1131,8 @@ def _do_translate_single(
     doc_pdf2zh = open_pdf_with_save_fallback(original_pdf_path, temp_pdf_path)
 
     # Fix null xref in PDF file
-    invalid_pages = []
     try:
-        invalid_pages = fix_null_page_content(doc_pdf2zh)
+        fix_null_page_content(doc_pdf2zh)
         fix_filter(doc_pdf2zh)
         fix_null_xref(doc_pdf2zh)
     except Exception:

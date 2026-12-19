@@ -142,6 +142,7 @@ fn extend_inline_protection(
     styles: &StylePool,
     bibliography: bool,
     caption: bool,
+    list_reasons: Option<&mut [Vec<FormulaProtectionReason>]>,
 ) {
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(characters.len() + 1);
@@ -162,6 +163,14 @@ fn extend_inline_protection(
         }
         return;
     }
+    if let Some(reasons) = list_reasons
+        && let Some(marker) = super::paragraph_finder::list_marker_range(&text)
+    {
+        let start = offsets.partition_point(|offset| *offset < marker.start);
+        let end = offsets.partition_point(|offset| *offset < marker.end);
+        is_formula[start..end].fill(true);
+        for glyph in &mut reasons[start..end] { glyph.push(FormulaProtectionReason::ListMarker); }
+    }
     if caption {
         // Panel letters, including a standalone “a”, are identifiers. Leave
         // the surrounding caption prose available for translation.
@@ -174,10 +183,16 @@ fn extend_inline_protection(
             is_formula[start..end].fill(true);
         }
     }
+    static SUBSCRIPT_FORMULA: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:[A-Z][a-z]?)+[₀-₉]+(?:[A-Z][a-z]?[₀-₉]*)*").unwrap()
+    });
+    let chemical = SUBSCRIPT_FORMULA.find_iter(&text)
+        .filter(|m| !text[m.end()..].starts_with(char::is_alphanumeric))
+        .map(|m| m.range());
     let quantities = INLINE_PROTECTED_RUN.find_iter(&text).map(|m| m.range());
     let references = crate::translation::reference::inline_references(&text).map(|r| r.identifier);
     let name = crate::translation::author_names::biography_name(&text);
-    for run in quantities.chain(references).chain(name) {
+    for run in chemical.chain(quantities).chain(references).chain(name) {
         let start = offsets.partition_point(|offset| *offset < run.start);
         let end = offsets.partition_point(|offset| *offset < run.end);
         is_formula[start..end].fill(true);
@@ -228,6 +243,7 @@ fn classify_characters_in_composition(
     first_is_bullet_so_far: bool,
     bibliography: bool,
     caption: bool,
+    list_start: bool,
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
         return Ok((Vec::new(), first_is_bullet_so_far));
@@ -364,7 +380,8 @@ fn classify_characters_in_composition(
     if !bibliography {
         protect_stacked_scripts(characters, &mut is_formula_tags, &mut corner_mark_flags, styles);
     }
-    extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles, bibliography, caption);
+    extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles,
+        bibliography, caption, list_start.then_some(char_reasons.as_mut_slice()));
 
     Ok((
         is_formula_tags
@@ -622,6 +639,7 @@ fn linked_url_ranges(
     uris: &BTreeMap<i64, String>,
 ) -> Vec<Vec<std::ops::Range<usize>>> {
     let mut ranges = vec![Vec::<std::ops::Range<usize>>::new(); lines.len()];
+    if uris.is_empty() { return ranges; }
     let mut compact = String::new();
     let mut positions = Vec::new();
     let mut targets = BTreeSet::new();
@@ -675,15 +693,15 @@ fn classify(
             RenderScope::PageMainStream => &page_ids,
         };
         let existing = std::mem::take(&mut p.compositions);
-        let bibliography = matches!(p.source.origin(),
-            ParagraphOrigin::DocumentText { raw_layout_label, .. }
-                if lh::reference_entry_label(Some(raw_layout_label)).is_some());
-        let urls = (bibliography && !config.link_uris.is_empty())
-            .then(|| linked_url_ranges(&existing, &config.link_uris));
-        let caption = matches!(p.source.origin(),
-            ParagraphOrigin::DocumentText { raw_layout_label, .. }
-                if matches!(raw_layout_label.as_str(), "figure_caption" | "figure_title"
-                    | "table_caption" | "caption" | "caption_hybrid" | "image_caption"));
+        let layout = match p.source.origin() {
+            ParagraphOrigin::DocumentText { raw_layout_label, .. } => Some(raw_layout_label.as_str()),
+            ParagraphOrigin::ContentFilterHint { .. } => None,
+        };
+        let bibliography = lh::reference_entry_label(layout).is_some();
+        let list_item = lh::is_list_item(layout);
+        let caption = matches!(layout, Some("figure_caption" | "figure_title" | "table_caption"
+            | "caption" | "caption_hybrid" | "image_caption"));
+        let urls = linked_url_ranges(&existing, &config.link_uris);
         for (index, comp) in existing.into_iter().enumerate() {
             let LocalComposition::Line {
                 bounding_box,
@@ -701,11 +719,10 @@ fn classify(
                 first_bullet,
                 bibliography,
                 caption,
+                list_item && index == 0,
             )?;
-            if let Some(urls) = &urls {
-                for range in &urls[index] {
-                    for tag in &mut tags[range.clone()] { tag.0 = true; }
-                }
+            for range in &urls[index] {
+                for tag in &mut tags[range.clone()] { tag.0 = true; }
             }
             first_bullet = bullet;
             if tags.is_empty() {
@@ -719,8 +736,10 @@ fn classify(
             let mut corner = false;
             let mut reasons = Vec::new();
             let mut tag = tags[0].0;
-            for (ch, (t, co, r)) in characters.into_iter().zip(tags) {
-                if t != tag {
+            let mut marker = tags[0].2.contains(&FormulaProtectionReason::ListMarker);
+            for (glyph, (formula, is_corner, protections)) in characters.into_iter().zip(tags) {
+                let is_marker = protections.contains(&FormulaProtectionReason::ListMarker);
+                if formula != tag || is_marker != marker {
                     out.push(make_local_comp(
                         std::mem::take(&mut current),
                         tag,
@@ -729,11 +748,12 @@ fn classify(
                         std::mem::take(&mut reasons),
                     )?);
                     corner = false;
-                    tag = t;
+                    tag = formula;
+                    marker = is_marker;
                 }
-                current.push(ch);
-                corner |= co;
-                extend_unique_reasons(&mut reasons, &r);
+                current.push(glyph);
+                corner |= is_corner;
+                extend_unique_reasons(&mut reasons, &protections);
             }
             if !current.is_empty() {
                 out.push(make_local_comp(
@@ -748,6 +768,20 @@ fn classify(
         p.compositions = out;
     }
     Ok(())
+}
+
+fn script_commas(characters: &[ParagraphFinderCharacter]) -> BTreeSet<usize> {
+    let height = |glyph: &ParagraphFinderCharacter| glyph.bounding_box().y2 - glyph.bounding_box().y;
+    let base_height = characters.iter().map(height).fold(0.0, f64::max);
+    characters.windows(3).enumerate().filter_map(|(index, group)| {
+        let comma = &group[1];
+        let script_height = height(comma);
+        (comma.char_unicode_cow().as_deref() == Some(",")
+            && script_height < 0.9 * base_height
+            && group.iter().all(|glyph| (height(glyph) - script_height).abs() < 0.1 * script_height
+                && (glyph.bounding_box().y - comma.bounding_box().y).abs() < 0.1 * script_height))
+            .then_some(index + 1)
+    }).collect()
 }
 
 fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
@@ -778,7 +812,8 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
             let mut level = 0usize;
             let line_id = f.line_id;
             let reasons = f.protection_reasons;
-            for ch in f.characters {
+            let protected_commas = script_commas(&f.characters);
+            for (index, ch) in f.characters.into_iter().enumerate() {
                 let text = ch.char_unicode_cow();
                 let s = text.as_deref();
                 if s.is_some_and(|s| LEFT_BRACKET.contains(&s)) {
@@ -787,7 +822,7 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 } else if s.is_some_and(|s| RIGHT_BRACKET.contains(&s)) {
                     level = level.saturating_sub(1);
                     current.push(ch);
-                } else if s == Some(",") && level == 0 {
+                } else if s == Some(",") && level == 0 && !protected_commas.contains(&index) {
                     if !current.is_empty() {
                         out.push(make_local_comp(
                             std::mem::take(&mut current),
@@ -796,8 +831,8 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                             false,
                             reasons.clone(),
                         )?);
-                        out.push(make_local_comp(vec![ch], false, None, false, Vec::new())?);
                     }
+                    out.push(make_local_comp(vec![ch], false, None, false, Vec::new())?);
                 } else {
                     current.push(ch);
                 }
@@ -839,7 +874,10 @@ fn merge_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                     continue;
                 };
                 let (aa, bb) = (&a.bounding_box, &b.bounding_box);
-                if a.line_id != b.line_id {
+                if a.line_id != b.line_id
+                    || a.protection_reasons.contains(&FormulaProtectionReason::ListMarker)
+                    || b.protection_reasons.contains(&FormulaProtectionReason::ListMarker)
+                {
                     continue;
                 }
                 let ai = layout_ids(&a.characters);
@@ -1821,11 +1859,74 @@ mod layout_regression_tests {
         for caption in [true, false] {
             let mut protected = vec![false; characters.len()];
             extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
-                &styles, false, caption);
+                &styles, false, caption, None);
             let literal: String = text.chars().zip(protected)
                 .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
             assert_eq!(literal, if caption { "(a)b)（C）" } else { "" });
         }
+    }
+
+    #[test]
+    fn list_prefix_protection_keeps_every_word_available_for_translation() {
+        for (text, expected) in [
+            ("[7]Inspect", "[7]"), ("①Inspect", "①"), ("（二）分析数据", "（二）"),
+            ("•second step", "•"), ("Inspect the sensor", ""), ("  (iv) Record", "(iv)"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut protected = vec![false; characters.len()];
+            let mut protections = vec![Vec::new(); characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, false, Some(&mut protections));
+            let marker: String = text.chars().zip(protections).filter_map(|(glyph, reasons)|
+                reasons.contains(&super::FormulaProtectionReason::ListMarker).then_some(glyph)).collect();
+            assert_eq!(marker, expected, "{text}");
+            let literal: String = text.chars().zip(protected)
+                .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
+            assert_eq!(literal, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn list_marker_stays_separate_from_the_first_protected_value() {
+        use super::*;
+        use babeldoc_ir::{DebugId, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphId, ParagraphLayoutRole, ParagraphOcrState};
+        let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typography-metrics.ttf");
+        let fonts = vec![("Test".into(), font)];
+        let config = StylesAndFormulasConfig::from_font_paths(fonts.clone(), vec![], vec![], fonts, None).unwrap();
+        for (label, prefix, value) in [("list_item", "(a)", "H₂O"), ("list_item_hybrid", "1)", " 5 nm")] {
+            let text = format!("{prefix}{value}");
+            let (styles, characters) = make_line(&text);
+            let bounds = *characters[0].bounding_box();
+            let page = ParagraphFinderIrPage::new(PageNumber(0), PageObjectId(1), bounds, PageOcrSignals::default(),
+                vec![], vec![], vec![], styles, vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let origin = ParagraphOrigin::DocumentText { debug_id: DebugId("list".into()), layout_id: LayoutId(1),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label.into() };
+            let source = ParagraphFinderParagraph::new(vec![], ParagraphId(1), origin, Some(bounds), None, vec![],
+                RenderScope::PageMainStream, Some(text), false, false, None, ParagraphOcrState::VisibleVector, None);
+            let mut paragraphs = [LocalParagraph { source, has_debug_id: true,
+                compositions: vec![LocalComposition::Line { bounding_box: bounds, characters }] }];
+            classify(&page, &FontPool::default(), &config, &mut paragraphs).unwrap();
+            merge_formulas(&mut paragraphs).unwrap();
+            let formulas = paragraphs[0].compositions.iter().filter_map(|part| match part {
+                LocalComposition::Formula(formula) => Some((formula_text(&formula.characters).unwrap().trim().to_owned(),
+                    formula.protection_reasons.contains(&FormulaProtectionReason::ListMarker))),
+                LocalComposition::Line { .. } => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(formulas, [(prefix.to_owned(), true), (value.trim().to_owned(), false)]);
+        }
+    }
+
+    #[test]
+    fn chemical_subscripts_keep_their_original_glyphs_and_leave_prose_translatable() {
+        let text = "Mix H₂O and Al₂O₃ with CO₂ gas and RNA.";
+        let (styles, characters) = make_line(text);
+        let mut protected = vec![false; characters.len()];
+        extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+            &styles, false, false, None);
+        let literal: String = text.chars().zip(protected)
+            .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
+        assert_eq!(literal, "H₂OAl₂O₃CO₂");
     }
 
     #[test]
@@ -1840,6 +1941,7 @@ mod layout_regression_tests {
             &styles,
             false,
             false,
+            None,
         );
 
         let protected = text

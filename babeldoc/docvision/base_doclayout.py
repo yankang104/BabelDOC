@@ -1,6 +1,8 @@
 import abc
 import logging
 from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import pymupdf
 
@@ -37,7 +39,18 @@ class YoloBox:
         self.cls = cls
 
 
+@dataclass(frozen=True, slots=True)
+class LayoutInputs:
+    requires_characters: bool
+    requires_font_mapper: bool
+
+
+IMAGE_INPUTS = LayoutInputs(requires_characters=False, requires_font_mapper=False)
+
+
 class DocLayoutModel(abc.ABC):
+    layout_inputs = IMAGE_INPUTS
+
     @staticmethod
     def load_onnx():
         logger.info("Loading ONNX model...")
@@ -66,3 +79,18 @@ class DocLayoutModel(abc.ABC):
         """
         Handle a document.
         """
+
+
+class FontMappedLayoutModel(DocLayoutModel):
+    layout_inputs = LayoutInputs(requires_characters=True, requires_font_mapper=True)
+
+    @contextmanager
+    def use_font_mapper(self, font_mapper):
+        if font_mapper is None:
+            raise ValueError("layout character backend requires Rust FontMapperHandle")
+        previous_mapper = self.font_mapper
+        self.font_mapper = font_mapper
+        try:
+            yield
+        finally:
+            self.font_mapper = previous_mapper

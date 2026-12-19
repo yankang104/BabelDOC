@@ -43,6 +43,7 @@ pub struct PlaceholderPatterns {
     pub formula: String,
     pub rich_left: String,
     pub rich_right: String,
+    pub inline_measurements: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct FormulaInput {
     pub pattern: String,
     pub source_chars: String,
     pub hint_source: bool,
+    pub is_list_marker: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +90,7 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
     mut make: impl FnMut(i64) -> Result<(String, String), R::Error>,
     source_chars: String,
     hint_source: bool,
+    is_list_marker: bool,
 ) -> Result<FormulaInput, R::Error> {
     loop {
         let (token, pattern) = make(id)?;
@@ -100,6 +103,7 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
                 pattern,
                 source_chars,
                 hint_source,
+                is_list_marker,
             });
         }
         id += 1;
@@ -179,21 +183,14 @@ pub(crate) fn measurement_unit_pattern() -> String {
     format!(r"(?:mol\.?\s*%|[%％‰]|°\s*[CF]?|{symbol})(?:\s*/\s*{symbol})*")
 }
 
-/// Numeric formula placeholders whose source value should be shown to the LLM.
-pub fn measurement_placeholder_values(input: &TranslateInput) -> Vec<(String, String)> {
-    input
-        .placeholders
-        .iter()
-        .filter_map(|placeholder| match placeholder {
-            InputPlaceholder::Formula(formula) if is_measurement_source(&formula.source_chars) => {
-                Some((formula.token.clone(), formula.source_chars.clone()))
-            }
-            _ => None,
-        })
-        .collect()
+fn measurements(input: &TranslateInput) -> impl Iterator<Item = &FormulaInput> {
+    input.placeholders.iter().filter_map(|placeholder| match placeholder {
+        InputPlaceholder::Formula(formula) if !formula.is_list_marker && is_measurement_source(&formula.source_chars) => Some(formula),
+        _ => None,
+    })
 }
 
-pub fn is_measurement_source(value: &str) -> bool {
+fn is_measurement_source(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.chars().any(char::is_numeric) {
         return false;
@@ -242,43 +239,176 @@ fn quantity_pattern() -> &'static regex::Regex {
     static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let unit = measurement_unit_pattern();
         let number = r"[+−-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:\s*[×x]\s*10\s*\^?\s*[+−-]?\d+)?";
-        regex::Regex::new(&format!(r"{number}(?:\s*{unit})?")).expect("measurement pattern is valid")
+        regex::Regex::new(&format!(r"{number}(?:\s*(?P<unit>{unit}))?")).expect("measurement pattern is valid")
     });
     &QUANTITY
 }
 
-fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
-    if !input.placeholders.iter().any(|p| matches!(p,
-        InputPlaceholder::Formula(f) if is_measurement_source(&f.source_chars))) {
-        return true;
+pub fn measurement_placeholder(
+    paragraph: &str,
+    mut id: i64,
+    composition_index: usize,
+    source_chars: &str,
+) -> Option<FormulaInput> {
+    let value = source_chars.trim();
+    if value.contains(['\r', '\n']) || quantity_pattern().find(value)?.as_str() != value {
+        return None;
     }
-    // parse_output binds each marker to its immutable source glyphs. Compare
-    // only literal numbers outside those markers on both sides. Re-parsing
-    // their contents as prose miscounts Fig. 7., [12] and stacked indices.
-    let literal_prose = |text: &str| {
+    let mut token = format!("{{{id}:{value}}}");
+    while paragraph.contains(&token) {
+        id += 1;
+        token = format!("{{{id}:{value}}}");
+    }
+    Some(FormulaInput {
+        id,
+        composition_index,
+        pattern: regex::escape(&token),
+        token,
+        source_chars: source_chars.to_owned(),
+        hint_source: false,
+        is_list_marker: false,
+    })
+}
+
+pub(crate) fn starts_with_measurement(text: &str) -> bool {
+    quantity_pattern().captures(text).is_some_and(|quantity| {
+        quantity.get(0).unwrap().start() == 0 && quantity.name("unit").is_some()
+    })
+}
+
+fn normalize_symbol_indices<'a>(source: &'a str, target: &'a str) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
+    let has_subscript = |ch: char| matches!(ch, '₀'..='₉');
+    if !source.contains(has_subscript) && !target.contains(has_subscript) {
+        return Some((Cow::Borrowed(source), Cow::Borrowed(target)));
+    }
+    static INDEXED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:[A-Z][a-z]?)+[0-9₀-₉]+(?:[A-Z][a-z]?[0-9₀-₉]*)*").unwrap()
+    });
+    let mut symbols = std::collections::HashMap::<String, (i64, bool)>::new();
+    let mut normalize = |text: &'a str, delta: i64| {
+        INDEXED.replace_all(text, |caps: &regex::Captures<'_>| {
+            let key: String = caps[0].chars().map(|ch| match ch {
+                '₀'..='₉' => char::from_u32(ch as u32 - '₀' as u32 + '0' as u32).unwrap(),
+                _ => ch,
+            }).collect();
+            let (count, subscript) = symbols.entry(key.clone()).or_default();
+            *count += delta;
+            *subscript |= caps[0].contains(has_subscript);
+            key
+        })
+    };
+    let prose = (normalize(source, 1), normalize(target, -1));
+    symbols.values().all(|&(n, subscript)| !subscript || n == 0).then_some(prose)
+}
+
+#[derive(Debug)]
+pub enum MeasurementDifference {
+    FormulaIndices,
+    Values { missing: Vec<String>, extra: Vec<String> },
+}
+
+impl std::fmt::Display for MeasurementDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn limited(values: &[String]) -> String {
+            if values.is_empty() { return "-".into(); }
+            let mut tokens = values.iter().take(3).map(|s| {
+                if s.chars().count() > 24 { "[long]" } else { s.as_str() }
+            }).collect::<Vec<_>>();
+            if values.len() > 3 { tokens.push("..."); }
+            tokens.join("|")
+        }
+        match self {
+            Self::FormulaIndices => f.write_str("detail=formula_indices"),
+            Self::Values { missing, extra } => write!(f, "missing={} extra={}", limited(missing), limited(extra)),
+        }
+    }
+}
+
+impl TranslateInput {
+    pub fn unmarked_text(&self, text: &str) -> String {
+        self.remove_markers(text, |_| " ")
+    }
+
+    fn remove_markers(&self, text: &str, formula_text: impl Fn(&FormulaInput) -> &str) -> String {
         let mut prose = text.to_owned();
-        for placeholder in &input.placeholders {
+        for placeholder in &self.placeholders {
             match placeholder {
                 InputPlaceholder::Formula(formula) => {
-                    prose = prose.replacen(&formula.token, " ", 1);
+                    prose = prose.replacen(&formula.token, formula_text(formula), 1);
                 }
                 InputPlaceholder::Rich(rich) => {
                     prose = prose.replace(&rich.left, "").replace(&rich.right, "");
                 }
             }
         }
+        prose
+    }
+
+    pub fn restore_word_spaces(&self, source: &mut String) {
+        if self.placeholders.is_empty() {
+            return;
+        }
+        let expanded = self.remove_markers(&self.text, |formula| &formula.source_chars);
+        let mut original = source.char_indices().filter(|(_, character)| !character.is_whitespace());
+        let mut spaces = Vec::new();
+        let mut previous = ' ';
+        let mut separated = false;
+        for character in expanded.chars() {
+            if character.is_whitespace() {
+                separated = true;
+                continue;
+            }
+            let Some((position, actual)) = original.next() else { return };
+            if actual != character {
+                return;
+            }
+            if separated && previous.is_ascii_alphabetic() && character.is_ascii_alphabetic()
+                && !source[..position].ends_with(char::is_whitespace) {
+                spaces.push(position);
+            }
+            previous = character;
+            separated = false;
+        }
+        if original.next().is_none() {
+            for position in spaces.into_iter().rev() {
+                source.insert(position, ' ');
+            }
+        }
+    }
+}
+
+fn resolve_measurements(input: &TranslateInput, output: &str) -> Result<Option<std::ops::Range<usize>>, MeasurementDifference> {
+    if measurements(input).next().is_none() {
+        return Ok(None);
+    }
+    // parse_output binds each marker to its immutable source glyphs. Compare
+    // only literal numbers outside those markers on both sides. Re-parsing
+    // their contents as prose miscounts Fig. 7., [12] and stacked indices.
+    let literal_prose = |text: &str| {
+        static ABBREVIATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(\p{L}[.,])((?:</?[a-zA-Z][^>]*>)+\d)").unwrap()
+        });
+        static VOLUME_PAGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(\p{Latin}{2,}\.)(\d+(?:\(\d+\))?[,，:]\s*\d+)").unwrap()
+        });
+        let prose = input.unmarked_text(&ABBREVIATION.replace_all(text, "$1 $2"));
         static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").expect("tag and citation pattern is valid")
         });
-        TAGS.replace_all(&prose, " ").into_owned()
+        let prose = TAGS.replace_all(&prose, " ");
+        VOLUME_PAGES.replace_all(&prose, "$1 $2").into_owned()
     };
     let source = literal_prose(&input.text);
     let target = literal_prose(output);
+    let Some((source, target)) = normalize_symbol_indices(&source, &target) else {
+        return Err(MeasurementDifference::FormulaIndices);
+    };
     let mut expected = std::collections::HashMap::<String, usize>::new();
     for value in quantity_pattern().find_iter(&source) {
         *expected.entry(normalize_measurement(value.as_str())).or_default() += 1;
     }
     let mut words = None;
+    let mut extra = Vec::new();
     // Match mandatory literals first, then allow one extra count per source word.
     let mut counts = Vec::new();
     for found in quantity_pattern().find_iter(&target) {
@@ -288,7 +418,7 @@ fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
         } else if let Some(n) = expected.get_mut(&value).filter(|n| **n > 0) {
             *n -= 1;
         } else {
-            return false;
+            extra.push(value);
         }
     }
     for value in counts {
@@ -300,10 +430,23 @@ fn preserves_measurement_values(input: &TranslateInput, output: &str) -> bool {
         {
             *n -= 1;
         } else {
-            return false;
+            extra.push(value);
         }
     }
-    expected.values().all(|n| *n == 0)
+    if expected.values().all(|&remaining| remaining == 0) {
+        if extra.is_empty() { return Ok(None); }
+        if let [value] = extra.as_slice() && !expected.contains_key(value)
+            && let Some(range) = adjacent_expansion(input, output, value)
+        {
+            return Ok(Some(range));
+        }
+    }
+    let mut missing = Vec::new();
+    for (value, count) in expected {
+        missing.extend(std::iter::repeat_n(value, count));
+    }
+    missing.sort_unstable();
+    Err(MeasurementDifference::Values { missing, extra })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,10 +455,11 @@ pub enum OutputError {
     MissingFormula,
     InvalidStyle,
     DuplicateMarker,
+    UnknownMarker,
     MeasurementMismatch,
     InvalidReference,
     Unassigned,
-    Unchanged,
+    Unchanged { has_words: bool },
     NoTranslatedText,
 }
 
@@ -326,10 +470,11 @@ impl OutputError {
             Self::MissingFormula => "missing_formula",
             Self::InvalidStyle => "invalid_style",
             Self::DuplicateMarker => "duplicate_marker",
+            Self::UnknownMarker => "unknown_marker",
             Self::MeasurementMismatch => "measurement_mismatch",
             Self::InvalidReference => "invalid_reference",
             Self::Unassigned => "unassigned_id",
-            Self::Unchanged => "unchanged",
+            Self::Unchanged { .. } => "unchanged",
             Self::NoTranslatedText => "no_translated_text",
         }
     }
@@ -357,6 +502,16 @@ fn after_marker(text: &str, marker: &InputPlaceholder) -> Option<usize> {
 /// result still goes through the full marker, quantity and echo checks.
 fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a, str> {
     let mut text = Cow::Borrowed(output);
+    if let Some(InputPlaceholder::Formula(marker)) = input.placeholders.first()
+        && marker.is_list_marker
+        && let Some((before, after)) = output.split_once(&marker.token)
+        && !before.trim().is_empty()
+    {
+        let (_, body) = input.text.split_once(&marker.token).unwrap();
+        let gap = &body[..body.len() - body.trim_start().len()];
+        let prose = format!("{before}{after}");
+        text = Cow::Owned(format!("{}{gap}{}", marker.token, prose.trim()));
+    }
     for pair in input.placeholders.windows(2) {
         let InputPlaceholder::Rich(space) = &pair[1] else { continue };
         if space.source_text.is_empty() || !space.source_text.chars().all(|c| c == ' ')
@@ -373,10 +528,8 @@ fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a
         text.to_mut().replace_range(end..end + skip, &separator);
     }
 
-    // A version such as 4.0 may be copied from `values` in place of its
-    // marker. Require one object, one exact standalone decimal and no unit.
     let mut formulas = input.placeholders.iter().filter_map(|item| match item {
-        InputPlaceholder::Formula(f) => Some(f),
+        InputPlaceholder::Formula(formula) if !formula.is_list_marker => Some(formula),
         _ => None,
     });
     if let (Some(f), None) = (formulas.next(), formulas.next())
@@ -407,10 +560,59 @@ pub fn try_parse_output<'a>(
     input: &TranslateInput,
     output: &'a str,
 ) -> Result<(Cow<'a, str>, Vec<ParsedPart>), OutputError> {
-    if output.trim().is_empty() {
-        return Err(OutputError::Empty);
+    try_parse_output_detailed(input, output).map_err(|(issue, _)| issue)
+}
+
+fn adjacent_expansion(input: &TranslateInput, output: &str, extra: &str) -> Option<std::ops::Range<usize>> {
+    let standalone = |left: &str, right: &str| {
+        let before = left.trim_end().chars().next_back();
+        let after = right.trim_start().chars().next();
+        let operator = |c: char| c.is_numeric() || "+-−±∓×*/^·⁻⁺%％‰°μµΩ".contains(c);
+        !before.is_some_and(operator) && !after.is_some_and(operator)
+            && !left.ends_with(|c: char| c.is_ascii_alphanumeric() || ".,".contains(c))
+            && !after.is_some_and(|c| c.is_ascii_alphabetic())
+    };
+    let mut candidate = None;
+    for formula in measurements(input) {
+        let value = formula.source_chars.trim();
+        if normalize_measurement(value) != extra { continue; }
+        let captures = quantity_pattern().captures(value)?;
+        if captures.get(0)?.as_str() != value || captures.name("unit").is_none() { continue; }
+        let (before, after) = output.split_once(&formula.token)?;
+        if let Some(rest) = after.trim_start_matches(' ').strip_prefix(value)
+            && standalone(before, rest)
+        {
+            if candidate.is_some() { return None; }
+            candidate = Some(before.len() + formula.token.len()..output.len() - rest.len());
+        }
+        if let Some(rest) = before.trim_end_matches(' ').strip_suffix(value)
+            && standalone(rest, after)
+        {
+            if candidate.is_some() { return None; }
+            candidate = Some(rest.len()..before.len());
+        }
     }
-    let output = restore_output_markers(input, output);
+    candidate
+}
+
+pub fn try_parse_output_detailed<'a>(
+    input: &TranslateInput,
+    output: &'a str,
+) -> Result<(Cow<'a, str>, Vec<ParsedPart>), (OutputError, Option<MeasurementDifference>)> {
+    if output.trim().is_empty() {
+        return Err((OutputError::Empty, None));
+    }
+    let mut output = restore_output_markers(input, output);
+    let resolution = resolve_measurements(input, &output);
+    if let Ok(Some(range)) = &resolution {
+        output.to_mut().replace_range(range.clone(), "");
+    }
+    let parts = parse_parts(input, &output).map_err(|issue| (issue, None))?;
+    resolution.map_err(|difference| (OutputError::MeasurementMismatch, Some(difference)))?;
+    Ok((output, parts))
+}
+
+fn parse_parts(input: &TranslateInput, output: &str) -> Result<Vec<ParsedPart>, OutputError> {
     let mut markers = Vec::with_capacity(input.placeholders.len());
     let mut token_offsets = std::collections::HashMap::<&str, usize>::new();
     let mut closings = std::collections::HashMap::<&str, usize>::new();
@@ -429,6 +631,14 @@ pub fn try_parse_output<'a>(
     }
     if token_offsets.iter().any(|(token, end)| output[*end..].contains(*token)) {
         return Err(OutputError::DuplicateMarker);
+    }
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}").unwrap()
+    });
+    if MARKER.find_iter(output).any(|marker| {
+        !token_offsets.contains_key(marker.as_str()) && !input.text.contains(marker.as_str())
+    }) {
+        return Err(OutputError::UnknownMarker);
     }
     if closings.iter().any(|(token, count)| output.matches(*token).count() != *count) {
         return Err(OutputError::InvalidStyle);
@@ -460,10 +670,7 @@ pub fn try_parse_output<'a>(
     if cursor < output.len() {
         parts.push(ParsedPart::Text(output[cursor..].to_owned()));
     }
-    if !preserves_measurement_values(input, &output) {
-        return Err(OutputError::MeasurementMismatch);
-    }
-    Ok((output, parts))
+    Ok(parts)
 }
 
 /// Render the exact glossary table format used by ILTranslator.
@@ -547,7 +754,15 @@ pub fn context_block(
 }
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
-pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. Keep the structure exactly unchanged: do NOT add/remove/reorder any tags, placeholders, or tokens.\n2. Keep every formula and citation marker attached to the same clause. Keep all tags unchanged (e.g., <style>, <b>, </style>).\n   - Translate human-readable text inside tags.\n   - Do NOT translate text inside <code>…</code>.\n3. Do NOT translate or alter placeholders: {v1}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
+pub(super) fn translation_rules(text: &str) -> Cow<'static, str> {
+    const MARKERS: &str = "Translate every clause. Copy each placeholder exactly once with its clause. Keep {id:original value} intact. Do not repeat the value outside the braces.";
+    if super::glossary::abbreviations(text).next().is_some() {
+        return format!("{MARKERS} Keep each parenthesized abbreviation unchanged immediately after its translated full name, even when reordering clauses. If glossary entries overlap, use only the longest matching source term at each occurrence.").into();
+    }
+    MARKERS.into()
+}
+
+pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. $marker_rule\n2. Keep all tags unchanged and in order. Translate text inside tags except <code>…</code>.\n3. Preserve formulas, citations and placeholders such as {v1}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceholderRecord {
@@ -799,8 +1014,10 @@ pub fn render_prompt(
     context_block: &str,
     text: &str,
 ) -> String {
+    let rules = translation_rules(text);
     let values = [
         ("role_block", role_block),
+        ("marker_rule", rules.as_ref()),
         ("lang_out", lang_out),
         ("glossary_block", glossary_block),
         ("context_block", context_block),
@@ -936,15 +1153,40 @@ pub fn build_translated_outcome(
     }
 }
 
+fn prose_words(text: &str) -> impl Iterator<Item = &str> {
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"</?[a-zA-Z][^>]*>|\{(?:v\d+|\d+:[^{}\r\n]*)\}|([\p{L}\p{N}]+)").unwrap()
+    });
+    WORDS.captures_iter(text).filter_map(|matched| matched.get(1).map(|word| word.as_str()))
+}
+
+fn has_translatable_words(text: &str) -> bool {
+    let mut has_uppercase_word = false;
+    for word in prose_words(text) {
+        if word.chars().count() < 2 || !word.chars().all(char::is_alphabetic) { continue; }
+        if word.chars().any(char::is_lowercase) { return true; }
+        if word.chars().all(char::is_uppercase) {
+            if has_uppercase_word { return true; }
+            has_uppercase_word = true;
+        }
+    }
+    false
+}
+
+pub fn unchanged_output(source: &str, output: &str) -> Option<OutputError> {
+    let identical = source.trim() == output.trim();
+    if !identical && !prose_words(source).eq(prose_words(output)) {
+        return None;
+    }
+    let has_words = has_translatable_words(source);
+    (identical || has_words).then_some(OutputError::Unchanged { has_words })
+}
+
 /// Classify whether a post-processed translation response must passthrough instead of replacing source content.
 pub fn classify_passthrough_reason(
     built_content: &[TranslationParagraphContent],
-    translation_unchanged: bool,
     path: TranslationPath,
 ) -> Option<PassthroughReason> {
-    if translation_unchanged {
-        return Some(PassthroughReason::ReturnedUnchanged);
-    }
     let mut has_effective = false;
     let mut has_non_text = false;
     for item in built_content {

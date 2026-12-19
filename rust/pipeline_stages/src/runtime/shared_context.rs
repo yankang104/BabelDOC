@@ -206,25 +206,24 @@ impl SharedContextRoot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut result = state.user_glossaries.clone();
-        if let Some(glossary) = &state.auto_extracted_glossary {
-            if state.norm_terms.is_empty() {
-                result.push(glossary.clone());
-            } else {
-                let remaining: Vec<_> = glossary
-                    .entries
-                    .iter()
-                    .filter(|entry| !state.norm_terms.contains(&normalize_source(&entry.source)))
-                    .cloned()
-                    .collect();
-                if remaining.len() == glossary.entries.len() {
-                    result.push(glossary.clone());
-                } else if !remaining.is_empty()
-                    && let Ok(filtered) = Glossary::new(glossary.name.clone(), remaining)
-                {
-                    result.push(filtered);
-                }
-            }
+        let Some(glossary) = &state.auto_extracted_glossary else { return result };
+        if state.norm_terms.is_empty() {
+            result.push(glossary.clone());
+            return result;
         }
+        let mut automatic = glossary.clone();
+        automatic.entries.retain(|entry| !state.norm_terms.contains(&normalize_source(&entry.source)));
+        if automatic.entries.is_empty() {
+            return result;
+        }
+        for entry in &mut automatic.entries {
+            entry.apply_manual_name(&state.user_glossaries);
+        }
+        if automatic.entries.len() != glossary.entries.len() {
+            automatic = Glossary::new(automatic.name, automatic.entries)
+                .expect("a subset of a compiled glossary has valid source terms");
+        }
+        result.push(automatic);
         result
     }
 

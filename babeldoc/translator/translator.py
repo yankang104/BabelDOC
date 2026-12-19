@@ -368,12 +368,11 @@ class OpenAITranslator(BaseTranslator):
                 hit_count += getattr(response.prompt_tokens_details, "cached_tokens", 0)
             if hit_count:
                 self.cache_hit_prompt_token_count.inc(hit_count)
-        except Exception as e:
+        except Exception:
             logger.exception("Error updating token count")
 
     def get_formular_placeholder(self, placeholder_id: int | str):
         return "{v" + str(placeholder_id) + "}", f"{{\\s*v\\s*{placeholder_id}\\s*}}"
-        return "{{" + str(placeholder_id) + "}}"
 
     def get_rich_text_left_placeholder(self, placeholder_id: int | str):
         return (

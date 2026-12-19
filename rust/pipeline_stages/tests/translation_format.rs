@@ -1,16 +1,16 @@
 use babeldoc_pipeline_stages::translation::llm_only::{
     ParagraphFacts, batch_json, interpret_response, plan_batches, render_batch_prompt,
 };
-use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_output};
+use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_output, render_prompt};
 
 #[test]
 fn academic_guidance_is_shared_by_batch_and_single_translation() {
-    use babeldoc_pipeline_stages::translation::ordinary::{render_prompt, role_block};
+    use babeldoc_pipeline_stages::translation::ordinary::role_block;
 
     let role = role_block(None, "zh-CN");
     let text = "The association may not be causal.";
-    let json = batch_json(&[(text.into(), None, None, vec![])], false);
-    let batch = render_batch_prompt(&role, "zh-CN", &json, text, None, None, &[]);
+    let json = batch_json(&[(text.into(), None, None)]);
+    let batch = render_batch_prompt(&role, "zh-CN", &json, text, None, None, &[], false);
     let single = render_prompt(&role, "zh-CN", "", "", text);
     for prompt in [batch, single] {
         assert!(prompt.starts_with("Use natural zh-CN phrasing and academic style for scholarly text."));
@@ -119,17 +119,15 @@ fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
             "For optical fiber design, compared with the Gaussian profile at a certain".into(),
             Some("cross_column_body:0:start".into()),
             None,
-            vec![],
         ),
         (
             "wavelength, the M-type fiber is easier to obtain FT beam".into(),
             Some("cross_column_body:0:continuation".into()),
             None,
-            vec![],
         ),
     ];
-    let json_input = batch_json(&values, false);
-    let prompt = render_batch_prompt("", "Chinese", &json_input, "", None, None, &[]);
+    let json_input = batch_json(&values);
+    let prompt = render_batch_prompt("", "Chinese", &json_input, "", None, None, &[], false);
 
     assert!(json_input.contains("cross_column_body:0:start"));
     assert!(json_input.contains("cross_column_body:0:continuation"));
@@ -224,7 +222,7 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
             token: "{v2}".into(),
             pattern: String::new(),
             source_chars: "[2], ".into(),
-            hint_source: false,
+            hint_source: false, is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -404,7 +402,7 @@ fn garbage_output_is_rejected_for_measurement_placeholders() {
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "50 kΩ".into(),
-                    hint_source: true,
+                    hint_source: true, is_list_marker: false,
                 },
             ),
         ],
@@ -443,7 +441,7 @@ fn local_objects_follow_their_markers_in_translated_order() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true,
+                    hint_source: true, is_list_marker: false,
                 })
             })
             .collect(),
@@ -465,25 +463,296 @@ fn local_objects_follow_their_markers_in_translated_order() {
 }
 
 #[test]
-fn values_are_exposed_for_measurements_only() {
+fn list_markers_and_leading_measurements_keep_distinct_roles() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, OutputError, try_parse_output};
+    let mut input = TranslateInput {
+        text: "{v1} Inspect the sample".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "(iv)".into(), hint_source: true, is_list_marker: true,
+        })],
+        original_tokens: vec![],
+    };
+    assert_eq!(try_parse_output(&input, "检查样品{v1}").unwrap().0, "{v1} 检查样品");
+    assert_eq!(try_parse_output(&input, "检查样品"), Err(OutputError::MissingFormula));
+    assert_eq!(try_parse_output(&input, "检查{v1}样品{v1}"), Err(OutputError::DuplicateMarker));
+    let InputPlaceholder::Formula(formula) = &mut input.placeholders[0] else { unreachable!() };
+    formula.is_list_marker = false;
+    formula.source_chars = "2.5 mm".into();
+    assert_eq!(try_parse_output(&input, "检查样品{v1}").unwrap().0, "检查样品{v1}");
+}
+
+#[test]
+fn only_prose_counts_when_distinguishing_titles_from_markup_and_acronyms() {
+    use babeldoc_pipeline_stages::translation::ordinary::{OutputError, unchanged_output};
+    for source in ["References", "<style id='7'>Methods</style>", "DATA AVAILABILITY", "{v7} Compare"] {
+        let unchanged = Some(OutputError::Unchanged { has_words: true });
+        assert_eq!(unchanged_output(source, source), unchanged);
+        assert_eq!(unchanged_output(source, &format!("{source}。")), unchanged);
+        assert_eq!(unchanged_output(source, "研究方法"), None);
+    }
+    for source in ["LIDAR", "<style id='3'>DNA</style>", "{v7}", "{7:2.5 mm}", "<b3>0.5</b3>", "x = y", "DNA 序列"] {
+        assert_eq!(unchanged_output(source, source), Some(OutputError::Unchanged { has_words: false }));
+        assert_eq!(unchanged_output(source, &format!("{source}。")), None);
+    }
+}
+
+#[test]
+fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
     let values = vec![(
-        "x {v1} {v2} {v3}".into(),
-        Some("plain text".into()),
+        "{v1} x {2:99.63%} {v3} {v4}".into(),
+        Some("list_item".into()),
         None,
-        vec![
-            ("{v1}".into(), "99.63%".into()),
-            ("{v2}".into(), "[21–23]".into()),
-            ("{v3}".into(), "Fig. 3".into()),
-        ],
     )];
-    let json = batch_json(&values, false);
+    let json = batch_json(&values);
     let items: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(items[0]["values"]["{v1}"], "99.63%");
-    assert!(!json.contains("[21–23]"));
-    assert!(!json.contains("Fig. 3"));
-    let prompt = render_batch_prompt("", "Chinese", &json, "", None, None, &[]);
-    assert!(prompt.contains("values maps each placeholder to the text it replaces."));
-    assert!(prompt.contains("After reordering clauses, a placeholder carrying a measurement"));
+    assert_eq!(items[0], serde_json::json!({"id": 0, "input": values[0].0, "layout_label": "list_item"}));
+    let prompt = render_batch_prompt("", "Chinese", &json, "", None, None, &[], true);
+    assert!(prompt.contains("Keep each list item separate."));
+    assert_eq!(prompt.matches("99.63%").count(), 1);
+}
+
+#[test]
+fn batch_and_single_send_only_one_marked_sentence() {
+    let input = "<style id='1'>An input layer</style> ({1:9} nodes), {2:4} hidden layers ({3:50} nodes in each layer) and an output layer ({4:4} nodes).";
+    let json = batch_json(&[(input.into(), Some("figure_caption".into()), None)]);
+    let batch = render_batch_prompt("", "zh-CN", &json, input, None, None, &[], false);
+    let single = render_prompt("", "zh-CN", "", "", input);
+    for prompt in [batch, single] {
+        assert!(prompt.contains("{id:original value}"));
+        assert!(!prompt.contains("source_text"));
+        assert!(!prompt.contains("\"values\""));
+        assert_eq!(prompt.matches(input).count(), 1);
+        assert_eq!(prompt.matches("an output layer").count(), 1);
+    }
+}
+
+#[test]
+fn only_complete_measurements_get_inline_values() {
+    use babeldoc_pipeline_stages::translation::ordinary::measurement_placeholder;
+    for value in ["4", "99.63%", "−2.5 mm", "1.2 × 10^−3", "50 μm", "3 nm/RIU"] {
+        let marker = measurement_placeholder("", 17, 3, value).unwrap();
+        assert_eq!(marker.token, format!("{{17:{value}}}"));
+        assert!(!marker.hint_source);
+    }
+    for value in ["x(cid:6)", "[22],", "2.", "x² + 4", "1{2}", "10.1234/5678", "2\nmm"] {
+        assert!(measurement_placeholder("", 17, 3, value).is_none(), "{value}");
+    }
+    assert_eq!(measurement_placeholder("Use {17:4}", 17, 3, "4").unwrap().token, "{18:4}");
+}
+
+#[test]
+fn identical_values_bind_distinct_pdf_objects_and_reject_changed_markers() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder};
+    let input = TranslateInput {
+        text: "{2:4} hidden layers, output layer ({4:4} nodes)".into(),
+        placeholders: [(2, 7), (4, 9)].into_iter().map(|(id, index)| {
+            InputPlaceholder::Formula(measurement_placeholder("", id, index, "4").unwrap())
+        }).collect(),
+        original_tokens: vec![],
+    };
+    let parts = parse_output(&input, "输出层有{4:4}个节点，共{2:4}个隐藏层").unwrap();
+    assert_eq!(parts[1], ParsedPart::Formula { composition_index: 9 });
+    assert_eq!(parts[3], ParsedPart::Formula { composition_index: 7 });
+    for reply in ["{2:4}层，{4:5}个", "{2:4}层，4个", "{2:4}层，{2:4}{4:4}个", "{2:4}层，{4:4}个{9:5}", "{v2}层，{4:4}个"] {
+        assert!(parse_output(&input, reply).is_none(), "{reply}");
+    }
+    let literal = TranslateInput { text: "Enter {7:4}".into(), placeholders: vec![], original_tokens: vec![] };
+    assert!(parse_output(&literal, "输入 {7:4}").is_some());
+    assert!(parse_output(&literal, "输入 {7:4} {8:4}").is_none());
+}
+
+#[test]
+fn restore_word_spaces_keeps_the_original_number_boundaries() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "an input layer ({v1}nodes)".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 1, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "9".into(), hint_source: true, is_list_marker: false,
+        })],
+        original_tokens: vec![],
+    };
+    let mut source = "aninput layer (9 nodes)".to_owned();
+    input.restore_word_spaces(&mut source);
+    assert_eq!(source, "an input layer (9 nodes)");
+    let mut different = "aninput layer (90 nodes)".to_owned();
+    input.restore_word_spaces(&mut different);
+    assert_eq!(different, "aninput layer (90 nodes)");
+}
+
+#[test]
+fn a_parenthesized_abbreviation_can_continue_an_unfinished_sentence() {
+    use babeldoc_pipeline_stages::translation::paragraph_helpers::sentence_continues;
+    let name = "We use the finite element method";
+    assert!(sentence_continues(name, "(FEM) to simulate heat."));
+    assert!(sentence_continues(name, "（FEM） to simulate heat."));
+    assert!(!sentence_continues("We use the finite element method.", "(FEM) to simulate heat."));
+    assert!(!sentence_continues(name, "(II) Experimental setup"));
+    assert!(!sentence_continues(name, "(4) Another example."));
+}
+
+#[test]
+fn abbreviation_guidance_is_shared_and_only_sent_for_definitions() {
+    let sentence = "We use the Finite Element Method (FEM).";
+    let json = batch_json(&[(sentence.into(), None, None)]);
+    let rule = "Keep each parenthesized abbreviation unchanged immediately after its translated full name";
+    for prompt in [
+        render_batch_prompt("", "zh-CN", &json, sentence, None, None, &[], false),
+        render_prompt("", "zh-CN", "", "", sentence),
+    ] {
+        assert!(prompt.contains(rule));
+        assert_eq!(prompt.matches(sentence).count(), 1);
+    }
+    assert!(!render_prompt("", "zh-CN", "", "", "FEM simulation (4 nodes)").contains(rule));
+}
+
+#[test]
+fn glossary_pairs_follow_their_names_in_either_order() {
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let glossaries = [Glossary::new("auto", vec![
+        GlossaryEntry::new("Explainable AI (XAI)", "可解释人工智能（XAI）"),
+        GlossaryEntry::new("Shapley Additive Explanations (SHAP)", "沙普利加性解释（SHAP）"),
+        GlossaryEntry::new("FEM simulation", "有限元仿真"),
+        GlossaryEntry::new("an output layer (4 nodes)", "输出层（4 个节点）"),
+    ]).unwrap()];
+    let source = "Explainable AI (XAI) using Shapley Additive Explanations (SHAP)";
+    let missing = |output| missing_term(&glossaries, "auto", source, output, None);
+    assert!(missing("基于沙普利加性解释 (SHAP) 的可解释人工智能（XAI）").is_none());
+    for output in [
+        "沙普利加性解释（XAI）和可解释人工智能（SHAP）",
+        "沙普利加性解释（SHAP）和可解释人工智能",
+        "沙普利加性解释（SHAP）和可解释人工智能（xai）",
+        "沙普利加性解释（SHAP）和可解释人工智能的研究（XAI）",
+    ] {
+        assert_eq!(missing(output).unwrap().source, "Explainable AI (XAI)");
+    }
+    assert!(missing_term(&glossaries, "auto", "FEM simulation with an output layer (4 nodes)", "模拟", None).is_none());
+}
+
+#[test]
+fn manual_full_name_takes_priority_over_an_automatic_definition() {
+    use babeldoc_pipeline_stages::runtime::shared_context::SharedContextRoot;
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let manual = Glossary::new("user", vec![GlossaryEntry::new("Finite Element Method", "有限单元法")]).unwrap();
+    let root = SharedContextRoot::new(vec![manual]);
+    root.add_raw_extracted_term_pair("Finite Element Method (FEM)".into(), "有限元法（FEM）".into());
+    root.finalize_auto_extracted_glossary().unwrap();
+    let glossaries = root.get_glossaries_for_translation(true);
+    let automatic = root.unique_name();
+    let source = "using the Finite Element Method (FEM)";
+    assert_eq!(glossaries[1].entries[0].target, "有限单元法（FEM）");
+    assert!(missing_term(&glossaries, &automatic, source, "采用有限单元法（FEM）", None).is_none());
+    for incorrect in ["采用有限元法（FEM）", "采用有限单元法（XAI）", "采用有限单元法"] {
+        assert_eq!(missing_term(&glossaries, &automatic, source, incorrect, None).unwrap().target, "有限单元法（FEM）");
+    }
+}
+
+#[test]
+fn manual_name_keeps_only_the_abbreviation_from_the_paper() {
+    use babeldoc_pipeline_stages::runtime::shared_context::SharedContextRoot;
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let source = "Finite Element Method (FEM)";
+    for (manual_name, expected) in [("有限单元法（FE）", "有限单元法（FEM）"), ("有限单元法 (FEM)", "有限单元法 (FEM)")] {
+        let manual = Glossary::new("user", vec![GlossaryEntry::new("Finite Element Method", manual_name)]).unwrap();
+        let root = SharedContextRoot::new(vec![manual]);
+        root.add_raw_extracted_term_pair(source.into(), "有限元法（FEM）".into());
+        root.finalize_auto_extracted_glossary().unwrap();
+        let glossaries = root.get_glossaries_for_translation(true);
+        assert_eq!(glossaries[1].entries[0].target, expected);
+        assert!(missing_term(&glossaries, &root.unique_name(), source, expected, None).is_none());
+        let sentence = format!("{source} or Finite Element Method");
+        let json = batch_json(&[(sentence.clone(), None, None)]);
+        let block = babeldoc_pipeline_stages::translation::ordinary::glossary_block(&sentence, &glossaries);
+        for prompt in [
+            render_batch_prompt("", "zh-CN", &json, &sentence, None, None, &glossaries, false),
+            render_prompt("", "zh-CN", &block, "", &sentence),
+        ] {
+            assert!(prompt.contains("use only the longest matching source term at each occurrence"));
+            assert!(prompt.contains(&format!("| {source} | {expected} |")));
+            assert!(prompt.contains(&format!("| Finite Element Method | {manual_name} |")));
+        }
+        assert_eq!(root.user_glossaries()[0].entries[0].target, manual_name);
+        assert_eq!(root.auto_extracted_glossary().unwrap().entries[0].target, "有限元法（FEM）");
+    }
+}
+
+#[test]
+fn shared_abbreviation_matches_the_longest_translated_name_first() {
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let terms = [Glossary::new("auto", vec![
+        GlossaryEntry::new("Node Network (NN)", "节点网络（NN）"),
+        GlossaryEntry::new("Neural Node Network (NN)", "神经节点网络（NN）"),
+    ]).unwrap()];
+    let source = "Node Network (NN) and Neural Node Network (NN)";
+    let missing = |output| missing_term(&terms, "auto", source, output, None);
+    assert!(missing("神经节点网络（NN）和节点网络（NN）").is_none());
+    assert_eq!(missing("神经节点网络（NN）").unwrap().target, "节点网络（NN）");
+    assert_eq!(missing("节点网络（NN）").unwrap().target, "神经节点网络（NN）");
+}
+
+#[test]
+fn repeated_definitions_require_distinct_pairs_but_standalone_abbreviations_can_expand() {
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let terms = [Glossary::new("auto", vec![
+        GlossaryEntry::new("Photonic Crystal Fibers (PCFs)", "光子晶体光纤（PCFs）"),
+    ]).unwrap()];
+    let source = "Photonic Crystal Fibers（PCFs） and Photonic Crystal Fibers ( PCFs ). PCFs are useful.";
+    assert_eq!(terms[0].active_entries_for_text("Photonic Crystal Fibers（PCFs）").len(), 1);
+    let missing = |output| missing_term(&terms, "auto", source, output, None);
+    assert!(missing("光子晶体光纤（PCFs）和光子晶体光纤 (PCFs)。光子晶体光纤很有用。").is_none());
+    assert!(missing("光子晶体光纤（PCFs）和光子晶体光纤。PCFs 很有用。").is_some());
+    assert!(missing("光子晶体光纤（PCFs）和光子晶体光纤（P CFs）。").is_some());
+}
+
+#[test]
+fn automatic_quantity_labels_are_only_required_in_captions() {
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    let glossaries = [Glossary::new("auto", vec![
+        GlossaryEntry::new("output layer", "输出层"),
+        GlossaryEntry::new("nodes", "节点"),
+        GlossaryEntry::new("computational demands", "计算需求"),
+    ]).unwrap()];
+    let source = "Computational demands of an output layer ( nodes).";
+    let caption = "Computational demands of an output layer (4 nodes).";
+    let missing = missing_term(&glossaries, "auto", source, "计算资源（ 个节点）", Some(caption));
+    assert_eq!(missing.unwrap().target, "输出层");
+    assert!(missing_term(&glossaries, "auto", source, "输出 层（ 个节点）的计算资源", Some(caption)).is_none());
+    assert!(missing_term(&glossaries, "auto", source, "计算资源（ 个节点）", None).is_none());
+    for sentence in ["The output layer (last stage)", "The nodes (4 samples)", "The output layer has 4 nodes."] {
+        assert!(missing_term(&glossaries, "auto", sentence, "示例", Some(sentence)).is_none());
+    }
+}
+
+#[test]
+fn manual_terms_ignore_style_boundaries_protected_formulas_and_nested_matches() {
+    use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry, missing_term};
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, RichInput};
+    let glossaries = [Glossary::new("manual", vec![
+        GlossaryEntry::new("modes", "模式"),
+        GlossaryEntry::new("super modes", "超模"),
+        GlossaryEntry::new("ANN", "ANN"),
+        GlossaryEntry::new("NaCl", "氯化钠"),
+    ]).unwrap()];
+    let input = TranslateInput {
+        text: "ANN super <b1>modes</b1> in {v2}".into(),
+        placeholders: vec![
+            InputPlaceholder::Rich(RichInput {
+                id: 1, composition_index: 1, left: "<b1>".into(), right: "</b1>".into(),
+                left_pattern: String::new(), right_pattern: String::new(), source_text: "modes".into(),
+            }),
+            InputPlaceholder::Formula(FormulaInput {
+                id: 2, composition_index: 2, token: "{v2}".into(), pattern: String::new(),
+                source_chars: "NaCl".into(), hint_source: true, is_list_marker: false,
+            }),
+        ],
+        original_tokens: vec![],
+    };
+    let source = input.unmarked_text(&input.text);
+    let accepted = input.unmarked_text("{v2} 中的 ANN 超<b1>模</b1>");
+    assert!(missing_term(&glossaries, "auto", &source, &accepted, None).is_none());
+    let with_separate_term = format!("{source} and modes");
+    assert_eq!(missing_term(&glossaries, "auto", &with_separate_term, &accepted, None).unwrap().source, "modes");
 }
 
 #[test]
@@ -500,7 +769,7 @@ fn caption_and_citation_markers_are_not_extra_measurements() {
                 token: format!("{{v{}}}", i + 1),
                 pattern: String::new(),
                 source_chars: value.into(),
-                hint_source: true,
+                hint_source: true, is_list_marker: false,
             }))
             .collect(),
         original_tokens: vec![],
@@ -517,7 +786,7 @@ fn count_words_can_be_written_as_digits_without_relaxing_measurement_checks() {
         text: "Nineteen holes, two elliptical, four modes at {v1}, group 31.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "1.282 μm".into(), hint_source: true,
+            source_chars: "1.282 μm".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -535,6 +804,126 @@ fn count_words_can_be_written_as_digits_without_relaxing_measurement_checks() {
 }
 
 #[test]
+fn a_styled_volume_next_to_an_abbreviation_is_not_a_decimal() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, RichInput};
+    let style = |id: i64, text: &str| InputPlaceholder::Rich(RichInput {
+        id,
+        composition_index: id as usize,
+        left: format!("<style id='{id}'>"),
+        right: "</style>".into(),
+        left_pattern: String::new(),
+        right_pattern: String::new(),
+        source_text: text.into(),
+    });
+    let mut input = TranslateInput {
+        text: "<style id='1'>J. Forest Sci.</style><style id='2'>72</style>, 31–49. {v3} (2021).".into(),
+        placeholders: vec![style(1, "J. Forest Sci."), style(2, "72"), InputPlaceholder::Formula(FormulaInput {
+            id: 3, composition_index: 3, token: "{v3}".into(), pattern: String::new(),
+            source_chars: "https://doi.org/10.0000/abc.33".into(), hint_source: true, is_list_marker: false,
+        })],
+        original_tokens: vec![],
+    };
+    let valid = "<style id='1'>森林科学杂志</style><style id='2'>72</style>, 31–49. {v3} (2021).";
+    assert!(parse_output(&input, valid).is_some());
+    for bad in [valid.replace("72", "7"), valid.replace("31–49", "31–48"),
+        valid.replace("2021", "2020"), valid.replace("{v3}", "")] {
+        assert!(parse_output(&input, &bad).is_none(), "{bad}");
+    }
+    input.text = "<style id='1'>3.</style><style id='2'>72</style> μm, .72 mm at {v3}.".into();
+    input.placeholders[0] = style(1, "3.");
+    let valid = "{v3} 时为 <style id='1'>3.</style><style id='2'>72</style> μm 和 .72 mm。";
+    assert!(parse_output(&input, valid).is_some());
+    assert!(parse_output(&input, &valid.replace("3.", "3 ")).is_none());
+    assert!(parse_output(&input, &valid.replace(".72 mm", "72 mm")).is_none());
+    input.placeholders.drain(..2);
+    input.text = "J. Forest Sci.72, 31–49. {v3} (2021).".into();
+    let plain = "森林科学杂志 72, 31–49. {v3} (2021).";
+    assert!(parse_output(&input, plain).is_some());
+    assert!(parse_output(&input, &plain.replace("72", "27")).is_none());
+    input.text = "The distance was .72 mm at {v3}.".into();
+    assert!(parse_output(&input, "在 {v3} 时距离为 72 mm。").is_none());
+}
+
+#[test]
+fn chemical_subscripts_keep_their_formula_and_multiplicity() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
+    let input = TranslateInput {
+        text: "Al2O3, H2O and H2O at {v1}, .5 mm (No4).".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "23 °C".into(), hint_source: true, is_list_marker: false,
+        })],
+        original_tokens: vec![],
+    };
+    let valid = "{v1} 下H₂O、Al₂O₃和H2O，.5 mm（编号4）。";
+    assert!(parse_output(&input, valid).is_some());
+    for bad in [valid.replace("Al₂O₃", "Al₃O₂"), valid.replace("Al₂O₃", "Al₂O₄"),
+        valid.replace("H₂O", ""), valid.replace("H₂O", "H₂O、H₂O"), valid.replace("H₂O", "N₂O"),
+        valid.replace("编号4", "编号5"),
+        valid.replace(".5 mm", "5 mm"), valid.replace(".5 mm", ".5 cm")] {
+        assert!(parse_output(&input, &bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn number_diagnostics_share_the_quantity_validator_and_exclude_prose() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, OutputError, try_parse_output_detailed};
+    let mut input = TranslateInput {
+        text: "Private experiment at {v1} and 4.2 nm, 4.2 nm.".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
+        })],
+        original_tokens: vec![],
+    };
+    let diagnose = |input: &TranslateInput, output: &str| {
+        let (issue, diff) = try_parse_output_detailed(input, output).unwrap_err();
+        assert_eq!(issue, OutputError::MeasurementMismatch);
+        diff.unwrap().to_string()
+    };
+    assert_eq!(diagnose(&input, "保密内容 {v1} 4.2 mm"), "missing=4.2nm|4.2nm extra=4.2mm");
+    assert_eq!(diagnose(&input, "{v1} 4.2 nm 4.2 nm 89.63%"), "missing=- extra=89.63%");
+    assert_eq!(diagnose(&input, "{v1} 1 2 3 4 5 6"), "missing=4.2nm|4.2nm extra=1|2|3|...");
+    assert_eq!(diagnose(&input, "{v1} 123456789012345678901234567890"), "missing=4.2nm|4.2nm extra=[long]");
+    input.text = "H2O at {v1}.".into();
+    assert_eq!(diagnose(&input, "{v1} 下的H₃O"), "detail=formula_indices");
+    assert!(matches!(try_parse_output_detailed(&input, "删掉占位符"), Err((OutputError::MissingFormula, None))));
+}
+
+#[test]
+fn only_one_unambiguous_adjacent_unit_expansion_is_recoverable() {
+    use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder, try_parse_output};
+    let mut input = TranslateInput {
+        text: "Efficiency was {v1}.".into(),
+        placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
+        })],
+        original_tokens: vec![],
+    };
+    let expected = try_parse_output(&input, "效率为{v1}。").unwrap();
+    for echoed in ["效率为{v1} 99.63%。", "效率为99.63%{v1}。", "效率为{v1}99.63%。"] {
+        assert_eq!(try_parse_output(&input, echoed).unwrap(), expected);
+    }
+    for bad in ["{v1} 89.63%", "{v1} 99.63 mm", "{v1} 99.63%/s", "{v1} 99.63%%", "−99.63% {v1}",
+                "{v1} 99.63% /s", "{v1} 99.63% ⁻¹", "99.63% {v1} /Hz", "−{v1} 99.63%",
+                "{v1} 99.63% 99.63%", "{v1}，另一个为99.63%", "{v1} {v1} 99.63%", "{v1} 99.63%²"] {
+        assert!(parse_output(&input, bad).is_none(), "{bad}");
+    }
+    input.text = "First {v1}, second 99.63%.".into();
+    let both = "两次为{v1} 99.63%。";
+    assert_eq!(try_parse_output(&input, both).unwrap().0, both);
+    assert!(parse_output(&input, "{v1} 99.63%，另一次为99.63%。").is_none());
+    assert!(parse_output(&input, "{v1}").is_none());
+    input.text = "First {v1}, second 8.2%.".into();
+    assert!(parse_output(&input, "{v1} 99.63%").is_none());
+    input.text = "Version {v1}.".into();
+    let InputPlaceholder::Formula(f) = &mut input.placeholders[0] else { unreachable!() };
+    f.source_chars = "4.0".into();
+    assert!(parse_output(&input, "{v1} 4.0").is_none());
+}
+
+#[test]
 fn reordered_measurements_still_pass() {
     use babeldoc_pipeline_stages::translation::ordinary::{FormulaInput, InputPlaceholder};
     let input = TranslateInput {
@@ -549,7 +938,7 @@ fn reordered_measurements_still_pass() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true,
+                    hint_source: true, is_list_marker: false,
                 })
             })
             .collect(),
@@ -573,7 +962,7 @@ fn tampered_or_dropped_measurement_fails() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true,
+                    hint_source: true, is_list_marker: false,
                 })
             })
             .collect(),
@@ -599,7 +988,7 @@ fn duplicate_same_token_markers_advance_to_the_next_occurrence() {
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "99.63%".into(),
-                    hint_source: true,
+                    hint_source: true, is_list_marker: false,
                 })
             })
             .collect(),
@@ -661,7 +1050,7 @@ fn recover_only_whitespace_styles_attached_to_an_identifiable_object() {
         text: "Fig. {v1}<style id='2'> </style>Test samples".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_index: 1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "4.".into(), hint_source: true,
+            source_chars: "4.".into(), hint_source: true, is_list_marker: false,
         }), style(2, "   ")],
         original_tokens: vec![],
     };
@@ -690,7 +1079,7 @@ fn bind_an_unambiguous_decimal_literal_back_to_its_source_glyphs() {
         text: "Creative Commons Attribution {v1}International License".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_index: 3, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "4.0".into(), hint_source: true,
+            source_chars: "4.0".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
     };

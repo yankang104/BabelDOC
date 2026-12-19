@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 
@@ -19,6 +20,74 @@ impl GlossaryEntry {
             target_language: None,
         }
     }
+
+    fn definition(&self) -> Option<(&str, &str, &str)> {
+        let (name, abbreviation) = split_definition(&self.source)?;
+        let (translation, original) = split_definition(&self.target)?;
+        (abbreviation == original && name != translation).then_some((name, translation, abbreviation))
+    }
+
+    pub(crate) fn apply_manual_name(&mut self, manual: &[Glossary]) {
+        let Some((name, translation, abbreviation)) = self.definition() else { return };
+        let source = normalize_source(name);
+        for glossary in manual {
+            let exact = glossary.matches(&source).find(|term| term.range() == (0..source.len()));
+            let Some(found) = exact else { continue };
+            let target = &glossary.entries[found.pattern().as_usize()].target;
+            let (manual_name, existing) = split_definition(target).unwrap_or((target, ""));
+            if existing == abbreviation {
+                self.target.clone_from(target);
+            } else {
+                self.target.replace_range(..translation.len(), manual_name);
+            }
+            return;
+        }
+    }
+}
+
+pub(crate) struct Abbreviation<'text> {
+    pub parentheses: regex::Match<'text>,
+    pub word: regex::Match<'text>,
+}
+
+pub(crate) fn abbreviations(text: &str) -> impl Iterator<Item = Abbreviation<'_>> {
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[（(]\s*([A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)\s*[)）]").unwrap()
+    });
+    PATTERN.captures_iter(text).filter_map(|found| {
+        let word = found.get(1)?;
+        word.as_str().bytes().filter(u8::is_ascii_uppercase).nth(1)?;
+        Some(Abbreviation { parentheses: found.get(0)?, word })
+    })
+}
+
+fn split_definition(term: &str) -> Option<(&str, &str)> {
+    let opening = term.rfind(['(', '（'])?;
+    let name = term[..opening].trim_end();
+    let suffix = &term[opening..];
+    let found = abbreviations(suffix).next()?;
+    (!name.is_empty() && found.parentheses.end() == suffix.len()).then_some((name, found.word.as_str()))
+}
+
+fn missing_definition<'terms>(
+    mut required: Vec<(String, &str, &'terms GlossaryEntry)>,
+    text: &str,
+) -> Option<&'terms GlossaryEntry> {
+    if required.is_empty() {
+        return None;
+    }
+    let mut start = 0;
+    for found in abbreviations(text) {
+        let prefix: String = text[start..found.parentheses.start()].split_whitespace().collect();
+        start = found.parentheses.end();
+        let longest = required.iter().enumerate()
+            .filter(|(_, (name, word, _))| *word == found.word.as_str() && prefix.ends_with(name))
+            .max_by_key(|(_, (name, ..))| name.len());
+        if let Some((index, _)) = longest {
+            required.remove(index);
+        }
+    }
+    required.first().map(|&(_, _, entry)| entry)
 }
 
 #[derive(Clone, Debug)]
@@ -128,26 +197,24 @@ impl Glossary {
         })
     }
 
-    pub fn active_entries_for_text(&self, text: &str) -> Vec<(String, String)> {
-        let Some(matcher) = &self.matcher else {
-            return Vec::new();
-        };
-        let normalized = normalize_source(text);
-        if normalized.is_empty() {
-            return Vec::new();
-        }
-        let mut seen = std::collections::HashSet::new();
-        matcher
-            .find_overlapping_iter(normalized.as_bytes())
-            .filter(|mat| {
+    fn matches<'source>(&'source self, normalized: &'source str) -> impl Iterator<Item = aho_corasick::Match> + 'source {
+        self.matcher.iter()
+            .flat_map(move |matcher| matcher.find_overlapping_iter(normalized.as_bytes()))
+            .filter(move |mat| {
                 let index = mat.pattern().as_usize();
                 is_standalone_match(
-                    &normalized,
+                    normalized,
                     mat.start(),
                     mat.end(),
                     self.normalized_sources[index].as_str(),
                 )
             })
+    }
+
+    pub fn active_entries_for_text(&self, text: &str) -> Vec<(String, String)> {
+        let normalized = normalize_source(text);
+        let mut seen = std::collections::HashSet::new();
+        self.matches(&normalized)
             .filter_map(|mat| {
                 let index = mat.pattern().as_usize();
                 seen.insert(index).then(|| {
@@ -174,8 +241,73 @@ impl Glossary {
     }
 }
 
+pub fn missing_term<'terms>(
+    glossaries: &'terms [Glossary],
+    auto_name: &str,
+    source: &str,
+    translated: &str,
+    caption: Option<&str>,
+) -> Option<&'terms GlossaryEntry> {
+    let source = normalize_source(source);
+    let caption = caption.map(normalize_source);
+    let mut matches = Vec::new();
+    for glossary in glossaries {
+        let automatic = glossary.name == auto_name;
+        for found in glossary.matches(&source) {
+            let entry = &glossary.entries[found.pattern().as_usize()];
+            let definition = entry.definition();
+            if automatic && definition.is_none() && !caption.as_ref().is_some_and(|text| {
+                let term = &source[found.start()..found.end()];
+                term.contains(' ') && text.match_indices(term).any(|(start, _)| {
+                    text[start + term.len()..].trim_start().strip_prefix(['(', '（'])
+                        .is_some_and(|value| value.trim_start().starts_with(char::is_numeric))
+                })
+            }) {
+                continue;
+            }
+            matches.push((found.start(), found.end(), definition, entry));
+        }
+    }
+    matches.sort_by_key(|&(start, end, ..)| (start, std::cmp::Reverse(end)));
+    let mut covered = 0;
+    let mut target = None;
+    let mut definitions = Vec::new();
+    for (start, end, definition, entry) in matches {
+        if start < covered {
+            continue;
+        }
+        covered = end;
+        if let Some((_, name, abbreviation)) = definition {
+            definitions.push((name.split_whitespace().collect(), abbreviation, entry));
+            continue;
+        }
+        let expected = normalize_source(&entry.target);
+        if expected == source[start..end] {
+            continue;
+        }
+        let normalized = target.get_or_insert_with(|| normalize_source(translated).replace(' ', ""));
+        if !normalized.contains(&expected.replace(' ', "")) {
+            return missing_definition(definitions, translated).or(Some(entry));
+        }
+    }
+    missing_definition(definitions, translated)
+}
+
 pub fn normalize_source(source: &str) -> String {
-    collapse_python_whitespace(source.to_lowercase().as_str())
+    let mut normalized = String::new();
+    let mut cursor = 0;
+    for found in abbreviations(source) {
+        normalized.push_str(&source[cursor..found.parentheses.start()]);
+        normalized.push_str(" (");
+        normalized.push_str(found.word.as_str());
+        normalized.push(')');
+        cursor = found.parentheses.end();
+    }
+    if cursor == 0 {
+        return collapse_python_whitespace(&source.to_lowercase());
+    }
+    normalized.push_str(&source[cursor..]);
+    collapse_python_whitespace(&normalized.to_lowercase())
 }
 
 /// Reports whether the matched span stands on its own instead of being glued to a

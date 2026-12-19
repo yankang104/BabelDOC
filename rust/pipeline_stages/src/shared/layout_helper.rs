@@ -527,6 +527,10 @@ const DEFAULT_LAYOUT_PRIORITY: &[&str] = &[
     "image",
 ];
 
+pub fn is_list_item(label: Option<&str>) -> bool {
+    matches!(label, Some("list_item" | "list_item_hybrid"))
+}
+
 pub fn reference_entry_label(label: Option<&str>) -> Option<(u64, u64)> {
     let (entry, fragment) = label?.strip_prefix("reference_entry:")?.split_once(':')?;
     Some((entry.parse().ok()?, fragment.parse().ok()?))
@@ -586,6 +590,15 @@ pub fn get_character_layout_with_options(
         }
     }
     matching.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    if let Some((0, coverage, _)) = matching.first()
+        && *coverage < 0.5
+        && let Some(i) = matching.iter().position(|(_, overlap, layout)| {
+            *overlap >= 0.8 && matches!(layout.name.as_str(),
+                "title" | "paragraph_title" | "doc_title" | "title_hybrid")
+        })
+    {
+        return Ok(Some(matching.swap_remove(i).2));
+    }
     Ok(matching.into_iter().next().map(|entry| entry.2))
 }
 
@@ -1203,6 +1216,29 @@ fn reference_fragment_regions_have_a_single_translatable_owner() {
     assert_eq!(selected.id,LayoutId(2));
     assert!(is_text_layout(Some(&selected)));
     assert!(!is_text_layout(Some(&Layout::new(LayoutId(1),"reference"))));
+}
+
+#[cfg(test)]
+#[test]
+fn reference_edge_does_not_capture_glyphs_inside_a_heading() {
+    let region = |id, label: &str, x2, y, y2| LayoutRegionEntry {
+        id: LayoutId(id), class_name: label.into(),
+        bounding_box: Some(BoundingBox { x: 0., x2, y, y2 }),
+    };
+    let (index, map) = LayoutIndex::build(&[
+        region(1, "reference", 100., 0., 80.),
+        region(2, "reference_entry:3:0", 100., 40., 60.),
+        region(3, "paragraph_title", 50., 56., 75.),
+        region(4, "fallback_line", 100., 58., 70.),
+    ]).unwrap();
+    for (x, y, expected) in [(12., 59.9, 3), (12., 54., 2), (67., 59.9, 2)] {
+        let bounds = BoundingBox { x, y, x2: x + 4., y2: y + 8. };
+        let glyph = CharacterInput {
+            bounding_box: Some(bounds), visual_bbox: Some(bounds),
+            char_unicode: Some("g".into()), is_synthetic_space: false,
+        };
+        assert_eq!(get_character_layout(&glyph, &index, &map).unwrap().unwrap().id, LayoutId(expected));
+    }
 }
 
 #[cfg(test)]

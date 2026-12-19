@@ -2,6 +2,10 @@
 use super::{
     BodyRequest, BodyResponse,
     ordinary::{self, RegexService},
+    paragraph_output::{
+        AppliedParagraph, apply_output, materialize_applied_paragraph, sf_char_to_tr_char,
+        sf_content_to_tr_content,
+    },
 };
 use crate::{
     callbacks::{self, CancelFlag, ProgressError, PythonService, Recorder},
@@ -10,19 +14,18 @@ use crate::{
 };
 use babeldoc_ir::{
     IneligibleReason, ParagraphTranslationOutcome, PassthroughReason, SkipTranslationReason,
-    StylesAndFormulasIrDocument, StylesAndFormulasParagraph, TranslationIrDocument,
-    TranslationParagraph, TranslationParagraphContent, TranslationPath,
+    StylesAndFormulasIrDocument, TranslationIrDocument, TranslationParagraph, TranslationPath,
 };
 use babeldoc_pipeline_stages::{
     ProgressReporter,
     runtime::shared_context::SharedContextRoot,
+    shared::layout_helper::is_list_item,
     translation::{
         author_names::{self, Byline},
-        glossary::{Glossary, normalize_source},
+        glossary::{Glossary, GlossaryEntry, missing_term, normalize_source},
         llm_only as stage,
         ordinary::{
             self as ordinary_stage, OutputError, build_passthrough_outcome, build_skipped_translation_outcome,
-            build_translated_outcome, classify_passthrough_reason,
         },
     },
 };
@@ -35,6 +38,8 @@ use std::{
     },
     time::Duration,
 };
+
+const MEASUREMENT_REPAIR: &str = "The previous translation changed numeric data. Copy each literal number, sign, unit and chemical formula exactly as written, with the same number of occurrences. Keep the original formula even if the glossary translates its name. Keep journal volume numbers inside their original style tags. For protected values, copy only the placeholder and never add its expansion.";
 
 enum PassageFlow {
     Separate,
@@ -109,133 +114,100 @@ fn py_error(error: impl std::fmt::Display) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(error.to_string())
 }
 
-pub(crate) enum AppliedLlmParagraph {
-    Translated {
-        content: Vec<TranslationParagraphContent>,
-        text: String,
-        outcome: ParagraphTranslationOutcome,
-    },
-    Passthrough(PassthroughReason),
-}
+type ParagraphMap = HashMap<(usize, usize), AppliedParagraph>;
 
-impl AppliedLlmParagraph {
-    pub(crate) fn send_draft(
-        &self,
-        sender: Option<&crate::production_stages::DraftSender>,
+enum BatchFailure {
+    Reply(OutputError),
+    MissingGlossaryTerm(GlossaryEntry),
+    Measurement {
         page: usize,
-        index: usize,
-        src: &StylesAndFormulasParagraph,
-    ) -> PyResult<bool> {
-        let Self::Translated {
-            content,
-            text,
-            outcome,
-        } = self
-        else {
-            return Ok(false);
-        };
-        if let Some(sender) = sender {
-            // Only final layout needs the source glyphs for fallback.
-            let draft = TranslationParagraph::new(
-                src.link_destination_ids().clone(),
-                *src.id(),
-                src.origin().clone(),
-                *src.bounding_box(),
-                *src.style(),
-                content.clone(),
-                vec![],
-                src.scope().clone(),
-                Some(text.clone()),
-                *src.vertical(),
-                *src.first_line_indent(),
-                *src.render_order(),
-                *src.ocr_state(),
-                *src.bg_rgb(),
-                outcome.clone(),
-            );
-            sender
-                .send((page, index, draft))
-                .map_err(|_| py_error("Draft typesetting worker stopped"))?;
-        }
-        Ok(true)
-    }
+        paragraph: usize,
+        fragment: usize,
+        difference: ordinary_stage::MeasurementDifference,
+    },
+    InvalidBreak,
+    CrossedMarker,
 }
 
-pub(crate) fn apply_output(
-    src_para: &StylesAndFormulasParagraph,
-    input: &ordinary_stage::TranslateInput,
-    text: Option<&str>,
-    path: TranslationPath,
-    slot: &mut ordinary_stage::ParagraphTracking,
-) -> PyResult<(AppliedLlmParagraph, Option<OutputError>)> {
-    let parsed = text.ok_or(OutputError::InvalidReference)
-        .and_then(|text| ordinary_stage::try_parse_output(input, text));
-    let (text, parsed) = match parsed {
-        Ok(value) => value,
-        Err(error) => return Ok((
-            AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText),
-            Some(error),
-        )),
-    };
-    let content = ordinary::build_translated_paragraph_content(
-        src_para.content(),
-        *src_para.style(),
-        parsed,
-    )?;
-    slot.output = Some(text.to_string());
-    if let Some(last) = slot.llm_translate_trackers.last_mut() {
-        last.placeholder_full_match = true;
-        if path == TranslationPath::Ordinary && !last.input.is_empty() {
-            last.output = text.to_string();
+impl BatchFailure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Reply(issue) => issue.code(),
+            Self::MissingGlossaryTerm(_) => "missing_glossary_term",
+            Self::Measurement { .. } => OutputError::MeasurementMismatch.code(),
+            Self::InvalidBreak => "invalid_passage_break",
+            Self::CrossedMarker => "crossed_passage_marker",
         }
     }
-    if let Some(reason) =
-        classify_passthrough_reason(&content, text.trim() == input.text.trim(), path)
-    {
-        let error = if matches!(reason, PassthroughReason::ReturnedUnchanged) {
-            OutputError::Unchanged
-        } else {
-            OutputError::NoTranslatedText
-        };
-        return Ok((AppliedLlmParagraph::Passthrough(reason), Some(error)));
-    }
-    Ok((AppliedLlmParagraph::Translated {
-        outcome: build_translated_outcome(src_para.content(), &content, path),
-        content,
-        text: text.into_owned(),
-    }, None))
-}
 
-pub(crate) fn materialize_applied_paragraph(
-    mut src_para: StylesAndFormulasParagraph,
-    applied: AppliedLlmParagraph,
-) -> TranslationParagraph {
-    match applied {
-        AppliedLlmParagraph::Translated {
-            content,
-            text,
-            outcome,
-        } => {
-            let source_content =
-                ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
-            let mut tr_para = src_para.into_translation(content, source_content, outcome);
-            tr_para.set_unicode(Some(text));
-            tr_para
+    fn record(self, selected: &mut Option<Self>) {
+        match (&*selected, &self) {
+            (None, _)
+            | (_, Self::InvalidBreak | Self::CrossedMarker)
+            | (Some(Self::Reply(_)), Self::Measurement { .. })
+            | (Some(Self::Reply(OutputError::Unchanged { .. })), Self::Reply(_)) => *selected = Some(self),
+            _ => {}
         }
-        AppliedLlmParagraph::Passthrough(reason) => {
-            let outcome = build_passthrough_outcome(src_para.content(), reason);
-            let content =
-                ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
-            src_para.into_translation(content, Vec::new(), outcome)
+    }
+
+    fn location(failure: Option<&Self>, job: &ordinary::Job, page_number: impl Fn(usize) -> u64) -> String {
+        match failure {
+            Some(Self::Measurement { page, paragraph, fragment, difference }) => {
+                format!("page={} paragraph={} fragment={fragment} {difference}", page_number(*page), paragraph + 1)
+            }
+            _ => format!("page={} paragraph={}", page_number(job.page), job.paragraph + 1),
+        }
+    }
+
+    fn repair_instruction(&self) -> Option<String> {
+        match self {
+            Self::Measurement { fragment, difference, .. } => Some(format!("{MEASUREMENT_REPAIR}\nPhysical fragment {fragment}: {difference}. Restore missing literals, omit extra ones. A dash means none. Do not copy this diagnostic.")),
+            Self::MissingGlossaryTerm(entry) => Some(format!("Translate the full clause containing \"{}\". Use the complete term \"{}\" exactly as given. Keep any associated quantity with it.", entry.source, entry.target)),
+            _ => None,
         }
     }
 }
 
-type ParagraphMap = HashMap<(usize, usize), AppliedLlmParagraph>;
+struct TermCheck<'terms> {
+    glossaries: &'terms [Glossary],
+    auto_name: &'terms str,
+}
+
+impl TermCheck<'_> {
+    fn applies_to(&self, job: &ordinary::Job) -> bool {
+        let use_automatic = stage::is_caption(job.layout_label.as_deref()) || job.tracker_unicode.contains(['(', '（']);
+        !job.is_reference() && self.glossaries.iter().any(|glossary| use_automatic || glossary.name != self.auto_name)
+    }
+
+    fn missing(&self, job: &ordinary::Job, input: &ordinary_stage::TranslateInput, output: &str) -> Option<&GlossaryEntry> {
+        if !self.applies_to(job) {
+            return None;
+        }
+        let caption = stage::is_caption(job.layout_label.as_deref());
+        let source = input.unmarked_text(&input.text);
+        let translated = input.unmarked_text(output);
+        missing_term(self.glossaries, self.auto_name, &source, &translated, caption.then_some(&job.tracker_unicode))
+    }
+
+    fn missing_in_passage(&self, jobs: &[ordinary::Job], slots: &[ordinary_stage::ParagraphTracking]) -> Option<&GlossaryEntry> {
+        if !jobs.iter().any(|job| self.applies_to(job)) {
+            return None;
+        }
+        let mut source = Vec::with_capacity(jobs.len());
+        let mut translated = Vec::with_capacity(jobs.len());
+        for (job, slot) in jobs.iter().zip(slots) {
+            let input = job.input.as_ref().expect("joined passage input");
+            let accepted = slot.output.as_deref().expect("accepted passage fragment");
+            source.push(input.unmarked_text(&input.text));
+            translated.push(input.unmarked_text(accepted));
+        }
+        missing_term(self.glossaries, self.auto_name, &source.join(" "), &translated.join(" "), None)
+    }
+}
 
 struct AppliedJob {
-    parts: Vec<((usize, usize), AppliedLlmParagraph)>,
-    error: Option<OutputError>,
+    parts: Vec<((usize, usize), AppliedParagraph)>,
+    error: Option<BatchFailure>,
     restored: bool,
 }
 
@@ -246,6 +218,7 @@ impl AppliedJob {
         output: Option<&str>,
         document: &StylesAndFormulasIrDocument,
         slot: &mut ordinary_stage::ParagraphTracking,
+        terms: Option<&TermCheck<'_>>,
     ) -> PyResult<Self> {
         let mut parts = Vec::new();
         let mut error = None;
@@ -254,26 +227,37 @@ impl AppliedJob {
             ordinary::expanded_job_output(job, input, output.unwrap_or_default())
         {
             let src = &document.pages()[page].paragraphs()[paragraph];
-            let (applied, issue) = apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?;
-            if let AppliedLlmParagraph::Translated { text: accepted, .. } = &applied {
+            let (mut applied, failure) = apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?;
+            if let AppliedParagraph::Translated { text: accepted, .. } = &applied {
                 restored |= text.as_deref() != Some(accepted);
+                if let Some(entry) = terms.and_then(|terms| terms.missing(job, input, accepted)) {
+                    error = Some(BatchFailure::MissingGlossaryTerm(entry.clone()));
+                    applied = AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText);
+                    slot.output = None;
+                }
             }
-            if error.is_none() || error == Some(OutputError::Unchanged) {
-                error = issue.or(error);
+            if let Some((issue, difference)) = failure {
+                let cause = match difference {
+                    Some(difference) => BatchFailure::Measurement {
+                        page, paragraph, fragment: parts.len() + 1, difference,
+                    },
+                    None => BatchFailure::Reply(issue),
+                };
+                cause.record(&mut error);
             }
             parts.push(((page, paragraph), applied));
         }
         if output.is_none() {
-            error = Some(OutputError::Unassigned);
+            error = Some(BatchFailure::Reply(OutputError::Unassigned));
         } else if output.is_some_and(|s| s.trim().is_empty()) {
-            error = Some(OutputError::Empty);
+            error = Some(BatchFailure::Reply(OutputError::Empty));
         }
-        if let Some(issue) = error
+        if let Some(issue) = &error
             && let Some(last) = slot.llm_translate_trackers.last_mut()
         {
             last.has_error = true;
             last.error_message = issue.code().to_owned();
-            last.placeholder_full_match = matches!(issue, OutputError::Unchanged | OutputError::NoTranslatedText);
+            last.placeholder_full_match = matches!(issue, BatchFailure::MissingGlossaryTerm(_) | BatchFailure::Reply(OutputError::Unchanged { .. } | OutputError::NoTranslatedText));
         }
         Ok(Self { parts, error, restored })
     }
@@ -295,6 +279,14 @@ impl AppliedJob {
 
 fn contains_han(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{323af}'))
+}
+
+fn append_fragment(left: &mut String, marker: &str, right: &str) {
+    left.truncate(left.trim_end().len());
+    left.push(' ');
+    left.push_str(marker);
+    left.push(' ');
+    left.push_str(right.trim_start());
 }
 
 fn can_join_passage(
@@ -332,7 +324,8 @@ fn parse_joined_passage(
     document: &StylesAndFormulasIrDocument,
     tracking: &mut stage::DocumentTracking,
     write_tracking: bool,
-) -> PyResult<Result<Vec<AppliedJob>, &'static str>> {
+    terms: &TermCheck<'_>,
+) -> PyResult<Result<Vec<AppliedJob>, BatchFailure>> {
     let outputs = stage::interpret_response(response.raw.trim(), 1);
     let parts = outputs[0].as_deref().and_then(|s| stage::split_passage_output(s, &work.batch.markers()));
     let mut parsed = Vec::with_capacity(work.jobs.len());
@@ -356,7 +349,7 @@ fn parse_joined_passage(
             });
         }
         let Some(parts) = parts.as_ref() else {
-            error = Some("invalid_passage_break");
+            BatchFailure::InvalidBreak.record(&mut error);
             continue;
         };
         // The ordinary parser sees only the local marker map, so also check
@@ -368,19 +361,27 @@ fn parse_joined_passage(
             };
             parts.iter().enumerate().any(|(j, part)| i != j && part.contains(token))
         }) {
-            error = Some("crossed_passage_marker");
+            BatchFailure::CrossedMarker.record(&mut error);
             continue;
         }
-        let result = AppliedJob::parse(job, input, Some(parts[i]), document, slot)?;
-        if let Some(issue) = result.error { error = Some(issue.code()); }
+        let mut result = AppliedJob::parse(job, input, Some(parts[i]), document, slot, None)?;
+        if let Some(mut failure) = result.error.take() {
+            if let BatchFailure::Measurement { fragment, .. } = &mut failure {
+                *fragment = i + 1;
+            }
+            failure.record(&mut error);
+        }
         parsed.push(result);
+    }
+    if error.is_none() && let Some(entry) = terms.missing_in_passage(&work.jobs, slots) {
+        error = Some(BatchFailure::MissingGlossaryTerm(entry.clone()));
     }
     if let Some(reason) = error {
         for slot in slots {
             slot.output = None;
             if let Some(last) = slot.llm_translate_trackers.last_mut() {
                 last.has_error = true;
-                last.error_message = reason.to_owned();
+                last.error_message = reason.code().to_owned();
                 last.fallback_to_translate = matches!(work.flow, PassageFlow::Joined);
             }
         }
@@ -574,6 +575,7 @@ pub fn process(
         formula,
         rich_left: left,
         rich_right: right,
+        inline_measurements: true,
     };
     let supports_llm = translator
         .call_method0("probe_il_translator")?
@@ -609,7 +611,7 @@ pub fn process(
     let cross_title = initial_first.or_else(|| first_title.clone());
     let cross_recent = initial_recent.or(first_title);
     let lang = config.getattr("lang_out")?.extract::<String>()?;
-    let retry_protected_echo = author_names::chinese(&lang)
+    let retry_unchanged = author_names::chinese(&lang)
         && !config.getattr("disable_same_text_fallback")?.extract::<bool>()?;
     let first_part = config.getattr("_capture_part_index")?.extract::<usize>()? == 0;
     let byline = if first_part
@@ -688,10 +690,11 @@ pub fn process(
         );
     }
     let glossaries = root.get_glossaries_for_translation(auto_extract);
+    let auto_name = root.unique_name();
     let (author_request, keep_original) = byline
         .as_ref()
         .filter(|_| translate_authors)
-        .map(|group| author_args(py, group, &lang, &glossaries, &root.unique_name()))
+        .map(|group| author_args(py, group, &lang, &glossaries, &auto_name))
         .transpose()?
         .map(|(args, keep)| (Some(args), keep))
         .unwrap_or_default();
@@ -715,6 +718,7 @@ pub fn process(
             .filter_map(|id| by_id.get(&(id.page, id.index)).cloned())
             .collect::<Vec<_>>();
         let mut json_items = Vec::new();
+        let mut glossary_sources = Vec::new();
         let mut skipped_count = 0;
         for job in &work_jobs {
             let Some(input) = &job.input else {
@@ -729,23 +733,15 @@ pub fn process(
             let hint = formula_hints
                 .then(|| ordinary::formula_hint(input))
                 .flatten();
-            json_items.push((
-                input.text.clone(),
-                label,
-                hint,
-                ordinary_stage::measurement_placeholder_values(input),
-            ));
+            glossary_sources.push(job.glossary_text(input));
+            json_items.push((input.text.clone(), label, hint));
         }
         let joined = json_items.len() >= 2 && json_items.len() == work_jobs.len()
             && can_join_passage(&document, &facts, &batch, &work_jobs);
-        let matching_text = json_items
-            .iter()
-            .map(|(input, _, _, _)| input.as_str())
-            .collect::<Vec<_>>()
-            .join(if joined { " " } else { "\n" });
+        let matching_text = glossary_sources.join(if joined { " " } else { "\n" });
         if joined {
             let rest = json_items.split_off(1);
-            let (left, label, hint, values) = &mut json_items[0];
+            let (left, label, hint) = &mut json_items[0];
             *label = Some(if rest.len() > 1 {
                 "cross_boundary_body"
             } else if batch.kind == stage::GroupKind::CrossPage {
@@ -753,20 +749,16 @@ pub fn process(
             } else {
                 "cross_column_body"
             }.into());
-            for (marker, (right, _, _, measurements)) in batch.markers().into_iter().zip(rest) {
-                left.truncate(left.trim_end().len());
-                left.push(' ');
-                left.push_str(&marker);
-                left.push(' ');
-                left.push_str(right.trim_start());
-                values.extend(measurements);
+            for (marker, (right, _, _)) in batch.markers().into_iter().zip(rest) {
+                append_fragment(left, &marker, &right);
             }
             if formula_hints {
                 *hint = ordinary::formula_hints_for(work_jobs.iter().filter_map(|job| job.input.as_ref())
                     .flat_map(|input| input.placeholders.iter()));
             }
         }
-        let serialized = stage::batch_json(&json_items, formula_hints);
+        let has_list_items = json_items.iter().any(|(_, label, _)| is_list_item(label.as_deref()));
+        let serialized = stage::batch_json(&json_items);
         let first = work_jobs.first();
         let last = work_jobs.last();
         let (title_value, local_title_value) = if batch.kind == stage::GroupKind::Page {
@@ -787,6 +779,7 @@ pub fn process(
             title,
             local_title,
             &glossaries,
+            has_list_items,
         );
         let title_context = title_value.cloned();
         let local_title_context = local_title_value.cloned();
@@ -901,6 +894,7 @@ pub fn process(
                 // to overlap model latency without enqueuing every page or cloning the plan.
                 let mut tasks = tokio::task::JoinSet::new();
                 let requests = BodyRequests::default();
+                let terms = TermCheck { glossaries: &glossaries, auto_name: &auto_name };
                 let mut pending = VecDeque::from(works);
                 let mut repairing = HashMap::<usize, PendingBatch>::new();
                 let page_number = |index: usize| page_offset + u64::from(source_doc.pages()[index].page_number().0) + 1;
@@ -986,18 +980,18 @@ pub fn process(
                                     ..Default::default()
                                 });
                             }
-                            let mut result = AppliedJob::parse(&job, &input, Some(&response.raw), source_doc, slot)?;
+                            let mut result = AppliedJob::parse(&job, &input, Some(&response.raw), source_doc, slot, Some(&terms))?;
                             let accepted = result.error.is_none();
                             log::warn!(target: "babeldoc.translation",
-                                "page={} paragraph={} batch={batch} id={pos} stage=single cache_hit={} has_han={} repair={} reason={}",
-                                page_number(job.page), job.paragraph + 1, response.hit, contains_han(&response.raw),
-                                if accepted { "accepted" } else { "rejected" }, result.error.map_or("ok", OutputError::code));
+                                "{} batch={batch} id={pos} stage=single cache_hit={} has_han={} repair={} reason={}",
+                                BatchFailure::location(result.error.as_ref(), &job, page_number), response.hit, contains_han(&response.raw),
+                                if accepted { "accepted" } else { "rejected" }, result.error.as_ref().map_or("ok", BatchFailure::code));
                             if !accepted {
                                 repairing.remove(&batch);
                                 // Bibliography entries can span several physical paragraphs.
                                 // A failed retry must not lose an already valid fragment.
                                 for ((key, value), (old_key, old)) in result.parts.iter_mut().zip(previous.parts) {
-                                    if *key == old_key && matches!(value, AppliedLlmParagraph::Passthrough(_)) {
+                                    if *key == old_key && matches!(value, AppliedParagraph::Passthrough(_)) {
                                         *value = old;
                                     }
                                 }
@@ -1024,7 +1018,7 @@ pub fn process(
                     };
                     if !matches!(work.flow, PassageFlow::Separate) {
                         if !response.hit { counters_out.2.fetch_add(1, Ordering::Relaxed); }
-                        match parse_joined_passage(&work, &response, source_doc, &mut result_tracking, write_tracking)? {
+                        match parse_joined_passage(&work, &response, source_doc, &mut result_tracking, write_tracking, &terms)? {
                             Ok(parts) => {
                                 for part in parts { part.publish(source_doc, &mut applied, drafts.as_ref())?; }
                                 let repaired = matches!(work.flow, PassageFlow::Repair { .. });
@@ -1036,24 +1030,29 @@ pub fn process(
                                     Python::attach(|py| response.commit(translator_service.bind(py)))?;
                                 }
                             }
-                            Err(reason) => {
+                            Err(failure) => {
+                                let reason = failure.code();
                                 let retry = matches!(work.flow, PassageFlow::Joined) && !requests.stopped();
                                 log::warn!(target: "babeldoc.translation",
-                                    "page={} batch={} stage={:?} reason={reason} retry={retry}",
-                                    page_number(work.jobs[0].page), work.batch.id, work.batch.kind);
+                                    "{} batch={} stage={:?} reason={reason} retry={retry}",
+                                    BatchFailure::location(Some(&failure), &work.jobs[0], page_number), work.batch.id, work.batch.kind);
                                 if retry {
                                     work.flow = PassageFlow::Repair { original_prompt: response.request.text };
                                     if let Some(pos) = work.prompt.rfind("\n## Here is the input:\n") {
                                         let markers = work.batch.markers().join(" ");
-                                        work.prompt.insert_str(pos, &format!(
-                                            "\nCorrect the boundary. Return one id with each of these breaks exactly once in order, inside the unfinished sentences: {markers}. Keep all markers and measurements on their source side, with text on both sides. Do not repeat the first clause."));
+                                        let correction = if let Some(instruction) = failure.repair_instruction() {
+                                            format!("\n{instruction}\nCount fragments from 1, splitting at each break. Return one id with each break exactly once in order: {markers}. Translate both sides once, in source order. Keep clauses, markers, measurements and formulas on their source side of each break.")
+                                        } else {
+                                            format!("\nCorrect the boundary. Return one id with each of these breaks exactly once in order, inside the unfinished sentences: {markers}. Keep all markers and measurements on their source side, with text on both sides. Do not repeat the first clause.")
+                                        };
+                                        work.prompt.insert_str(pos, &correction);
                                     }
                                     pending.push_front(work);
                                     continue;
                                 }
                                 for job in &work.jobs {
                                     let key = (job.page, job.paragraph);
-                                    let value = AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText);
+                                    let value = AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText);
                                     value.send_draft(drafts.as_ref(), key.0, key.1, &source_doc.pages()[key.0].paragraphs()[key.1])?;
                                     applied.insert(key, value);
                                 }
@@ -1095,8 +1094,8 @@ pub fn process(
                                 ..Default::default()
                             });
                         }
-                        let previous = AppliedJob::parse(&job, &input, text.as_deref(), source_doc, slot)?;
-                        let Some(issue) = previous.error else {
+                        let previous = AppliedJob::parse(&job, &input, text.as_deref(), source_doc, slot, Some(&terms))?;
+                        let Some(issue) = &previous.error else {
                             if previous.restored {
                                 log::info!(target: "babeldoc.translation",
                                     "page={} paragraph={} batch={batch} id={pos} stage=batch cache_hit={} repair=local_markers",
@@ -1110,18 +1109,18 @@ pub fn process(
                         // The legacy missing-ID fallback can use a different placeholder map.
                         let retry = match issue {
                             _ if requests.stopped() => None,
-                            OutputError::Unassigned => {
+                            BatchFailure::Reply(OutputError::Unassigned) => {
                                 cacheable = false;
                                 job.fallback_input.take().filter(|i| i.text.chars().count() >= min_length)
                             }
-                            OutputError::Unchanged if !retry_protected_echo
-                                || (input.placeholders.is_empty() && !job.is_reference())
-                                || contains_han(&input.text) => None,
+                            BatchFailure::Reply(OutputError::Unchanged { has_words }) if !retry_unchanged
+                                || contains_han(&input.text)
+                                || (!job.is_reference() && !has_words) => None,
                             _ => Some(input),
                         };
                         log::warn!(target: "babeldoc.translation",
-                            "page={} paragraph={} batch={batch} id={pos} stage=batch cache_hit={} assigned={} has_han={} reason={} repair={}",
-                            page_number(job.page), job.paragraph + 1, response.hit, text.is_some(),
+                            "{} batch={batch} id={pos} stage=batch cache_hit={} assigned={} has_han={} reason={} repair={}",
+                            BatchFailure::location(Some(issue), &job, page_number), response.hit, text.is_some(),
                             text.as_deref().is_some_and(contains_han), issue.code(),
                             if retry.is_some() { "scheduled" } else { "skipped" });
                         let Some(input) = retry else {
@@ -1150,15 +1149,19 @@ pub fn process(
                                 .flatten()
                                 .as_deref(),
                         );
-                        if issue != OutputError::Unassigned {
+                        if !matches!(issue, BatchFailure::Reply(OutputError::Unassigned)) {
                             context.push_str("\nPreserve every marker exactly once, including tags around spaces or punctuation and all bibliography fields. Keep quantities and units intact. Translate written-out counts as words.\n");
+                        }
+                        if let Some(instruction) = issue.repair_instruction() {
+                            context.push_str(&instruction);
+                            context.push('\n');
                         }
                         let single = BodyRequest {
                             kind: "llm-single",
                             text: ordinary_stage::render_prompt(
                                 &roles,
                                 &lang,
-                                &ordinary_stage::glossary_block(&input.text, &glossaries),
+                                &ordinary_stage::glossary_block(job.glossary_text(&input), &glossaries),
                                 &context,
                                 &input.text,
                             ),
@@ -1246,7 +1249,7 @@ pub fn process(
             let Some((input, row)) = row else {
                 applied_by_id.insert(
                     key,
-                    AppliedLlmParagraph::Passthrough(PassthroughReason::NoTranslatedText),
+                    AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText),
                 );
                 continue;
             };
@@ -1260,7 +1263,7 @@ pub fn process(
                 TranslationPath::LlmOnly,
                 slot,
             )?.0;
-            if let AppliedLlmParagraph::Translated {
+            if let AppliedParagraph::Translated {
                 outcome: ParagraphTranslationOutcome::Translated { path, .. },
                 ..
             } = &mut applied
@@ -1289,7 +1292,7 @@ pub fn process(
                 if let Some(reason) = job.and_then(|j| j.preserved.clone()) {
                     let outcome = build_passthrough_outcome(src_para.content(), reason);
                     let content =
-                        ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
+                        sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
                     out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
                     continue;
                 }
@@ -1299,7 +1302,7 @@ pub fn process(
                         PassthroughReason::InvisibleMetadata,
                     );
                     let content =
-                        ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
+                        sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
                     out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
                     continue;
                 }
@@ -1332,7 +1335,7 @@ pub fn process(
                 };
                 let outcome = build_skipped_translation_outcome(src_para.content(), skip_reason);
                 let content =
-                    ordinary::sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
+                    sf_content_to_tr_content(std::mem::take(src_para.content_mut()));
                 out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
             }
         }
@@ -1364,7 +1367,7 @@ pub fn process(
             .ungrouped_characters()
             .iter()
             .cloned()
-            .map(ordinary::sf_char_to_tr_char)
+            .map(sf_char_to_tr_char)
             .collect();
         let curves = sf_page
             .curves()

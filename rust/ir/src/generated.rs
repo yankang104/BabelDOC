@@ -217,6 +217,7 @@ pub enum FormulaProtectionReason {
     VerticalText,
     BboxMismatch,
     CornerMark,
+    ListMarker,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ParagraphLayoutRole {

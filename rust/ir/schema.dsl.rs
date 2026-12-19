@@ -792,6 +792,7 @@ enum FormulaProtectionReason {
     VerticalText,
     BboxMismatch,
     CornerMark,
+    ListMarker,
 }
 
 #[object(generated_at = StylesAndFormulas)]

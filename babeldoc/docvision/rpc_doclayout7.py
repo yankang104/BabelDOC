@@ -16,6 +16,7 @@ from tenacity import wait_exponential
 
 import babeldoc
 from babeldoc.docvision.base_doclayout import DocLayoutModel
+from babeldoc.docvision.base_doclayout import LayoutInputs
 from babeldoc.docvision.base_doclayout import YoloBox
 from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.document_il import il_version_1
@@ -175,6 +176,8 @@ class ResultContainer:
 
 class RpcDocLayoutModel(DocLayoutModel):
     """DocLayoutModel implementation that uses RPC service."""
+
+    layout_inputs = LayoutInputs(requires_characters=True, requires_font_mapper=False)
 
     def __init__(self, host: str = "http://localhost:8000"):
         """Initialize RPC model with host address."""

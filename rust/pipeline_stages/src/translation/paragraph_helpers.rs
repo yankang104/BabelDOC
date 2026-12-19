@@ -97,6 +97,14 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
     if start.starts_with(char::is_lowercase) || start.starts_with([',', ')', ']', '–', '—']) {
         return true;
     }
+    let continuation = right.trim_start();
+    if continuation.starts_with(['(', '（'])
+        && let Some(abbreviation) = super::glossary::abbreviations(continuation).next()
+        && abbreviation.parentheses.start() == 0
+        && continuation[abbreviation.parentheses.end()..].trim_start().starts_with(char::is_lowercase)
+    {
+        return true;
+    }
     let connector = end.split_whitespace().next_back().unwrap_or("").to_ascii_lowercase();
     if !matches!(connector.as_str(), "and" | "or" | "of" | "to" | "for" | "with" | "by" | "at" |
             "using" | "in" | "on" | "from" | "through" | "between" | "the" | "via" | "into" | "as") {
