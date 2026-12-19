@@ -26,7 +26,7 @@ from babeldoc.translator.translator import OpenAITranslator
 from babeldoc.translator.translator import set_translate_rate_limiter
 
 logger = logging.getLogger(__name__)
-__version__ = "0.8.2+yk.10"
+__version__ = "0.8.2+yk.11"
 
 
 def create_parser():
