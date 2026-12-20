@@ -8,13 +8,14 @@ use std::sync::LazyLock;
 
 use babeldoc_font_core::FontFace;
 use babeldoc_ir::{
-    BoundingBox, CharacterStyle, FormulaPool, GraphicOpPool, GraphicStatePool, LayoutId,
+    BoundingBox, CharacterStyle, FormulaPool, GraphicOp, GraphicOpError, GraphicOpPool, GraphicState,
+    GraphicStatePool, LayoutId,
     LayoutParserLayoutRegion, ParagraphFinderCharacter, ParagraphFinderCharacterPayload,
     ParagraphFinderLayoutRegion, ParagraphFinderParagraph, ParagraphFinderParagraphContent,
     StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload, StylesAndFormulasLayoutRegion,
     StylesAndFormulasParagraph, StylesAndFormulasParagraphContent, TranslationCharacter,
     TranslationCharacterPayload, TranslationParagraph, TranslationParagraphContent,
-    UnicodeDecodeStatus, graphic_states_equivalent,
+    UnicodeDecodeStatus, collect_effective_ops, graphic_states_equivalent,
 };
 use regex::Regex;
 use rtree_compat::{RTree, Rect};
@@ -23,6 +24,17 @@ use rtree_compat::{RTree, Rect};
 pub(crate) mod unicode;
 #[path = "unicode_data.rs"]
 pub(super) mod unicode_data;
+
+pub fn is_cjk_target(language: &str) -> bool {
+    let language = language.to_uppercase();
+    ["ZH", "JA", "JP", "KR", "CN", "HK", "TW"]
+        .iter()
+        .any(|tag| language.contains(tag))
+}
+
+pub fn default_line_spacing(is_cjk: bool) -> f64 {
+    if is_cjk { 1.5 } else { 1.3 }
+}
 
 pub const HEIGHT_NOT_USFUL_CHAR_IN_CHAR: &[Option<&str>] = &[None];
 pub const LEFT_BRACKET: &[&str] = &["(cid:8)", "(", "(cid:16)", "{", "[", "(cid:104)", "(cid:2)"];
@@ -37,6 +49,7 @@ pub static SPACE_REGEX: LazyLock<Regex> =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutHelperError {
+    GraphicState(GraphicOpError),
     MissingCoordinate(&'static str),
     EmptyFontMetricResult,
     DirectCharacterNotSubscriptable,
@@ -46,6 +59,7 @@ pub enum LayoutHelperError {
 impl std::fmt::Display for LayoutHelperError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::GraphicState(error) => error.fmt(f),
             Self::MissingCoordinate(name) => write!(f, "layout helper input is missing {name}"),
             Self::EmptyFontMetricResult => f.write_str("font char_lengths returned no widths"),
             Self::DirectCharacterNotSubscriptable => {
@@ -1196,13 +1210,27 @@ pub fn is_same_graphic_state(
     if one.graphic_state == two.graphic_state {
         return Ok(true);
     }
-    let Some(gs1) = graphic_states.try_get(one.graphic_state) else {
-        return Ok(graphic_states.try_get(two.graphic_state).is_none());
-    };
-    let Some(gs2) = graphic_states.try_get(two.graphic_state) else {
+    let left = graphic_states.get(one.graphic_state);
+    let right = graphic_states.get(two.graphic_state);
+    if graphic_states_equivalent(left, right, graphic_ops).map_err(LayoutHelperError::GraphicState)? {
+        return Ok(true);
+    }
+    Ok(is_plain_black_fill(left, graphic_ops)? && is_plain_black_fill(right, graphic_ops)?)
+}
+
+fn is_plain_black_fill(state: &GraphicState, ops: &GraphicOpPool) -> Result<bool, LayoutHelperError> {
+    let GraphicState::Chain { tail, .. } = state else {
         return Ok(false);
     };
-    Ok(graphic_states_equivalent(gs1, gs2, graphic_ops).unwrap_or(false))
+    let mut black = false;
+    for op in collect_effective_ops(*tail, ops).map_err(LayoutHelperError::GraphicState)? {
+        black = match op {
+            GraphicOp::FillGray(gray) => *gray == 0.0,
+            GraphicOp::FillRgb { r, g, b } => (*r, *g, *b) == (0.0, 0.0, 0.0),
+            _ => return Ok(false),
+        };
+    }
+    Ok(black)
 }
 
 #[cfg(test)]

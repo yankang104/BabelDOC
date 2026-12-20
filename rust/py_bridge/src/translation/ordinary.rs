@@ -12,14 +12,13 @@ use crate::{
     translation_service::{BodyRequests, TranslatorPoolPair},
 };
 use babeldoc_ir::{
-    BoundingBox, CharacterStyle, FormulaPool, GraphicOp, GraphicOpPool, GraphicState,
-    GraphicStatePool, IneligibleReason, ParagraphId, ParagraphOrigin, PassthroughReason,
-    RenderScope, SkipTranslationReason, StyleId, StylePool, StylesAndFormulasCharacter,
+    BoundingBox, CharacterStyle, FontPool, FormulaPool, GraphicOp, IneligibleReason, ParagraphId,
+    ParagraphOrigin, PassthroughReason, RenderScope, SkipTranslationReason, StylesAndFormulasCharacter,
     StylesAndFormulasIrDocument, StylesAndFormulasIrPage, StylesAndFormulasParagraph,
     StylesAndFormulasParagraphContent, TranslationIrDocument, TranslationParagraph, TranslationPath,
-    UnicodeDecodeStatus, XobjId, graphic_states_equivalent, push_graphic_ops,
+    UnicodeDecodeStatus, XobjId, push_graphic_ops,
 };
-use babeldoc_pipeline_stages::shared::layout_helper::reference_entry_label;
+use babeldoc_pipeline_stages::shared::layout_helper::{is_same_style_except_font, reference_entry_label};
 use babeldoc_pipeline_stages::translation::reference;
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, build_content_filter_hint_paragraph,
@@ -197,72 +196,6 @@ fn paragraph_unicode(paragraph: &StylesAndFormulasParagraph, formulas: &FormulaP
     compose_input_text(&parts)
 }
 
-fn graphic_state_equivalent(
-    left: &GraphicState,
-    right: &GraphicState,
-    graphic_ops: &GraphicOpPool,
-) -> PyResult<bool> {
-    graphic_states_equivalent(left, right, graphic_ops).map_err(access)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn style_matches(
-    left: Option<StyleId>,
-    right: Option<StyleId>,
-    styles: &StylePool,
-    graphic_states: &GraphicStatePool,
-    graphic_ops: &GraphicOpPool,
-    except_size: bool,
-    except_font: bool,
-    mapper: &FontMapperHandle,
-    font_styles: &HashMap<String, SourceFontStyle>,
-) -> PyResult<bool> {
-    let (Some(left_id_ref), Some(right_id_ref)) = (left, right) else {
-        return Ok(left.is_none() && right.is_none());
-    };
-    let left_style = styles.get(left_id_ref);
-    let right_style = styles.get(right_id_ref);
-    let left_key = left_style.font_key.as_ref();
-    let right_key = right_style.font_key.as_ref();
-    let left_size = left_style.font_size.unwrap_or_default();
-    let right_size = right_style.font_size.unwrap_or_default();
-    let same_graphic = graphic_state_equivalent(
-        graphic_states.get(left_style.graphic_state),
-        graphic_states.get(right_style.graphic_state),
-        graphic_ops,
-    )?;
-    let size_match = if except_size {
-        let ratio = (left_size / right_size).abs();
-        0.7 < ratio && ratio < 1.3
-    } else {
-        (left_size - right_size).abs() < 0.02
-    };
-    let font_match = if except_font {
-        let source = |id: Option<&String>| {
-            id.and_then(|id| font_styles.get(id).copied())
-                .unwrap_or_default()
-        };
-        let left_mapped = mapper.mapped_font_id(
-            source(left_key).bold,
-            source(left_key).italic,
-            source(left_key).monospaced,
-            source(left_key).serif,
-            '1',
-        );
-        let right_mapped = mapper.mapped_font_id(
-            source(right_key).bold,
-            source(right_key).italic,
-            source(right_key).monospaced,
-            source(right_key).serif,
-            '1',
-        );
-        left_mapped.is_some() && left_mapped == right_mapped
-    } else {
-        left_key == right_key
-    };
-    Ok(font_match && size_match && same_graphic)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FontStyleLookupError {
     MissingId,
@@ -292,7 +225,7 @@ impl FontStyleLookupError {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_input(
+fn build_input(
     paragraph: &StylesAndFormulasParagraph,
     page: &StylesAndFormulasIrPage,
     document: &StylesAndFormulasIrDocument,
@@ -300,7 +233,6 @@ pub(crate) fn build_input(
     regex: &mut RegexService<'_>,
     patterns: &stage::PlaceholderPatterns,
     allow_rich: bool,
-    mapper: &FontMapperHandle,
     font_styles: &HashMap<String, SourceFontStyle>,
     unicode_override: Option<&str>,
     deferred_missing_font_style: &mut Option<FontStyleLookupError>,
@@ -409,53 +341,32 @@ pub(crate) fn build_input(
                     next_id=placeholder.id+1;parts.push(InputTextPart::Text(placeholder.token.clone()));
                     placeholders.push(stage::InputPlaceholder::Formula(placeholder));continue;
                 }
-                let linked=value.characters().iter().any(|ch|ch.link_anchor_id().is_some_and(|id|id>0));
-                let composition_style = *value.style();
-                let paragraph_style = *paragraph.style();
-                if allow_rich {
-                    for style_id in [Some(composition_style), paragraph_style]
-                        .into_iter()
-                        .flatten()
-                    {
-                        let font_key = page.styles().get(style_id).font_key.as_deref();
-                        if let Err(error) = require_font_style(font_styles, font_key) {
-                            deferred_missing_font_style.get_or_insert(error);
+                let linked = value.characters().iter().any(|ch| ch.link_anchor_id().is_some_and(|id| id > 0));
+                let mut preserve_style = linked;
+                if allow_rich && let Some(base_id) = *paragraph.style() {
+                    let run = page.styles().get(*value.style());
+                    let base = page.styles().get(base_id);
+                    let source_traits = |style: &CharacterStyle| {
+                        require_font_style(font_styles, style.font_key.as_deref())
+                    };
+                    let traits = source_traits(run).and_then(|run_traits| {
+                        source_traits(base).map(|base_traits| (run_traits, base_traits))
+                    });
+                    let (run_traits, base_traits) = match traits {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            *deferred_missing_font_style = Some(error);
                             return Ok(None);
                         }
-                    }
+                    };
+                    preserve_style |= run_traits != base_traits || !is_same_style_except_font(
+                        Some(run),
+                        Some(base),
+                        document.graphic_states(),
+                        document.graphic_ops(),
+                    ).map_err(access)?;
                 }
-                let equivalent = style_matches(
-                    Some(composition_style),
-                    paragraph_style,
-                    page.styles(),
-                    document.graphic_states(),
-                    document.graphic_ops(),
-                    false,
-                    false,
-                    mapper,
-                    font_styles,
-                )? || style_matches(
-                    Some(composition_style),
-                    paragraph_style,
-                    page.styles(),
-                    document.graphic_states(),
-                    document.graphic_ops(),
-                    true,
-                    false,
-                    mapper,
-                    font_styles,
-                )? || style_matches(
-                    Some(composition_style),
-                    paragraph_style,
-                    page.styles(),
-                    document.graphic_states(),
-                    document.graphic_ops(),
-                    false,
-                    true,
-                    mapper,
-                    font_styles,
-                )?;
-                if linked || (allow_rich && !equivalent) {
+                if preserve_style {
                     let _ = placeholder_result(
                         service,
                         "get_rich_text_left_placeholder",
@@ -496,22 +407,6 @@ pub(crate) fn build_input(
                     parts.extend(character_fragments(value.characters()));
                 }
             }
-        }
-        if placeholders.len() > 40 && allow_rich {
-            return build_input(
-                paragraph,
-                page,
-                document,
-                service,
-                regex,
-                patterns,
-                false,
-                mapper,
-                font_styles,
-                unicode_override,
-                deferred_missing_font_style,
-                ineligible_reason,
-            );
         }
     }
     let text=compose_input_text(&parts);
@@ -626,155 +521,29 @@ fn add_page_font_styles(
 
 pub(crate) type FontStyles = HashMap<String, SourceFontStyle>;
 
-#[derive(Clone, Default)]
 pub(crate) struct PageFontMaps {
-    pub(crate) fonts: FontStyles,
-    pub(crate) xobjects: HashMap<Option<i64>, FontStyles>,
+    fonts: FontStyles,
+    forms: HashMap<XobjId, FontStyles>,
 }
 
 impl PageFontMaps {
-    pub(crate) fn for_xobject(&self, xobj_id: Option<i64>) -> &FontStyles {
-        self.xobjects.get(&xobj_id).unwrap_or(&self.fonts)
-    }
-}
-
-pub(crate) fn merge_cross_page_font_maps(curr: &PageFontMaps, next: &PageFontMaps) -> PageFontMaps {
-    let mut merged = curr.clone();
-    merged.fonts.extend(next.fonts.clone());
-    merged.xobjects.extend(next.xobjects.clone());
-    merged
-}
-
-fn scope_xobj_id(scope: &RenderScope) -> Option<i64> {
-    match scope {
-        RenderScope::PageMainStream => None,
-        RenderScope::FormXobject { xobj_id } => Some(i64::from(xobj_id.0)),
-    }
-}
-
-fn xobject_matches_scope(xobj_id: XobjId, scope: &RenderScope) -> bool {
-    match scope {
-        RenderScope::PageMainStream => xobj_id == XobjId(0),
-        RenderScope::FormXobject { xobj_id: target } => xobj_id == *target,
-    }
-}
-
-fn page_font_maps_for(
-    document: &StylesAndFormulasIrDocument,
-    page_index: usize,
-    needed_xobjects: &HashSet<Option<i64>>,
-) -> PageFontMaps {
-    let page = &document.pages()[page_index];
-    let mut fonts = HashMap::new();
-    add_page_font_styles(&mut fonts, page.fonts(), document.fonts());
-    let mut xobjects = HashMap::new();
-    for xobject in page.xobjects() {
-        let id = if *xobject.xobj_id() == XobjId(0) {
-            None
-        } else {
-            Some(i64::from(xobject.xobj_id().0))
-        };
-        if !needed_xobjects.contains(&id) {
-            continue;
-        }
-        let mut xobject_fonts = fonts.clone();
-        add_page_font_styles(&mut xobject_fonts, xobject.fonts(), document.fonts());
-        xobjects.insert(id, xobject_fonts);
-    }
-    PageFontMaps { fonts, xobjects }
-}
-
-/// Rebuild only inputs selected for cross-page LLM batches with the same
-/// current-then-next page font maps that Python 0.6.4 passes to the batch.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rebuild_cross_page_inputs(
-    document: &StylesAndFormulasIrDocument,
-    jobs: &mut [Job],
-    pairs: &[[(usize, usize); 2]],
-    service: &Bound<'_, PyAny>,
-    regex: &mut RegexService<'_>,
-    patterns: &stage::PlaceholderPatterns,
-    allow_rich: bool,
-    mapper: &FontMapperHandle,
-) -> PyResult<()> {
-    if pairs.is_empty() {
-        return Ok(());
+    pub(crate) fn new(page: &StylesAndFormulasIrPage, font_pool: &FontPool) -> Self {
+        let mut fonts = FontStyles::new();
+        add_page_font_styles(&mut fonts, page.fonts(), font_pool);
+        let forms = page.xobjects().iter().map(|form| {
+            let mut scoped = fonts.clone();
+            add_page_font_styles(&mut scoped, form.fonts(), font_pool);
+            (*form.xobj_id(), scoped)
+        }).collect();
+        Self { fonts, forms }
     }
 
-    let job_indices = jobs
-        .iter()
-        .enumerate()
-        .map(|(index, job)| ((job.page, job.paragraph), index))
-        .collect::<HashMap<_, _>>();
-
-    for pair in pairs {
-        let mut needed_xobjects = HashSet::new();
-        for (page_index, paragraph_index) in pair {
-            let paragraph = &document.pages()[*page_index].paragraphs()[*paragraph_index];
-            needed_xobjects.insert(scope_xobj_id(paragraph.scope()));
-        }
-        let current = page_font_maps_for(document, pair[0].0, &needed_xobjects);
-        let next = page_font_maps_for(document, pair[1].0, &needed_xobjects);
-        let merged = merge_cross_page_font_maps(&current, &next);
-
-        for (page_index, paragraph_index) in pair {
-            let page = &document.pages()[*page_index];
-            let paragraph = &page.paragraphs()[*paragraph_index];
-            let is_vertical = *paragraph.vertical();
-            let Some(index) = job_indices.get(&(*page_index, *paragraph_index)) else {
-                continue;
-            };
-            if jobs[*index].is_reference() || reference_entry_label(jobs[*index].layout_label.as_deref()).is_some() {continue;}
-            let xobj_id = scope_xobj_id(paragraph.scope());
-            let font_styles = merged.for_xobject(xobj_id);
-            let unicode = paragraph.unicode().clone();
-            let tracker_unicode = jobs[*index].tracker_unicode.clone();
-            let mut deferred_missing_font_style = None;
-            let mut deferred_ineligible = None;
-            let mut deferred_fallback_font_style = None;
-            let mut deferred_fallback_ineligible = None;
-            let para_allow_rich = allow_rich
-                && *paragraph.ocr_state() != babeldoc_ir::ParagraphOcrState::BackgroundOcr;
-            rebuild_job_inputs(&mut jobs[*index], is_vertical, || {
-                let input = build_input(
-                    paragraph,
-                    page,
-                    document,
-                    service,
-                    regex,
-                    patterns,
-                    para_allow_rich,
-                    mapper,
-                    font_styles,
-                    unicode.as_deref(),
-                    &mut deferred_missing_font_style,
-                    &mut deferred_ineligible,
-                )?;
-                let fallback_input = build_input(
-                    paragraph,
-                    page,
-                    document,
-                    service,
-                    regex,
-                    patterns,
-                    para_allow_rich,
-                    mapper,
-                    font_styles,
-                    Some(&tracker_unicode),
-                    &mut deferred_fallback_font_style,
-                    &mut deferred_fallback_ineligible,
-                )?;
-                Ok((
-                    input,
-                    fallback_input,
-                    deferred_missing_font_style,
-                    deferred_fallback_font_style,
-                    deferred_ineligible,
-                ))
-            })?;
+    pub(crate) fn for_scope(&self, scope: &RenderScope) -> &FontStyles {
+        match scope {
+            RenderScope::PageMainStream => &self.fonts,
+            RenderScope::FormXobject { xobj_id } => &self.forms[xobj_id],
         }
     }
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -999,37 +768,6 @@ pub(crate) fn expanded_job_output<'a>(
     }
 }
 
-fn rebuild_job_inputs(
-    job: &mut Job,
-    vertical: bool,
-    build: impl FnOnce() -> PyResult<(
-        Option<stage::TranslateInput>,
-        Option<stage::TranslateInput>,
-        Option<FontStyleLookupError>,
-        Option<FontStyleLookupError>,
-        Option<IneligibleReason>,
-    )>,
-) -> PyResult<()> {
-    if vertical || job.vertical {
-        job.eligible = false;
-        job.input = None;
-        job.fallback_input = None;
-        job.missing_font_style = None;
-        job.fallback_missing_font_style = None;
-        job.ineligible_reason = Some(IneligibleReason::VerticalText);
-        return Ok(());
-    }
-    let (input, fallback_input, missing_font_style, fallback_missing_font_style, ineligible_reason) =
-        build()?;
-    job.eligible = input.is_some();
-    job.input = input;
-    job.fallback_input = fallback_input;
-    job.missing_font_style = missing_font_style;
-    job.fallback_missing_font_style = fallback_missing_font_style;
-    job.ineligible_reason = ineligible_reason;
-    Ok(())
-}
-
 #[derive(Clone)]
 enum InputTextPart {
     Character {
@@ -1177,7 +915,6 @@ pub(crate) fn collect(
     allow_rich: bool,
     min_text_length: usize,
     llm_only_recent_title_admission: bool,
-    mapper: &FontMapperHandle,
     translate_references: bool,
 ) -> PyResult<(Vec<Job>, Vec<usize>, usize)> {
     let mut jobs = Vec::new();
@@ -1233,8 +970,7 @@ pub(crate) fn collect(
     for (page_index, page) in document.pages().iter().enumerate() {
         let paragraph_len = page.paragraphs().len();
         page_lengths.push(paragraph_len);
-        let mut font_styles = HashMap::new();
-        add_page_font_styles(&mut font_styles, page.fonts(), document.fonts());
+        let font_styles = PageFontMaps::new(page, document.fonts());
         for (paragraph_index, paragraph) in page.paragraphs().iter().enumerate() {
             count += 1;
             let unicode = paragraph.unicode().clone();
@@ -1350,17 +1086,7 @@ pub(crate) fn collect(
                     ineligible_reason = Some(IneligibleReason::VerticalText);
                     (None, None, None)
                 } else {
-                    let mut paragraph_font_styles = font_styles.clone();
-                    for xobj in page.xobjects() {
-                        if xobject_matches_scope(*xobj.xobj_id(), paragraph.scope()) {
-                            add_page_font_styles(
-                                &mut paragraph_font_styles,
-                                xobj.fonts(),
-                                document.fonts(),
-                            );
-                            break;
-                        }
-                    }
+                    let paragraph_font_styles = font_styles.for_scope(paragraph.scope());
                     let input = build_input(
                         paragraph,
                         page,
@@ -1369,8 +1095,7 @@ pub(crate) fn collect(
                         regex,
                         patterns,
                         para_allow_rich,
-                        mapper,
-                        &paragraph_font_styles,
+                        paragraph_font_styles,
                         Some(&text),
                         &mut deferred_missing_font_style,
                         &mut ineligible_reason,
@@ -1388,8 +1113,7 @@ pub(crate) fn collect(
                         regex,
                         patterns,
                         para_allow_rich,
-                        mapper,
-                        &paragraph_font_styles,
+                        paragraph_font_styles,
                         Some(&tracker_unicode),
                         &mut deferred_fallback_font_style,
                         &mut ignored_fallback_reason,
@@ -1538,7 +1262,6 @@ pub fn process(
         allow_rich,
         min_length,
         false,
-        mapper,
         config.getattr("translate_references").and_then(|value| value.extract::<bool>()).unwrap_or(false),
     )?;
     if config.getattr("_capture_part_index")?.extract::<usize>()? == 0

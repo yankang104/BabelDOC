@@ -1319,10 +1319,9 @@ def _do_translate_single(
             ),
         )
         if not (translation_config.only_parse_generate_pdf or translation_config.skip_translation):
-            translated, unresolved, pages = rust_document.translation_summary()
-            result.summary = TranslationSummary(
-                translated, unresolved, [page + page_offset for page in pages]
-            )
+            summary = TranslationSummary(*rust_document.translation_summary())
+            summary.pages = [page + page_offset for page in summary.pages]
+            result.summary = summary
         # only-parse keeps 0.6.4's single no-watermark group even in Both mode.
         if not translation_config.only_parse_generate_pdf:
             _copy_both_mode_outputs(result, translation_config)

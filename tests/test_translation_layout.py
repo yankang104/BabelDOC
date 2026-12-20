@@ -80,6 +80,20 @@ class BodyCache:
         self.values[kind, text] = response
 
 
+class PassageTranslator(LocalTranslator):
+    def __init__(self, translate_item):
+        self.translate_item = translate_item
+        self.requests = []
+
+    def llm_translate(self, prompt, **kwargs):
+        rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+        self.requests.append(rows)
+        return json.dumps([
+            {"id": row["id"], "output": self.translate_item(row, len(self.requests))}
+            for row in rows
+        ])
+
+
 class BodyTranslator(LocalTranslator):
     def __init__(self, count, plain=False, bad_batch=None):
         self.count = count
@@ -124,9 +138,11 @@ class RejectingTranslator(BodyTranslator):
 
     def llm_translate(self, prompt, **kwargs):
         if "## Here is the input:" in prompt:
-            inputs = [row["input"] for row in json.loads(prompt.rsplit("## Here is the input:", 1)[1])]
+            rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+            inputs = [row["input"] for row in rows]
             self.batches.append(inputs)
-            if self.reject_batch and ("Apples are red." in inputs or "<page-break/>" in inputs[0]):
+            passage = any(row["layout_label"] in ("cross_page_sentence", "cross_column_sentence") for row in rows)
+            if self.reject_batch and ("Apples are red." in inputs or passage):
                 raise self.rejection
         else:
             source = prompt.rsplit("Now translate the following text:", 1)[1].strip()
@@ -576,6 +592,178 @@ class BodyQualityTest(unittest.TestCase):
         result, _ = self.run_pdf(BodyTranslator(1), [("Apples are red.",), ("Oceans are blue.",)])
         self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [2]})
 
+    def test_only_continuation_is_joined_once_and_two_context_items_survive_damage(self):
+        class Sentences(LocalTranslator):
+            def __init__(self, broken):
+                self.broken = broken
+                self.calls = []
+
+            def llm_translate(self, prompt, **kwargs):
+                rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                self.calls.append([row["input"] for row in rows])
+                outputs = {
+                    "The cell is dry.": "电池干燥。",
+                    "Light travels through a thin film.": "" if self.broken else "光穿过一层薄膜。",
+                    "The sensor is ready.": "传感器已就绪。",
+                }
+                return json.dumps([{"id": row["id"], "output": outputs.get(row["input"], "")} for row in rows])
+
+        sheets = [("The cell is dry. Light travels through",), ("a thin film. The sensor is ready.",)]
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                translator, cache = Sentences(broken), BodyCache()
+                result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+                self.assertEqual(translator.calls[0], ["The cell is dry.", "Light travels through a thin film.", "The sensor is ready."])
+                pages = ["".join(page.split()) for page in text.split("\f")]
+                self.assertTrue(pages[0].startswith("电池干燥。"))
+                self.assertTrue(pages[1].endswith("传感器已就绪。"))
+                if broken:
+                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 0, "unresolved": 2, "pages": [1, 2]})
+                    self.assertEqual(cache.writes, [])
+                    self.assertEqual(pages, ["电池干燥。Lighttravelsthrough", "athinfilm.传感器已就绪。"])
+                else:
+                    self.assertEqual("".join(pages), "电池干燥。光穿过一层薄膜。传感器已就绪。")
+                    self.assertEqual(result.quality["translated"], 2)
+                    self.assertEqual(len(translator.calls), 1)
+                    self.assertEqual(cache.writes, ["batch"])
+
+    def test_damaged_context_retries_only_its_own_item_and_preserves_other_sentences(self):
+        class Context(LocalTranslator):
+            def __init__(self, damaged):
+                self.damaged = damaged
+                self.calls = []
+
+            def llm_translate(self, prompt, **kwargs):
+                rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                self.calls.append([(row["id"], row["layout_label"], row["input"]) for row in rows])
+                return json.dumps([{"id": row["id"], "output": "" if row["input"] == self.damaged else translations[row["input"]]}
+                                   for row in rows])
+
+        sheets = [("The cell is dry. Light travels through",), ("a thin film. The sensor is ready.",)]
+        translations = {
+            "The cell is dry.": "电池干燥。",
+            "Light travels through a thin film.": "光穿过一层薄膜。",
+            "The sensor is ready.": "传感器已就绪。",
+        }
+        first, sentence, last = translations
+        initial = [(0, "passage_context", first), (1, "cross_page_sentence", sentence), (2, "passage_context", last)]
+        for damaged, page in [(first, 1), (last, 2)]:
+            with self.subTest(damaged=damaged):
+                translator, cache = Context(damaged), BodyCache()
+                result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+                self.assertEqual(translator.calls, [initial, [(0, "passage_context", damaged)]])
+                self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [page]})
+                pages = ["".join(part.split()) for part in text.split("\f")]
+                prefix = "Thecellisdry." if damaged == first else translations[first]
+                suffix = "Thesensorisready." if damaged == last else translations[last]
+                self.assertTrue(pages[0].startswith(prefix))
+                self.assertTrue(pages[1].endswith(suffix))
+                self.assertGreater(len(pages[0]), len(prefix))
+                self.assertGreater(len(pages[1]), len(suffix))
+                self.assertEqual("".join(pages), prefix + translations[sentence] + suffix)
+                self.assertEqual(cache.writes, [])
+
+    def test_oversized_passage_recovers_independent_items_and_caches_only_complete_batches(self):
+        translations = {
+            "The cell is dry.": "电池干燥。",
+            "Light travels through a thin film.": "光穿过一层薄膜。",
+            "The sensor is ready.": "传感器已就绪。",
+        }
+        sheets = [("The cell is dry. Light travels through",), ("a thin film. The sensor is ready.",)]
+        rejection = RejectingTranslator(code="context_length_exceeded").rejection
+        for reject_last in (False, True):
+            with self.subTest(reject_last=reject_last):
+                def translate_item(row, attempt):
+                    if attempt == 1 or (reject_last and row["input"] == "The sensor is ready."):
+                        raise rejection
+                    return translations[row["input"]]
+
+                translator, cache = PassageTranslator(translate_item), BodyCache()
+                result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+                initial, *singles = translator.requests
+                self.assertEqual([row["input"] for row in initial], list(translations))
+                self.assertEqual(singles, [[{**row, "id": 0}] for row in initial])
+                pages = ["".join(page.split()) for page in text.split("\f")]
+                self.assertTrue(pages[0].startswith("电池干燥。"))
+                suffix = "Thesensorisready." if reject_last else "传感器已就绪。"
+                self.assertEqual("".join(pages), "电池干燥。光穿过一层薄膜。" + suffix)
+                if reject_last:
+                    self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [2]})
+                    self.assertEqual(cache.writes, [])
+                else:
+                    self.assertEqual(result.quality["translated"], 2)
+                    self.assertEqual(cache.writes, ["batch"])
+                    cached, repeated = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+                    self.assertEqual((cached.quality, repeated), (result.quality, text))
+                    self.assertEqual(len(translator.requests), 4)
+
+    def test_context_that_drops_prose_but_keeps_its_formula_retries_only_that_item(self):
+        def drop_prose(row, _attempt):
+            if row["layout_label"] == "passage_context":
+                return re.search(r"\{\d+:500 nm\}", row["input"])[0]
+            return "光穿过一层薄膜。"
+
+        sheets = [("We used 500 nm here. Light travels through",), ("a thin film.",)]
+        translator, cache = PassageTranslator(drop_prose), BodyCache()
+        result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(len(translator.requests), 2)
+        context, sentence = translator.requests[0]
+        self.assertEqual(sentence["input"], "Light travels through a thin film.")
+        self.assertEqual(translator.requests[1], [context])
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        pages = ["".join(page.split()) for page in text.split("\f")]
+        self.assertEqual("".join(pages), "Weused500nmhere.光穿过一层薄膜。")
+        self.assertIn("500nm", pages[0])
+        self.assertEqual(cache.writes, [])
+
+    def test_context_with_invented_quantity_keeps_the_valid_cross_page_sentence(self):
+        def invent_quantity(row, _attempt):
+            if row["layout_label"] == "passage_context":
+                return "电池在 3 h 后干燥。"
+            first, second = re.findall(r"\{\d+:[^{}]+\}", row["input"])
+            return f"波长从{first}变为{second}。"
+
+        sheets = [("The cell is dry. We scan from 400 nm to",), ("900 nm in this experiment.",)]
+        translator, cache = PassageTranslator(invent_quantity), BodyCache()
+        result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(len(translator.requests), 2)
+        context, sentence = translator.requests[0]
+        self.assertEqual(context["input"], "The cell is dry.")
+        self.assertEqual(sentence["layout_label"], "cross_page_sentence")
+        self.assertEqual(translator.requests[1], [context])
+        self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        first_page, second_page = ["".join(page.split()) for page in text.split("\f")]
+        self.assertIn("400nm", first_page)
+        self.assertIn("900nm", second_page)
+        self.assertEqual(first_page + second_page, "Thecellisdry.波长从400nm变为900nm。")
+        self.assertEqual(cache.writes, [])
+
+    def test_formula_only_page_retries_joined_sentence_without_repeating_context(self):
+        def isolate_formula(row, attempt):
+            if row["layout_label"] == "passage_context":
+                return "设备已就绪。"
+            first, second = re.findall(r"\{\d+:[^{}]+\}", row["input"])
+            if attempt == 1:
+                return f"本次实验的测量范围为{first}{second}"
+            return f"本次实验从{first}扫描至{second}。"
+
+        sheets = [("The setup is ready. We scan from 400 nm to",), ("900 nm in this experiment.",)]
+        translator, cache = PassageTranslator(isolate_formula), BodyCache()
+        result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(len(translator.requests), 2)
+        context, sentence = translator.requests[0]
+        self.assertEqual(context["input"], "The setup is ready.")
+        self.assertEqual(sentence["layout_label"], "cross_page_sentence")
+        self.assertEqual(translator.requests[1], [{**sentence, "id": 0}])
+        self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+        first_page, second_page = ["".join(page.split()) for page in text.split("\f")]
+        self.assertIn("400nm", first_page)
+        self.assertIn("900nm", second_page)
+        self.assertEqual(first_page + second_page, "设备已就绪。本次实验从400nm扫描至900nm。")
+        self.assertEqual(cache.writes, ["batch"])
+        self.assertEqual(self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")[1], text)
+        self.assertEqual(len(translator.requests), 2)
+
     def test_cross_page_sentence_is_one_translation_and_two_physical_paragraphs(self):
         class Passage(LocalTranslator):
             def __init__(self):
@@ -584,21 +772,21 @@ class BodyQualityTest(unittest.TestCase):
             def llm_translate(self, prompt, **kwargs):
                 rows = json.loads(prompt.split("## Here is the input:")[-1])
                 self.calls.append(rows)
-                # Independent fragments produced an unfinished clause and a restart.
-                if len(rows) == 2:
-                    return json.dumps([{"id": 0, "output": "级联网络用于正向与"},
-                                       {"id": 1, "output": "级联网络用于正向与逆向设计。"}])
-                return json.dumps([{"id": 0, "output": "级联网络用于正向与<page-break/>逆向设计。"}])
+                return json.dumps([{"id": 0, "output": "级联网络用于正向与逆向设计。"}])
 
         sheets = [("Cascaded networks support forward and",), ("inverse design.",)]
         translator, cache = Passage(), BodyCache()
         for _ in range(2):
             result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
-            self.assertEqual(["".join(s.split()) for s in text.split("\f")], ["级联网络用于正向与", "逆向设计。"])
+            pages = ["".join(page.split()) for page in text.split("\f")]
+            self.assertEqual(len(pages), 2)
+            self.assertTrue(all(pages))
+            self.assertEqual("".join(pages), "级联网络用于正向与逆向设计。")
             self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
         self.assertEqual(len(translator.calls), 1)
-        self.assertEqual([item["input"] for item in translator.calls[0]],
-                         ["Cascaded networks support forward and <page-break/> inverse design."])
+        item, = translator.calls[0]
+        self.assertEqual((item["id"], item["layout_label"]), (0, "cross_page_sentence"))
+        self.assertEqual(item["input"], "Cascaded networks support forward and inverse design.")
         self.assertEqual(cache.writes, ["batch"])
 
     def test_cross_page_passage_with_an_interior_page_keeps_each_break_in_order(self):
@@ -609,23 +797,25 @@ class BodyQualityTest(unittest.TestCase):
             def llm_translate(self, prompt, **kwargs):
                 rows = json.loads(prompt.split("## Here is the input:")[-1])
                 self.calls.append(rows)
-                output = "我们将信号送入<page-break-1/>滤波器，再测量<page-break-2/>输出功率。"
+                output = "我们将信号送入滤波器，再测量输出功率。"
                 if len(self.calls) == 1:
-                    output = output.replace("break-1", "break-2")
+                    output = output.replace("再测量", "<page-break-2/>再测量")
                 return json.dumps([{"id": 0, "output": output}])
 
         sheets = [("We send the signal through",), ("a filter and measure the",), ("output power.",)]
         translator, cache = Passage(), BodyCache()
         for _ in range(2):
             result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
-            self.assertEqual(["".join(s.split()) for s in text.split("\f")],
-                             ["我们将信号送入", "滤波器，再测量", "输出功率。"])
-            self.assertEqual(result.quality["translated"], 3)
+            pages = ["".join(page.split()) for page in text.split("\f")]
+            self.assertEqual(len(pages), 3)
+            self.assertTrue(all(pages))
+            self.assertEqual("".join(pages), "我们将信号送入滤波器，再测量输出功率。")
+            self.assertEqual(result.quality, {"outcome": "complete", "translated": 3, "unresolved": 0, "pages": []})
         self.assertEqual(len(translator.calls), 2)
         self.assertEqual(translator.calls[0], translator.calls[1])
-        self.assertEqual([row["input"] for row in translator.calls[0]], [
-            "We send the signal through <page-break-1/> a filter and measure the <page-break-2/> output power."
-        ])
+        item, = translator.calls[0]
+        self.assertEqual((item["id"], item["layout_label"]), (0, "cross_page_sentence"))
+        self.assertEqual(item["input"], "We send the signal through a filter and measure the output power.")
         self.assertEqual(cache.writes, ["batch"])
 
     def test_cross_page_malformed_boundary_is_repaired_together_or_left_uncached(self):
@@ -636,14 +826,11 @@ class BodyQualityTest(unittest.TestCase):
 
             def llm_translate(self, prompt, **kwargs):
                 self.last_prompt = prompt
-                if "## Here is the input:" not in prompt:
-                    self.calls.append([prompt.rsplit("Now translate the following text:", 1)[-1].strip()])
-                    return "逆向设计。"
-                items = json.loads(prompt.split("## Here is the input:")[-1])
+                items = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
                 self.calls.append([item["input"] for item in items])
-                output = "网络用于正向和逆向设计。"
+                output = "网络用于正向和<page-break/>逆向设计。"
                 if self.recover and len(self.calls) == 2:
-                    output = "网络用于正向和<page-break/>逆向设计。"
+                    output = "网络用于正向和逆向设计。"
                 return json.dumps([{"id": 0, "output": output}])
 
         sheets = [("Networks support forward and",), ("inverse design.",)]
@@ -654,7 +841,7 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(len(translator.calls), 2)
                 self.assertNotIn("chemical formula", translator.last_prompt)
                 self.assertEqual(translator.calls[0], translator.calls[1])
-                self.assertEqual(len(translator.calls[1]), 1)
+                self.assertEqual(translator.calls[1], ["Networks support forward and inverse design."])
                 self.assertNotIn("<page-break", text)
                 if recover:
                     self.assertEqual("".join(text.split()), "网络用于正向和逆向设计。")
@@ -680,11 +867,11 @@ class BodyQualityTest(unittest.TestCase):
         definition = GlossaryEntry("finite element method (FEM)", "有限元法（FEM）")
         cases = [
             ("We use the finite element", "method (FEM) to simulate heat.",
-             ["我们采用有限元法<page-break/>（XAI）模拟热传导。", "我们采用有限元法<page-break/>（FEM）模拟热传导。"]),
+             ["我们采用有限元法（XAI）模拟热传导。", "我们采用有限元法（FEM）模拟热传导。"]),
             ("We use the finite element method", "(FEM) to simulate heat.",
-             ["我们采用有限元法<page-break/>（XAI）模拟热传导。", "我们采用有限元法<page-break/>（FEM）模拟热传导。"]),
+             ["我们采用有限元法（XAI）模拟热传导。", "我们采用有限元法（FEM）模拟热传导。"]),
             ("We use the finite element method (FEM) to", "simulate heat.",
-             ["我们采用<page-break/>有限元法（FEM）模拟热传导。"]),
+             ["我们采用有限元法（FEM）模拟热传导。"]),
         ]
         for first, second, replies in cases:
             with self.subTest(first=first):
@@ -693,11 +880,14 @@ class BodyQualityTest(unittest.TestCase):
                     result, text = self.run_pdf(translator, [(first,), (second,)], body_cache=cache,
                                                 glossaries=[Glossary("manual", [definition])], page_separator="\f")
                     self.assertEqual(result.quality["outcome"], "complete")
-                    self.assertEqual(["".join(page.split()) for page in text.split("\f")], replies[-1].split("<page-break/>"))
+                    pages = ["".join(page.split()) for page in text.split("\f")]
+                    self.assertEqual(len(pages), 2)
+                    self.assertTrue(all(pages))
+                    self.assertEqual("".join(pages), replies[-1])
                 self.assertEqual(len(translator.prompts), len(replies))
                 self.assertEqual(cache.writes, ["batch"])
 
-    def test_cross_page_measurement_retry_preserves_break_and_caches_corrected_passage(self):
+    def test_cross_page_measurement_retry_preserves_owners_and_caches_corrected_passage(self):
         class Passage(LocalTranslator):
             def __init__(self):
                 self.prompts = []
@@ -709,7 +899,7 @@ class BodyQualityTest(unittest.TestCase):
                 output = source.replace("The wavelength changes from", "波长从").replace(
                     " to ", "变为 ").replace("in this experiment.", "。")
                 if len(self.prompts) == 1:
-                    output += " 89.63%"
+                    output += " 89.63 ％"
                 return json.dumps([{"id": 0, "output": output}])
 
         sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
@@ -718,11 +908,14 @@ class BodyQualityTest(unittest.TestCase):
             for _ in range(2):
                 result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
                 self.assertEqual(result.quality["outcome"], "complete")
-                self.assertEqual(["".join(s.split()) for s in text.split("\f")], ["波长从400nm变为", "900nm。"])
+                first_page, second_page = ["".join(page.split()) for page in text.split("\f")]
+                self.assertIn("400nm", first_page)
+                self.assertIn("900nm", second_page)
+                self.assertEqual(first_page + second_page, "波长从400nm变为900nm。")
         self.assertIn("page=2 paragraph=1 fragment=2 missing=- extra=89.63%", "\n".join(logs.output))
         first, retry = translator.prompts
         passage = json.loads(first[1])[0]
-        self.assertRegex(passage["input"], r"\{\d+:400 nm\} to <page-break/> \{\d+:900 nm\}")
+        self.assertRegex(passage["input"], r"\{\d+:400 nm\} to \{\d+:900 nm\}")
         self.assertNotIn("source_text", passage)
         self.assertNotIn("values", passage)
         self.assertEqual(first[1].count("The wavelength changes from"), 1)
@@ -730,8 +923,7 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(first[1], retry[1])
         self.assertNotIn("chemical formula", first[0])
         self.assertIn("chemical formula", retry[0])
-        self.assertIn("source side", retry[0])
-        self.assertIn("<page-break/>", retry[0])
+        self.assertNotIn("<page-break", first[0] + retry[0])
         self.assertEqual(cache.writes, ["batch"])
 
     def test_later_unchanged_fragment_keeps_first_numeric_error_and_its_location(self):
@@ -745,7 +937,7 @@ class BodyQualityTest(unittest.TestCase):
                 source = json.loads(payload)[0]["input"]
                 output = source.replace("The wavelength changes from", "波长从").replace(" to ", "变为 ")
                 if len(self.prompts) == 1:
-                    output = output.replace("<page-break/>", "89.63% <page-break/>")
+                    output = "89.63% " + output
                 else:
                     output = output.replace("in this experiment.", "。")
                 return json.dumps([{"id": 0, "output": output}])
@@ -755,22 +947,64 @@ class BodyQualityTest(unittest.TestCase):
         with self.assertLogs("babeldoc.translation", level="INFO") as logs:
             result, text = self.run_pdf(translator, sheets, page_separator="\f")
         self.assertEqual(result.quality["outcome"], "complete")
-        self.assertEqual(["".join(page.split()) for page in text.split("\f")], ["波长从400nm变为", "900nm。"])
+        first_page, second_page = ["".join(page.split()) for page in text.split("\f")]
+        self.assertIn("400nm", first_page)
+        self.assertIn("900nm", second_page)
+        self.assertEqual(first_page + second_page, "波长从400nm变为900nm。")
         self.assertIn("page=1 paragraph=1 fragment=1 missing=- extra=89.63%", "\n".join(logs.output))
         self.assertIn("Physical fragment 1: missing=- extra=89.63%", translator.prompts[1])
 
     def test_cross_page_measurements_cannot_move_between_sides(self):
         class Swapped(LocalTranslator):
             def llm_translate(self, prompt, **kwargs):
-                return json.dumps([{"id": 0, "output": "波长从 900 nm 变为<page-break/>400 nm。"}])
+                item, = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                first, second = re.findall(r"\{\d+:[^{}]+\}", item["input"])
+                return json.dumps([{"id": 0, "output": f"波长从 {second} 变为 {first}。"}])
 
         cache = BodyCache()
-        result, text = self.run_pdf(Swapped(), [("The wavelength changes from 400 nm to",),
-                                                ("900 nm in this experiment.",)], body_cache=cache)
-        self.assertEqual(result.quality["pages"], [1, 2])
-        self.assertIn("400 nm", text)
-        self.assertIn("900 nm", text)
+        sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
+        with self.assertLogs("babeldoc.translation", level="INFO") as logs:
+            result, text = self.run_pdf(Swapped(), sheets, body_cache=cache, page_separator="\f")
+        self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
+        self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
+        conflicts = [line for line in logs.output if "reason=ownership_conflict" in line]
+        self.assertEqual(len(conflicts), 2)
+        for line in conflicts:
+            self.assertIn("page=2 paragraph=1 fragment=2", line)
+            self.assertRegex(line, r"marker_id=\d+ module=pagination")
         self.assertEqual(cache.writes, [])
+
+    def test_damaged_cross_page_marker_reports_its_id_and_original_fragment(self):
+        class DamagedMarker(LocalTranslator):
+            def __init__(self, copies):
+                self.copies = copies
+                self.identifiers = []
+
+            def llm_translate(self, prompt, **kwargs):
+                item, = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                first, second = re.findall(r"\{\d+:[^{}]+\}", item["input"])
+                self.identifiers.append(second[1:].split(":")[0])
+                return json.dumps([{"id": 0, "output": f"波长从 {first} 变为 {second * self.copies}。"}])
+
+        sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
+        for copies, reason in [(0, "missing_formula"), (2, "duplicate_marker")]:
+            with self.subTest(copies=copies):
+                translator, cache = DamagedMarker(copies), BodyCache()
+                with self.assertLogs("babeldoc.translation", level="INFO") as logs:
+                    result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+                self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
+                self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
+                self.assertEqual(cache.writes, [])
+                original, retry = translator.identifiers
+                self.assertEqual(original, retry)
+                diagnostics = [line for line in logs.output if f"reason={reason}" in line]
+                self.assertEqual(len(diagnostics), 2)
+                for line, retrying in zip(diagnostics, ("true", "false"), strict=True):
+                    self.assertIn("page=2 paragraph=1 fragment=2", line)
+                    self.assertRegex(line, r"batch=\d+ id=0 stage=CrossPage")
+                    self.assertIn(f"retry={retrying} marker_id={original} module=reply", line)
+                    self.assertNotIn("The wavelength", line)
+                    self.assertNotIn("波长从", line)
 
     def test_multiline_cjk_title_avoids_stranding_a_single_character(self):
         class Layout:
@@ -919,7 +1153,7 @@ class BodyQualityTest(unittest.TestCase):
 
             def llm_translate(self, prompt, **kwargs):
                 self.calls.append(prompt)
-                return json.dumps([{"id": 0, "output": "光信号经过<column-break/>一段传感光纤。"}])
+                return json.dumps([{"id": 0, "output": "光信号经过一段传感光纤。"}])
 
         translator, cache = Passage(), BodyCache()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
@@ -938,13 +1172,17 @@ class BodyQualityTest(unittest.TestCase):
                 ))
                 self.assertEqual(result.quality["translated"], 2)
                 with pymupdf.open(result.mono_pdf_path) as pdf:
-                    self.assertEqual(pdf[0].get_text(clip=pymupdf.Rect(0, 95, 162, 150)).strip(), "光信号经过")
-                    self.assertEqual(pdf[0].get_text(clip=pymupdf.Rect(165, 0, 340, 60)).strip(), "一段传感光纤。")
+                    left = "".join(pdf[0].get_text(clip=pymupdf.Rect(0, 95, 162, 150)).split())
+                    right = "".join(pdf[0].get_text(clip=pymupdf.Rect(165, 0, 340, 60)).split())
+                    self.assertTrue(left and right)
+                    self.assertEqual(left + right, "光信号经过一段传感光纤。")
             self.assertEqual(len(translator.calls), 1)
             self.assertNotIn("Keep each paragraph independent", translator.calls[0])
             rows = json.loads(translator.calls[0].rsplit("## Here is the input:", 1)[1])
-            self.assertEqual([row["input"] for row in rows],
-                             ["The signal travels through <column-break/> a length of sensing fiber."])
+            item, = rows
+            self.assertEqual((item["id"], item["layout_label"]), (0, "cross_column_sentence"))
+            self.assertEqual(item["input"], "The signal travels through a length of sensing fiber.")
+            self.assertNotIn("<column-break", translator.calls[0])
             self.assertEqual(cache.writes, ["batch"])
 
     def test_cross_column_pair_and_formula_page(self):
@@ -1116,7 +1354,8 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
         initial, retry = translator.batches
         self.assertEqual(initial, retry)
-        self.assertIn("<page-break/>", initial[0])
+        self.assertEqual(len(initial), 1)
+        self.assertRegex(initial[0], r"\{\d+:400 nm\} to \{\d+:900 nm\}")
         self.assertEqual(translator.singles, [])
         self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
         self.assertEqual(cache.writes, [])

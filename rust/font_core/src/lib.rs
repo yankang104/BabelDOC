@@ -685,22 +685,26 @@ impl FontMapper {
             PrimaryFontFamily::None => {}
         }
         let cp = ch as u32;
+        let script_glyph = || self.script.iter().find(|font| font.has_glyph(cp) != 0).cloned();
+        let prefer_weight = italic && bold && primary != PrimaryFontFamily::Script;
         if italic {
             if let Some(font) =
                 self.map_in_type_with_flags(FontType::Script, bold, italic, serif, cp)
             {
                 return Some(font);
             }
-        }
-        if italic {
-            if let Some(font) = self.script.iter().find(|font| font.has_glyph(cp) != 0) {
-                return Some(Arc::clone(font));
+            if !prefer_weight && let Some(font) = script_glyph() {
+                return Some(font);
             }
         }
-        if let Some(font) = self.map_in_type_with_flags(FontType::Normal, bold, italic, serif, cp) {
-            return Some(font);
+        for group in [FontType::Normal, FontType::Fallback] {
+            if let Some(font) = self.map_in_type_with_flags(group, bold, italic, serif, cp) {
+                return Some(font);
+            }
         }
-        if let Some(font) = self.map_in_type_with_flags(FontType::Fallback, bold, italic, serif, cp)
+        if prefer_weight && let Some(font) = self.all_fonts.iter()
+            .find(|font| font.traits.bold && font.has_glyph(cp) != 0)
+            .cloned().or_else(script_glyph)
         {
             return Some(font);
         }

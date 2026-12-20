@@ -866,6 +866,7 @@ enum TranslationPath {
     LlmOnly,
     AuthorNames,
     PartialAuthorNames,
+    PartialPassage,
 }
 
 /// Full 8-variant `IneligibleReason` preserved per `O2`.

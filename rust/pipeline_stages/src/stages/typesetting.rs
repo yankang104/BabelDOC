@@ -1,5 +1,5 @@
 //! Paragraph drafts and document-wide typesetting over `babeldoc-ir`.
-use crate::shared::layout_helper::{CharacterLike, Layout, decode_status_text, reference_entry_label};
+use crate::shared::layout_helper::{CharacterLike, Layout, decode_status_text, default_line_spacing, is_cjk_target, reference_entry_label};
 use crate::translation::glossary::abbreviations;
 use crate::translation::ordinary::{skip_translation_to_add_debug_information, tr_content_to_adi_content};
 use crate::translation::python_semantics::python_strip;
@@ -108,6 +108,31 @@ struct LocalFormula {
     x_offset: f64,
     y_offset: f64,
     x_advance: f64,
+}
+
+impl LocalFormula {
+    fn avoid_translated_glyph(&mut self, previous: &TypesettingUnit) -> Result<(), StageError> {
+        if self.x_offset >= 0. || previous.unicode.is_none() || previous.calc_is_space() {
+            return Ok(());
+        }
+        let placement = previous.calc_box_value()?;
+        let ink = previous.glyph_ink(placement);
+        let right = ink.x2 - placement.x2;
+        let baseline = self.r#box.y - self.y_offset;
+        for glyph in &self.pdf_character {
+            if glyph.is_synthetic_space() || glyph.char_unicode.as_deref().is_some_and(|text| text.trim().is_empty()) {
+                continue;
+            }
+            let bounds = need(glyph.visual_bbox, "formula character has no visual box")?;
+            if bounds.y2 - baseline > ink.y && bounds.y - baseline < ink.y2
+                && bounds.x - self.r#box.x + self.x_offset < right
+            {
+                let left = bounds.x.min(glyph.r#box.x);
+                self.x_offset = self.x_offset.max(self.r#box.x - left + right.max(0.));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -546,7 +571,13 @@ impl TypesettingUnit {
         if let Some(b) = self.box_cache {
             return Ok(b);
         }
-        let b = if let Some(ch) = &self.character {
+        let placement = self.calc_box_value()?;
+        self.box_cache = Some(placement);
+        Ok(placement)
+    }
+
+    fn calc_box_value(&self) -> Result<BoundingBox, StageError> {
+        let placement = if let Some(ch) = &self.character {
             let mut b = ch.r#box;
             if let Some(v) = ch.visual_bbox {
                 b.y = v.y;
@@ -586,8 +617,7 @@ impl TypesettingUnit {
                 }
             }
         };
-        self.box_cache = Some(b);
-        Ok(b)
+        Ok(placement)
     }
 
     fn glyph_ink(&self, placement: BoundingBox) -> BoundingBox {
@@ -1191,12 +1221,9 @@ impl Typesetting {
         report_progress: bool,
         font_source_styles: HashMap<String, SourceFontStyle>,
     ) -> Self {
-        let l = lang.to_uppercase();
         Self {
             mapper,
-            is_cjk: ["ZH", "JA", "JP", "KR", "CN", "HK", "TW"]
-                .iter()
-                .any(|s| l.contains(s)),
+            is_cjk: is_cjk_target(lang),
             report_progress,
             font_source_styles,
             typography: HashMap::new(),
@@ -1490,10 +1517,11 @@ impl Typesetting {
                     let f = formulas
                         .try_get(*id)
                         .ok_or_else(|| StageError::failed("formula missing in FormulaPool"))?;
-                    out.push(TypesettingUnit::from_formula(
-                        read_formula(f, styles),
-                        p.scope().clone(),
-                    ));
+                    let mut formula = read_formula(f, styles);
+                    if let Some(previous) = out.last() {
+                        formula.avoid_translated_glyph(previous)?;
+                    }
+                    out.push(TypesettingUnit::from_formula(formula, p.scope().clone()));
                 }
             }
         }
@@ -1899,6 +1927,37 @@ impl Typesetting {
         segments
     }
 
+    fn uniform_title_width(
+        &self,
+        plan: ParagraphPlan,
+        first_line_indent: bool,
+        units: &mut [TypesettingUnit],
+    ) -> Result<Option<f64>, StageError> {
+        if !self.is_cjk || first_line_indent || plan.single_line || units.len() < 12
+            || !matches!(plan.role, Some(Role::Title | Role::Heading))
+            || self.style_for(plan.role).scale.is_some()
+            || units.iter().any(|unit| unit.unicode.is_none() || !unit.calc_is_cjk_char())
+        {
+            return Ok(None);
+        }
+        let width = units[0].width()?;
+        for unit in &mut units[1..] {
+            if (unit.width()? - width).abs() >= 0.001 {
+                return Ok(None);
+            }
+        }
+        Ok((width > 0.).then_some(width))
+    }
+
+    fn scale_for_title(count: usize, width: f64, available: f64, scale: f64, minimum: f64) -> f64 {
+        let capacity = (available / (scale * width)).floor() as usize;
+        if capacity < 5 || count <= capacity || count % capacity != 1 {
+            return scale;
+        }
+        let adjusted = available / ((capacity + 1) as f64 * width) * 0.99999;
+        if adjusted >= 0.92 * scale && adjusted >= minimum { adjusted } else { scale }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn optimal_on_box(
         &self,
@@ -1926,7 +1985,7 @@ impl Typesetting {
             b.y2 = b.y2.min(crop.y2);
         }
         let mut scale = initial;
-        let skip = if self.is_cjk { 1.5 } else { 1.3 };
+        let skip = default_line_spacing(self.is_cjk);
         let flexible_body = self.is_cjk && plan.role == Some(Role::Body)
             && !plan.single_line && !plan.byline && !is_non_retryable;
         let has_body_formula = flexible_body && units.iter().any(|unit| unit.formula.is_some());
@@ -1938,27 +1997,11 @@ impl Typesetting {
         let minimum = if plan.byline { 0.8 } else { 0.1 };
         let segments = if plan.byline { Self::byline_segments(page, b, units) } else { Vec::new() };
         let heading = self.heading_limits(page, exclude_para_idx, &b, plan, units);
-        // A greedy wrap can leave a one-character final line in a large CJK
-        // title. Only adjust uniform text when one extra glyph fits with a
-        // small change. Keep explicit typography, formulas and indents intact.
-        if self.is_cjk && !first_line_indent && !plan.single_line && units.len() >= 12
-            && matches!(plan.role, Some(Role::Title | Role::Heading)) && self.style_for(plan.role).scale.is_none()
-            && units.iter().all(|u| u.unicode.is_some() && u.calc_is_cjk_char())
-        {
-            let width = units[0].width()?;
-            if width > 0. && b.x2 > b.x && scale > 0. {
-                let capacity = ((b.x2 - b.x) / (scale * width)).floor() as usize;
-                if capacity >= 5 && units.len() > capacity && units.len() % capacity == 1 {
-                    let adjusted = (b.x2 - b.x) / ((capacity + 1) as f64 * width) * 0.99999;
-                    if adjusted >= 0.92 * scale && units.iter_mut().all(|u| {
-                        u.width().is_ok_and(|w| (w - width).abs() < 0.001)
-                    }) {
-                        scale = adjusted;
-                    }
-                }
-            }
-        }
+        let title_width = self.uniform_title_width(plan, first_line_indent, units)?;
         while scale >= minimum {
+            if let Some(width) = title_width {
+                scale = Self::scale_for_title(units.len(), width, b.x2 - b.x, scale, minimum);
+            }
             let trial = if !segments.is_empty() {
                 let mut placed = Vec::new();
                 let mut start = 0;
@@ -3291,6 +3334,30 @@ fn clamp_comparable_body_scale(scale: f64, limit: f64, comparable: bool) -> f64 
 #[cfg(test)]
 mod tests {
     use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
+
+    #[test]
+    fn title_rechecks_last_line_after_shrinking_to_fit_height() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{PageNumber, PageObjectId, PageOcrSignals};
+
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        let mut units = vec![TypesettingUnit::from_unicode("中".into(), face, 10., style, RenderScope::PageMainStream, false); 16];
+        let width = units[0].width().unwrap();
+        let bounds = BoundingBox { x: 0., y: 0., x2: 15.8 * width, y2: 26.6 };
+        let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), bounds, PageOcrSignals::default(),
+            vec![], vec![], StylePool::default(), FormulaPool::default(), vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let plan = ParagraphPlan { role: Some(Role::Title), ..Default::default() };
+        let (scale, _, fits) = typesetter.optimal_on_box(&mut page, 0, Some(bounds), false, false,
+            &mut units, 1.15, true, false, &mut false, &mut false, plan).unwrap();
+        assert!(fits);
+        assert_eq!((bounds.x2 / (scale * width)).floor() as usize, units.len());
+    }
 
     #[test]
     fn compact_body_leading_counts_ink_but_not_blank_formula_space() {

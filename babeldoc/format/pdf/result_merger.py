@@ -92,6 +92,7 @@ class ResultMerger:
                 sum(part.translated for part in summaries),
                 sum(part.unresolved for part in summaries),
                 [page for part in summaries for page in part.pages],
+                any(part.has_partial_passage for part in summaries),
             )
         merged_result.no_watermark_mono_pdf_path = merged_no_watermark_mono_path
         merged_result.no_watermark_dual_pdf_path = merged_no_watermark_dual_path

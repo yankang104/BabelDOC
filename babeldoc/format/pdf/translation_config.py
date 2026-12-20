@@ -720,9 +720,10 @@ class TranslationSummary:
     translated: int
     unresolved: int
     pages: list[int]
+    has_partial_passage: bool = False
 
     def quality(self) -> dict:
-        if not self.translated:
+        if not self.translated and not self.has_partial_passage:
             outcome = "untranslated" if self.unresolved else "no_content"
         else:
             outcome = "partial" if self.unresolved else "complete"

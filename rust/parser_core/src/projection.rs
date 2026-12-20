@@ -449,10 +449,10 @@ impl Parser {
                     .filter(|_| f.xref != 0)
                     .map(|m| m.em_height),
                 style_flags: ir::FontStyleFlags {
-                    bold: b.style.filter(|_| f.xref != 0).map(|s| s.bold),
-                    italic: b.style.filter(|_| f.xref != 0).map(|s| s.italic),
-                    monospace: b.style.filter(|_| f.xref != 0).map(|s| s.mono),
-                    serif: b.style.filter(|_| f.xref != 0).map(|s| s.serif),
+                    bold: b.style.map(|style| style.bold),
+                    italic: b.style.map(|style| style.italic),
+                    monospace: b.style.map(|style| style.mono),
+                    serif: b.style.map(|style| style.serif),
                 },
                 xref_id: (f.xref != 0).then_some(f.xref),
             };

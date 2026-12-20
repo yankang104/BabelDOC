@@ -17,9 +17,6 @@ use super::python_semantics::{
 use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
-pub const PAGE_BREAK: &str = "<page-break/>";
-pub const COLUMN_BREAK: &str = "<column-break/>";
-
 pub fn is_caption(label: Option<&str>) -> bool {
     matches!(label, Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title"))
 }
@@ -61,30 +58,6 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
     )
 }
 
-/// Require every break exactly once and in order, before interpreting local
-/// placeholders. Reject a restart instead of editing the model's prose.
-pub fn split_passage_output<'a>(mut output: &'a str, markers: &[String]) -> Option<Vec<&'a str>> {
-    let mut parts = Vec::with_capacity(markers.len() + 1);
-    for marker in markers {
-        let (left, right) = output.split_once(marker.as_str())?;
-        parts.push(left.trim());
-        output = right;
-    }
-    parts.push(output.trim());
-    if parts.iter().any(|s| s.is_empty() || s.contains("<page-break") || s.contains("<column-break")) {
-        return None;
-    }
-    let stops = ['.', '?', '!', '。', '！', '？'];
-    for pair in parts.windows(2) {
-        let left = pair[0].trim_end_matches("</style>").trim_end();
-        let tail = left.rsplit(stops).next()?.trim();
-        if left.ends_with(stops) || (tail.chars().count() >= 6 && pair[1].starts_with(tail)) {
-            return None;
-        }
-    }
-    Some(parts)
-}
-
 const PROMPT_TEMPLATE: &str = r#"$role_block
 Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs, citations and tag order. Translate text within tags except code. Never invent tags.
 $marker_rule
@@ -95,6 +68,11 @@ Return only a JSON array with exactly one {"id": integer, "output": "translation
 ## Here is the input:
 
 $json_input_str"#;
+
+pub fn render_subset_prompt(original: &str, correction: &str, rows: &str) -> String {
+    let (instructions, _) = original.rsplit_once("\n## Here is the input:\n").expect("batch prompt");
+    format!("{instructions}{correction}\n## Here is the input:\n\n{rows}")
+}
 
 pub fn render_batch_prompt(
     role_block: &str,
@@ -154,12 +132,9 @@ pub fn render_batch_prompt(
     }
     let glossary_tables_block = tables.join("\n");
     let mut values = std::collections::HashMap::new();
-    let paragraph_rule = if json_input.contains("\"layout_label\": \"cross_boundary_body\"") {
-        "This is one continuous passage. Translate each sentence once. Copy each numbered page or column break exactly once, in source order, inside the sentence. Keep text on both sides and all tags, measurements and placeholders in their original part. Never restart a sentence after a break."
-    } else if json_input.contains("\"layout_label\": \"cross_page_body\"") {
-        "This is one continuous passage. Translate the sentence spanning the page break exactly once. Copy <page-break/> exactly once inside that sentence, keeping each side's tags and placeholders on its original page. The two parts must read smoothly when concatenated. Never restart the sentence on the next page."
-    } else if json_input.contains("\"layout_label\": \"cross_column_body\"") {
-        "This is one continuous passage. Translate the sentence spanning the column break exactly once. Copy <column-break/> exactly once inside that sentence, keeping each side's tags and placeholders in its original column. The two parts must read smoothly when concatenated. Never restart the sentence in the next column."
+    let paragraph_rule = if ["cross_page_sentence", "cross_column_sentence", "passage_context"]
+        .iter().any(|label| json_input.contains(&format!("\"layout_label\": \"{label}\""))) {
+        "Read related items in order for context. Translate each item exactly once under its own id. Keep every tag and placeholder with its item. Do not add page or column breaks or repeat neighboring text."
     } else if json_input.contains("cross_column_body:") && json_input.contains(":start\"") && json_input.contains(":continuation\"") {
         "Translate each cross-column start/continuation pair as one continuous sentence. Return both parts in order, keeping each part’s markers and id. Do not omit or duplicate text."
     } else {
@@ -169,9 +144,6 @@ pub fn render_batch_prompt(
     let mut rules = String::new();
     if has_list_items {
         rules.push_str("Keep each list item separate. Preserve its leading marker in first position. Translate the full text after it.\n");
-    }
-    if json_input.contains("- <page-break") || json_input.contains("- <column-break") {
-        rules.push_str("Read a word split by hyphenation at a break as one word. Keep the break between nearby translated words.\n");
     }
     if json_input.contains("<ref-part-") {
         rules.push_str("Translate bibliography titles and venues in context. Keep <ref-N/> fields and <ref-part-N> span boundaries exactly. Write nothing outside the spans.\n");
@@ -227,19 +199,6 @@ pub struct BatchPlan {
     pub id: usize,
     pub paragraphs: Vec<ParagraphId>,
     pub token_count: usize,
-}
-
-impl BatchPlan {
-    pub fn markers(&self) -> Vec<String> {
-        self.paragraphs.windows(2).enumerate().map(|(i, pair)| {
-            let tag = if pair[0].page == pair[1].page { COLUMN_BREAK } else { PAGE_BREAK };
-            if self.paragraphs.len() == 2 {
-                tag.to_owned()
-            } else {
-                format!("{}-{}/>", tag.trim_end_matches("/>"), i + 1)
-            }
-        }).collect()
-    }
 }
 
 pub fn is_body(label: Option<&str>) -> bool {
@@ -778,13 +737,7 @@ mod cross_column_tests {
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].paragraphs.len(), 4);
         assert_eq!(plans[0].kind, GroupKind::CrossPage);
-        let markers = plans[0].markers();
-        assert_eq!(markers, ["<page-break-1/>", "<column-break-2/>", "<page-break-3/>"]);
-        let good = "最佳模型<page-break-1/>已选出。交叉验证<column-break-2/>使用<page-break-3/>训练集。";
-        assert_eq!(split_passage_output(good, &markers).unwrap().len(), 4);
-        assert!(split_passage_output(&good.replace("<column-break-2/>", ""), &markers).is_none());
-        assert!(split_passage_output(&good.replace("-1/>", "-3/>"), &markers).is_none());
-        assert!(split_passage_output(&good.replace("使用", ""), &markers).is_none());
+        assert_eq!(plans[0].paragraphs.iter().map(|part| part.page).collect::<Vec<_>>(), [0, 1, 1, 2]);
     }
 
     #[test]
@@ -813,15 +766,12 @@ mod cross_column_tests {
     }
 
     #[test]
-    fn require_one_boundary_inside_the_sentence_without_a_restart() {
-        assert_eq!(split_passage_output("正向和 <page-break/> 逆向设计。", &[PAGE_BREAK.into()]), Some(vec!["正向和", "逆向设计。"]));
-        assert_eq!(split_passage_output("传播到<column-break/>输出端。", &[COLUMN_BREAK.into()]), Some(vec!["传播到", "输出端。"]));
-        assert_eq!(split_passage_output("传播到<page-break/>输出端。", &[COLUMN_BREAK.into()]), None);
-        for output in ["没有分页符", "<page-break/>只有后半句", "只有前半句<page-break/>",
-            "重复<page-break/>分页<page-break/>符", "已结束。</style><page-break/>再次翻译。",
-            "此前一句。网络用于正向与<page-break/>网络用于正向与逆向设计。"] {
-            assert_eq!(split_passage_output(output, &[PAGE_BREAK.into()]), None, "{output}");
-        }
+    fn asks_for_independent_items_without_physical_breaks() {
+        let rows = batch_json(&[("One sentence.".into(), Some("cross_column_sentence".into()), None)]);
+        let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
+        assert!(prompt.contains("each item exactly once"));
+        assert!(!prompt.contains("<column-break"));
+        assert!(!prompt.contains("<page-break"));
     }
 
     #[test]

@@ -4,19 +4,18 @@ use super::tree_metrics::*;
 use crate::shared::formula_helper as fh;
 use crate::shared::layout_helper::{
     self as lh, CharacterLike, LEFT_BRACKET, LayoutIndex, RIGHT_BRACKET, calculate_iou_for_boxes,
-    flat_curve_overlaps_box, is_bullet_point, is_same_graphic_state, is_same_style,
+    flat_curve_overlaps_box, is_bullet_point, is_same_style,
 };
 use crate::{StageContext, StageError};
 use babeldoc_ir::{
-    BoundingBox, CharacterStyle, FontPool, Formula, FormulaId, FormulaPool,
-    FormulaProtectionReason, GraphicOpPool, GraphicState, GraphicStateId, GraphicStatePool,
+    BoundingBox, FontPool, Formula, FormulaId, FormulaPool,
+    FormulaProtectionReason, GraphicOpPool, GraphicStatePool,
     ParagraphFinderCharacter, ParagraphFinderCharacterPayload, ParagraphFinderCurve,
     ParagraphFinderFormInstance, ParagraphFinderIrDocument, ParagraphFinderIrPage,
     ParagraphFinderParagraph, ParagraphFinderParagraphContent, ParagraphOrigin, RenderScope,
     StyleId, StylePool, StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload,
     StylesAndFormulasCurve, StylesAndFormulasFormInstance, StylesAndFormulasIrDocument,
     StylesAndFormulasIrPage, StylesAndFormulasParagraphContent, StylesAndFormulasStyledSourceText,
-    graphic_states_equivalent,
 };
 use log::debug;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1233,137 +1232,15 @@ fn remove_lines(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum State {
-    Selected(GraphicStateId),
-    Absent,
-}
-
-enum Base {
-    Selected(StyleId),
-    New {
-        font_key: Option<String>,
-        font_size: Option<f64>,
-        state: Option<State>,
-    },
-}
-
-impl Base {
-    fn font_key(&self, styles: &StylePool) -> Option<String> {
-        match self {
-            Self::Selected(id) => styles.get(*id).font_key.clone(),
-            Self::New { font_key, .. } => font_key.clone(),
+fn paragraph_base_style(content: &[StylesAndFormulasParagraphContent]) -> Option<StyleId> {
+    let mut counts = HashMap::new();
+    for (position, part) in content.iter().enumerate() {
+        if let StylesAndFormulasParagraphContent::StyledSourceText { value } = part {
+            let count = counts.entry(*value.style()).or_insert((0, std::cmp::Reverse(position)));
+            count.0 += value.characters().len();
         }
     }
-    fn size(&self, styles: &StylePool) -> Option<f64> {
-        match self {
-            Self::Selected(id) => styles.get(*id).font_size,
-            Self::New { font_size, .. } => *font_size,
-        }
-    }
-    fn state(&self, styles: &StylePool) -> Option<State> {
-        match self {
-            Self::Selected(id) => Some(State::Selected(styles.get(*id).graphic_state)),
-            Self::New { state, .. } => *state,
-        }
-    }
-    fn resolve_graphic_state(
-        self,
-        styles: &StylePool,
-        graphic_states: &mut GraphicStatePool,
-    ) -> GraphicStateId {
-        match self {
-            Self::Selected(id) => styles.get(id).graphic_state,
-            Self::New { state, .. } => match state {
-                Some(State::Selected(id)) => id,
-                Some(State::Absent) | None => graphic_states.push(GraphicState::Absent),
-            },
-        }
-    }
-}
-
-fn state_matches(
-    left: State,
-    right: State,
-    graphic_states: &GraphicStatePool,
-    graphic_ops: &GraphicOpPool,
-) -> Result<bool, StageError> {
-    let left_gs = match left {
-        State::Selected(id) => graphic_states.get(id),
-        State::Absent => &GraphicState::Absent,
-    };
-    let right_gs = match right {
-        State::Selected(id) => graphic_states.get(id),
-        State::Absent => &GraphicState::Absent,
-    };
-    Ok(graphic_states_equivalent(left_gs, right_gs, graphic_ops)?)
-}
-
-fn merge_base(
-    first: Base,
-    second: StyleId,
-    styles: &StylePool,
-    graphic_states: &GraphicStatePool,
-    graphic_ops: &GraphicOpPool,
-) -> Result<Base, StageError> {
-    let a = first.size(styles);
-    if a.is_none() {
-        return Ok(Base::Selected(second));
-    }
-    let b = styles.get(second).font_size;
-    if b.is_none() {
-        return Ok(first);
-    }
-    let fid = first.font_key(styles);
-    let sfid = styles.get(second).font_key.clone();
-    let state1 = first.state(styles);
-    let state2 = Some(State::Selected(styles.get(second).graphic_state));
-    let state = match (state1, state2) {
-        (None, s) | (s, None) => s,
-        (Some(a), Some(b)) => Some(if state_matches(a, b, graphic_states, graphic_ops)? {
-            a
-        } else {
-            State::Absent
-        }),
-    };
-    Ok(Base::New {
-        font_key: if fid == sfid { fid } else { None },
-        font_size: if (a.unwrap() - b.unwrap()).abs() < 0.02 {
-            a
-        } else {
-            None
-        },
-        state,
-    })
-}
-
-fn mode<T: Clone + PartialEq>(values: &[T]) -> Option<T> {
-    let mut best = None;
-    let mut count = 0;
-    for x in values {
-        let n = values.iter().filter(|y| *y == x).count();
-        if n > count {
-            count = n;
-            best = Some(x.clone());
-        }
-    }
-    best
-}
-
-fn mode_option_string<T: std::borrow::Borrow<Option<String>>>(
-    values: &[T],
-) -> Option<Option<String>> {
-    let mut counts = HashMap::<Option<&str>, (usize, usize)>::with_capacity(values.len());
-    for (index, value) in values.iter().enumerate() {
-        let entry = counts
-            .entry(value.borrow().as_deref())
-            .or_insert((0, index));
-        entry.0 += 1;
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(_, (count, first_index))| (*count, std::cmp::Reverse(*first_index)))
-        .map(|(value, _)| value.map(str::to_owned))
+    counts.into_iter().max_by_key(|(_, weight)| *weight).map(|(style, _)| style)
 }
 
 fn style_group(
@@ -1383,7 +1260,7 @@ fn style_group(
 
 fn run_styles(
     page: &mut StylesAndFormulasIrPage,
-    graphic_states: &mut GraphicStatePool,
+    graphic_states: &GraphicStatePool,
     graphic_ops: &GraphicOpPool,
 ) -> Result<(), StageError> {
     let para_len = page.paragraphs().len();
@@ -1394,48 +1271,6 @@ fn run_styles(
         {
             continue;
         }
-        let mut source = Vec::new();
-        for comp in page.paragraphs()[p_idx].content() {
-            if let StylesAndFormulasParagraphContent::StyledSourceText { value } = comp {
-                for ch in value.characters() {
-                    source.push(*ch.style());
-                }
-            }
-        }
-        let base_id = if let Some(&first) = source.first() {
-            let mut base = Base::Selected(first);
-            for &style_id in source.iter().skip(1) {
-                base = merge_base(base, style_id, page.styles(), graphic_states, graphic_ops)?;
-            }
-            // Resolve font_key and font_size modes before pushing into the deduplicating StylePool
-            // so shared character styles are never aliased or mutated in place.
-            let mut font_key = base.font_key(page.styles());
-            let mut font_size = base.size(page.styles());
-            let graphic_state = base.resolve_graphic_state(page.styles(), graphic_states);
-            if font_key.is_none() {
-                let values = source
-                    .iter()
-                    .map(|id| page.styles().get(*id).font_key.clone())
-                    .collect::<Vec<_>>();
-                font_key = mode_option_string(&values).flatten();
-            }
-            if font_size.is_none() {
-                let values = source
-                    .iter()
-                    .map(|id| page.styles().get(*id).font_size)
-                    .collect::<Vec<_>>();
-                font_size = mode(&values).flatten();
-            }
-            Some(page.styles_mut().push(CharacterStyle {
-                graphic_state,
-                font_key,
-                font_size,
-            }))
-        } else {
-            None
-        };
-        page.paragraphs_mut()[p_idx].set_style(base_id);
-
         let in_bibliography = matches!(
             page.paragraphs()[p_idx].origin(),
             ParagraphOrigin::DocumentText { raw_layout_label, .. }
@@ -1512,9 +1347,10 @@ fn run_styles(
         if !current.is_empty() {
             out.push(style_group(current, current_style.unwrap(), current_literal)?);
         }
-        page.paragraphs_mut()[p_idx].set_content(out);
+        let paragraph = &mut page.paragraphs_mut()[p_idx];
+        paragraph.set_style(paragraph_base_style(&out));
+        paragraph.set_content(out);
     }
-    let _ = is_same_graphic_state;
     Ok(())
 }
 
@@ -1555,7 +1391,6 @@ pub fn process(
     mut document: ParagraphFinderIrDocument,
     context: &mut StageContext<'_>,
 ) -> Result<StylesAndFormulasIrDocument, StageError> {
-    let mut graphic_states = std::mem::take(document.graphic_states_mut());
     let raw_pages = std::mem::take(document.pages_mut());
     let total = raw_pages.len() as u64;
     let mut sf_pages = Vec::with_capacity(raw_pages.len());
@@ -1705,12 +1540,11 @@ pub fn process(
             sf_forms,
         );
 
-        run_styles(&mut sf_page, &mut graphic_states, document.graphic_ops())?;
+        run_styles(&mut sf_page, document.graphic_states(), document.graphic_ops())?;
         sf_pages.push(sf_page);
         context.report_progress(1, Some(total))?;
     }
 
-    document.set_graphic_states(graphic_states);
     Ok(document.into_styles_and_formulas(sf_pages))
 }
 

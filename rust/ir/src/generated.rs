@@ -241,6 +241,7 @@ pub enum TranslationPath {
     LlmOnly,
     AuthorNames,
     PartialAuthorNames,
+    PartialPassage,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum IneligibleReason {

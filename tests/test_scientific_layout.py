@@ -206,3 +206,36 @@ class ScientificLayoutTest(unittest.TestCase):
             " ".join(text.split()),
             r"\[2\]\s*Y\. Author.*光纤.*no\. 21, p\. 3673, 2010\.",
         )
+
+    def test_inline_formula_does_not_reuse_overlapping_source_space_after_translation(self):
+        prefix = "Measured indices "
+        space_start = 25 + pymupdf.get_text_length(prefix, fontname="tiro", fontsize=10)
+        space_width = pymupdf.get_text_length(" ", fontname="tiro", fontsize=10)
+        base_width = pymupdf.get_text_length("x", fontname="tiro", fontsize=10)
+        overlap = -space_width + 0.01
+        for translated, gap, expected in [
+            ("实测折射率", overlap, 0),
+            ("实测折射率", 1.25, 1.25),
+            ("实测折射率，", overlap, overlap),
+        ]:
+            with self.subTest(translated=translated, gap=gap):
+                base_start = space_start + space_width + gap
+                inputs, text, glyphs = self.render(
+                    "plain text",
+                    [
+                        (25, 40, 10, prefix),
+                        (space_start, 40, 10, " "),
+                        (base_start, 40, 10, "x"),
+                        (base_start + base_width, 42.5, 7, "1"),
+                        (base_start + 13, 40, 10, "in plasma."),
+                    ],
+                    [(prefix, translated), ("in plasma.", "的数值。")],
+                )
+                self.assertNotIn("x1", " ".join(inputs))
+                self.assertEqual("".join(text.split()), translated + "x1的数值。")
+                by_text = {glyph["c"]: glyph for glyph in glyphs}
+                base = by_text["x"]["origin"]
+                subscript = by_text["1"]["origin"]
+                self.assertAlmostEqual(base[0] - by_text[translated[-1]]["bbox"][2], expected, delta=0.05)
+                self.assertAlmostEqual(subscript[0] - base[0], base_width, delta=0.05)
+                self.assertAlmostEqual(subscript[1] - base[1], 2.5, delta=0.05)

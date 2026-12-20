@@ -977,12 +977,7 @@ impl Parser {
             self.scope_font_cache.clear();
             self.fallback_fonts.clear();
             self.ocr_tracker = ocr_signals::PageOcrTracker::new(raw);
-            ir::known_wrong!(
-                id = "available_fonts",
-                stage = "Parser",
-                summary = "Parser::available_fonts is not cleared across pages, leaking prior pages' top-level fonts into subsequent pages' FormXobject.fonts",
-                stage2_note = "Scope available_fonts per page or track resource inheritance explicitly per scope",
-            );
+            self.available_fonts.clear();
             let fs = self.fonts(resources.as_ref())?;
             self.install_fonts(&fs, None, false)?;
             let mut active = HashSet::new();
@@ -1156,7 +1151,41 @@ impl Parser {
         id
     }
 
-    fn push_graphic_op(&mut self, s: &mut Snapshot, op: ir::GraphicOp) {
+    fn overrides_graphic_state(
+        &self,
+        resources: &Object,
+        previous: &ir::GraphicOp,
+        current: &ir::GraphicOp,
+    ) -> bool {
+        let (
+            ir::GraphicOp::ExtGState { name: previous_name, .. },
+            ir::GraphicOp::ExtGState { name: current_name, .. },
+        ) = (previous, current) else {
+            return false;
+        };
+        let state = |name: &str| {
+            let resource = ocr_signals::lookup_resource_entry(
+                &self.pdf, resources, &self.root_resources, b"ExtGState", name,
+            )?;
+            dict(&self.pdf, resource).ok()
+        };
+        let (Some(earlier), Some(later)) = (state(previous_name), state(current_name)) else {
+            return false;
+        };
+        earlier.iter().all(|(key, value)| {
+            let simple = |property: &Object| match (key.as_slice(), property) {
+                (b"Type", Object::Name(name)) => name == b"ExtGState",
+                (b"AIS" | b"OP" | b"op" | b"SA", Object::Boolean(_)) => true,
+                (b"CA" | b"ca" | b"OPM", Object::Integer(_) | Object::Real(_)) => true,
+                (b"BM", Object::Name(name)) => name == b"Normal",
+                (b"SMask", Object::Name(name)) => name == b"None",
+                _ => false,
+            };
+            simple(value) && later.get(key).is_ok_and(simple)
+        })
+    }
+
+    fn push_graphic_op(&mut self, s: &mut Snapshot, op: ir::GraphicOp, resources: &Object) {
         const PRUNE_WINDOW: usize = 256;
         if matches!(op, ir::GraphicOp::ExtGState { .. }) {
             s.has_ctm_aware = true;
@@ -1171,7 +1200,9 @@ impl Parser {
                     break;
                 };
                 let node = self.graphic_ops.get(id);
-                if ir::graphic_op_replace_key(&node.op).as_ref() == Some(&key) {
+                if ir::graphic_op_replace_key(&node.op).as_ref() == Some(&key)
+                    || self.overrides_graphic_state(resources, &node.op, &op)
+                {
                     if depth == 0 && node.op == op {
                         matched_exact_tail = true;
                     } else {
@@ -1582,7 +1613,7 @@ impl Parser {
                         _ => {}
                     }
                     let graphic_op = self.parse_graphic_op(op, &args, state.ctm)?;
-                    self.push_graphic_op(&mut snap, graphic_op);
+                    self.push_graphic_op(&mut snap, graphic_op, resources);
                 }
                 "m" | "l" | "c" | "v" | "y" | "re" => {
                     let Ok(v) = nums() else { continue };

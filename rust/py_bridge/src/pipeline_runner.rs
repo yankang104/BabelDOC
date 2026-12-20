@@ -142,7 +142,7 @@ impl PipelineSession {
 #[pymethods]
 impl PipelineSession {
     /// Count final physical paragraphs in source-page order, after typesetting.
-    fn translation_summary(&self) -> PyResult<(usize, usize, Vec<u32>)> {
+    fn translation_summary(&self) -> PyResult<(usize, usize, Vec<u32>, bool)> {
         use babeldoc_ir::{
             ParagraphTranslationOutcome as Translation, ParagraphTypesettingOutcome as Layout,
             PassthroughReason as Reason, SkipTranslationReason, TranslationPath,
@@ -152,6 +152,7 @@ impl PipelineSession {
         };
         let mut translated = 0;
         let mut unresolved = 0;
+        let mut has_partial_passage = false;
         let mut pages = Vec::new();
         for page in doc.pages() {
             let before = unresolved;
@@ -160,6 +161,10 @@ impl PipelineSession {
                     continue;
                 }
                 match paragraph.translation_outcome() {
+                    Translation::Translated { path: TranslationPath::PartialPassage, .. } => {
+                        has_partial_passage |= matches!(paragraph.typesetting_outcome(), Layout::Fitted { .. });
+                        unresolved += 1;
+                    }
                     Translation::Translated { path: TranslationPath::PartialAuthorNames, .. } => unresolved += 1,
                     Translation::Translated { path, .. } => match paragraph.typesetting_outcome() {
                         Layout::Fitted { .. } if *path == TranslationPath::AuthorNames => {}
@@ -180,7 +185,7 @@ impl PipelineSession {
                 pages.push(page.page_number().0 + 1);
             }
         }
-        Ok((translated, unresolved, pages))
+        Ok((translated, unresolved, pages, has_partial_passage))
     }
 
     #[getter]
@@ -1810,23 +1815,31 @@ mod coverage_tests {
             Layout::MissingStyleSkipped,
         ];
         let cases = layouts.map(|layout| (TranslationPath::Ordinary, layout));
-        assert_eq!(summary(cases), (1, 4, vec![5]));
+        assert_eq!(summary(cases), (1, 4, vec![5], false));
     }
 
     #[test]
-    fn failed_author_rows_count_once_even_when_layout_also_fails() {
+    fn partial_translations_count_once_even_when_layout_also_fails() {
         let fitted = Layout::Fitted { scale: 1.0, expanded_box: false };
         let failed = Layout::ExhaustedNoFit { fallback_scale: 0.5 };
         let cases = [
             (TranslationPath::AuthorNames, fitted.clone()),
             (TranslationPath::AuthorNames, failed.clone()),
+            (TranslationPath::PartialPassage, fitted.clone()),
+            (TranslationPath::PartialPassage, failed.clone()),
             (TranslationPath::PartialAuthorNames, fitted),
             (TranslationPath::PartialAuthorNames, failed),
         ];
-        assert_eq!(summary(cases), (0, 3, vec![5]));
+        assert_eq!(summary(cases), (0, 5, vec![5], true));
     }
 
-    fn summary(cases: impl IntoIterator<Item = (TranslationPath, Layout)>) -> (usize, usize, Vec<u32>) {
+    #[test]
+    fn a_partial_passage_restored_to_source_has_no_visible_translation() {
+        let failed = Layout::ExhaustedNoFit { fallback_scale: 0.5 };
+        assert_eq!(summary([(TranslationPath::PartialPassage, failed)]), (0, 1, vec![5], false));
+    }
+
+    fn summary(cases: impl IntoIterator<Item = (TranslationPath, Layout)>) -> (usize, usize, Vec<u32>, bool) {
         let paragraphs = cases.into_iter().enumerate().map(|(index, (path, layout))| {
             WriterParagraph::new(
                 vec![], ParagraphId(index as u32),

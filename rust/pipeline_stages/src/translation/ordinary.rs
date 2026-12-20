@@ -68,10 +68,42 @@ pub struct RichInput {
     pub source_text: String,
 }
 
+impl RichInput {
+    pub fn matches_source(&self, text: &str) -> bool {
+        text.replace(' ', "") == self.source_text.replace(' ', "")
+    }
+
+    pub fn content_after_opening<'text>(&self, tail: &'text str) -> Option<&'text str> {
+        let literal_closings = self.source_text.matches(&self.right).count();
+        let (closing, _) = tail.match_indices(&self.right).nth(literal_closings)?;
+        let content = &tail[..closing];
+        if !self.source_text.trim().is_empty() && content.trim().is_empty() {
+            return None;
+        }
+        Some(content)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPlaceholder {
     Formula(FormulaInput),
     Rich(RichInput),
+}
+
+impl InputPlaceholder {
+    pub fn opening(&self) -> &str {
+        match self {
+            Self::Formula(formula) => &formula.token,
+            Self::Rich(style) => &style.left,
+        }
+    }
+
+    pub fn marker_id(&self) -> i64 {
+        match self {
+            Self::Formula(formula) => formula.id,
+            Self::Rich(style) => style.id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,8 +152,7 @@ pub fn rich_placeholder<R: PlaceholderRegex>(
 ) -> Result<RichInput, R::Error> {
     loop {
         let (left, right, left_pattern, right_pattern) = make(id)?;
-        let combined = format!("{left_pattern}|{right_pattern}");
-        let compiled = regex.compile(&combined, true)?;
+        let compiled = regex.compile(&left_pattern, true)?;
         if regex.find_all(compiled, paragraph)?.is_empty() {
             return Ok(RichInput {
                 id,
@@ -235,13 +266,30 @@ fn count_words(prose: &str) -> [usize; 21] {
     counts
 }
 
-fn quantity_pattern() -> &'static regex::Regex {
+pub(crate) fn quantity_pattern() -> &'static regex::Regex {
     static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let unit = measurement_unit_pattern();
         let number = r"[+−-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:\s*[×x]\s*10\s*\^?\s*[+−-]?\d+)?";
         regex::Regex::new(&format!(r"{number}(?:\s*(?P<unit>{unit}))?")).expect("measurement pattern is valid")
     });
     &QUANTITY
+}
+
+pub fn measurement_offset(text: &str, normalized: &str) -> Option<usize> {
+    static PROTECTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").unwrap()
+    });
+    let mut start = 0;
+    let protected = PROTECTED.find_iter(text).map(|marker| marker.range());
+    for excluded in protected.chain([text.len()..text.len()]) {
+        if let Some(quantity) = quantity_pattern().find_iter(&text[start..excluded.start])
+            .find(|quantity| normalize_measurement(quantity.as_str()) == normalized)
+        {
+            return Some(start + quantity.start());
+        }
+        start = excluded.end;
+    }
+    None
 }
 
 pub fn measurement_placeholder(
@@ -325,6 +373,10 @@ impl std::fmt::Display for MeasurementDifference {
 }
 
 impl TranslateInput {
+    pub fn has_measurements(&self) -> bool {
+        measurements(self).next().is_some()
+    }
+
     pub fn unmarked_text(&self, text: &str) -> String {
         self.remove_markers(text, |_| " ")
     }
@@ -378,9 +430,6 @@ impl TranslateInput {
 }
 
 fn resolve_measurements(input: &TranslateInput, output: &str) -> Result<Option<std::ops::Range<usize>>, MeasurementDifference> {
-    if measurements(input).next().is_none() {
-        return Ok(None);
-    }
     // parse_output binds each marker to its immutable source glyphs. Compare
     // only literal numbers outside those markers on both sides. Re-parsing
     // their contents as prose miscounts Fig. 7., [12] and stacked indices.
@@ -456,6 +505,7 @@ pub enum OutputError {
     InvalidStyle,
     DuplicateMarker,
     UnknownMarker,
+    InvalidBreak,
     MeasurementMismatch,
     InvalidReference,
     Unassigned,
@@ -471,6 +521,7 @@ impl OutputError {
             Self::InvalidStyle => "invalid_style",
             Self::DuplicateMarker => "duplicate_marker",
             Self::UnknownMarker => "unknown_marker",
+            Self::InvalidBreak => "invalid_passage_break",
             Self::MeasurementMismatch => "measurement_mismatch",
             Self::InvalidReference => "invalid_reference",
             Self::Unassigned => "unassigned_id",
@@ -483,18 +534,17 @@ impl OutputError {
 // A styled separator is a real source object (sometimes even linked). Restore
 // it at its original boundary, never discard the style or guess a prose offset.
 fn after_marker(text: &str, marker: &InputPlaceholder) -> Option<usize> {
-    let (left, right) = match marker {
-        InputPlaceholder::Formula(f) => (f.token.as_str(), None),
-        InputPlaceholder::Rich(r) => (r.left.as_str(), Some(r.right.as_str())),
-    };
+    let left = marker.opening();
     let (prefix, tail) = text.split_once(left)?;
     if tail.contains(left) {
         return None;
     }
     let end = prefix.len() + left.len();
-    Some(match right {
-        None => end,
-        Some(close) => end + tail.find(close)? + close.len(),
+    Some(match marker {
+        InputPlaceholder::Formula(_) => end,
+        InputPlaceholder::Rich(style) => {
+            end + style.content_after_opening(tail)?.len() + style.right.len()
+        }
     })
 }
 
@@ -599,70 +649,121 @@ pub fn try_parse_output_detailed<'a>(
     input: &TranslateInput,
     output: &'a str,
 ) -> Result<(Cow<'a, str>, Vec<ParsedPart>), (OutputError, Option<MeasurementDifference>)> {
-    if output.trim().is_empty() {
-        return Err((OutputError::Empty, None));
-    }
-    let mut output = restore_output_markers(input, output);
-    let resolution = resolve_measurements(input, &output);
-    if let Ok(Some(range)) = &resolution {
-        output.to_mut().replace_range(range.clone(), "");
-    }
-    let parts = parse_parts(input, &output).map_err(|issue| (issue, None))?;
-    resolution.map_err(|difference| (OutputError::MeasurementMismatch, Some(difference)))?;
+    let (output, markers) = checked_output(input, output, input.has_measurements()).map_err(|failure| match failure {
+        OutputFailure::Reply(issue) | OutputFailure::Marker { issue, .. } => (issue, None),
+        OutputFailure::Measurement(difference) => (OutputError::MeasurementMismatch, Some(difference)),
+    })?;
+    let parts = parse_parts(input, &output, markers);
     Ok((output, parts))
 }
 
-fn parse_parts(input: &TranslateInput, output: &str) -> Result<Vec<ParsedPart>, OutputError> {
+pub type MarkerRanges = Vec<(std::ops::Range<usize>, usize)>;
+
+#[derive(Debug)]
+pub enum OutputFailure {
+    Reply(OutputError),
+    Marker { issue: OutputError, index: usize },
+    Measurement(MeasurementDifference),
+}
+
+pub fn checked_output<'a>(
+    input: &TranslateInput,
+    output: &'a str,
+    check_measurements: bool,
+) -> Result<(Cow<'a, str>, MarkerRanges), OutputFailure> {
+    if output.trim().is_empty() {
+        return Err(OutputFailure::Reply(OutputError::Empty));
+    }
+    let mut output = restore_output_markers(input, output);
+    let resolution = if check_measurements { resolve_measurements(input, &output) } else { Ok(None) };
+    if let Ok(Some(range)) = &resolution {
+        output.to_mut().replace_range(range.clone(), "");
+    }
+    let markers = marker_ranges(input, &output)?;
+    resolution.map_err(OutputFailure::Measurement)?;
+    Ok((output, markers))
+}
+
+fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, OutputFailure> {
     let mut markers = Vec::with_capacity(input.placeholders.len());
-    let mut token_offsets = std::collections::HashMap::<&str, usize>::new();
-    let mut closings = std::collections::HashMap::<&str, usize>::new();
-    for placeholder in &input.placeholders {
+    let mut token_offsets = std::collections::HashMap::<&str, (usize, usize)>::new();
+    let mut closings = std::collections::HashSet::<&str>::new();
+    for (index, placeholder) in input.placeholders.iter().enumerate() {
         let (token, missing) = match placeholder {
             InputPlaceholder::Formula(f) => (&f.token, OutputError::MissingFormula),
             InputPlaceholder::Rich(r) => {
-                *closings.entry(&r.right).or_default() += 1;
+                closings.insert(&r.right);
                 (&r.left, OutputError::InvalidStyle)
             }
         };
-        let from = token_offsets.entry(token).or_default();
-        let start = *from + output[*from..].find(token).ok_or(missing)?;
+        let (from, _) = token_offsets.entry(token).or_insert((0, index));
+        let start = *from + output[*from..].find(token)
+            .ok_or(OutputFailure::Marker { issue: missing, index })?;
         *from = start + token.len();
-        markers.push((start, token.len(), placeholder));
+        markers.push((start..*from, index));
     }
-    if token_offsets.iter().any(|(token, end)| output[*end..].contains(*token)) {
-        return Err(OutputError::DuplicateMarker);
+    if let Some(index) = token_offsets.iter().filter_map(|(token, &(end, index))| {
+        output[end..].contains(*token).then_some(index)
+    }).min() {
+        return Err(OutputFailure::Marker { issue: OutputError::DuplicateMarker, index });
     }
     static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}").unwrap()
+        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)").unwrap()
     });
-    if MARKER.find_iter(output).any(|marker| {
-        !token_offsets.contains_key(marker.as_str()) && !input.text.contains(marker.as_str())
+    for matched in MARKER.captures_iter(output) {
+        let token = &matched[0];
+        if token_offsets.contains_key(token) || closings.contains(token) {
+            continue;
+        }
+        if output.matches(token).count() > input.text.matches(token).count() {
+            let issue = if matched.name("boundary").is_some() {
+                OutputError::InvalidBreak
+            } else {
+                OutputError::UnknownMarker
+            };
+            return Err(OutputFailure::Reply(issue));
+        }
+    }
+    markers.sort_unstable_by_key(|(range, _)| range.start);
+    let mut cursor = 0;
+    for (range, index) in &mut markers {
+        if range.start < cursor {
+            return Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index });
+        }
+        if let InputPlaceholder::Rich(style) = &input.placeholders[*index] {
+            let content = style.content_after_opening(&output[range.end..])
+                .ok_or(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index })?;
+            range.end += content.len() + style.right.len();
+        }
+        cursor = range.end;
+    }
+    if closings.iter().any(|token| {
+        output.matches(*token).count() != input.text.matches(*token).count()
     }) {
-        return Err(OutputError::UnknownMarker);
+        return Err(OutputFailure::Reply(OutputError::InvalidStyle));
     }
-    if closings.iter().any(|(token, count)| output.matches(*token).count() != *count) {
-        return Err(OutputError::InvalidStyle);
-    }
-    markers.sort_unstable_by_key(|&(start, _, _)| start);
+    Ok(markers)
+}
+
+fn parse_parts(input: &TranslateInput, output: &str, markers: MarkerRanges) -> Vec<ParsedPart> {
     let mut parts = Vec::new();
     let mut cursor = 0;
-    for (start, len, placeholder) in markers {
-        let preceding = output.get(cursor..start).ok_or(OutputError::InvalidStyle)?;
+    for (range, index) in markers {
+        let preceding = &output[cursor..range.start];
         if !preceding.is_empty() {
             parts.push(ParsedPart::Text(preceding.to_owned()));
         }
-        cursor = start + len;
-        parts.push(match placeholder {
-            InputPlaceholder::Formula(f) => ParsedPart::Formula {
-                composition_index: f.composition_index,
+        cursor = range.end;
+        parts.push(match &input.placeholders[index] {
+            InputPlaceholder::Formula(formula) => ParsedPart::Formula {
+                composition_index: formula.composition_index,
             },
-            InputPlaceholder::Rich(r) => {
-                let (text, _) = output[cursor..].split_once(&r.right).ok_or(OutputError::InvalidStyle)?;
-                cursor += text.len() + r.right.len();
+            InputPlaceholder::Rich(style) => {
+                let text = &output[range.start + style.left.len()..range.end - style.right.len()];
                 ParsedPart::Rich {
-                    composition_index: r.composition_index,
+                    composition_index: style.composition_index,
                     text: text.to_owned(),
-                    matches_source: text.replace(' ', "") == r.source_text.replace(' ', ""),
+                    matches_source: style.matches_source(text),
                 }
             }
         });
@@ -670,7 +771,7 @@ fn parse_parts(input: &TranslateInput, output: &str) -> Result<Vec<ParsedPart>, 
     if cursor < output.len() {
         parts.push(ParsedPart::Text(output[cursor..].to_owned()));
     }
-    Ok(parts)
+    parts
 }
 
 /// Render the exact glossary table format used by ILTranslator.
@@ -1572,4 +1673,146 @@ pub fn skip_translation_to_typesetting(
         })
         .collect();
     doc.into_typesetting(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styled_input(source: &str) -> TranslateInput {
+        TranslateInput {
+            text: format!("<style id='7'>{source}</style>"),
+            placeholders: vec![InputPlaceholder::Rich(RichInput {
+                id: 7,
+                composition_index: 0,
+                left: "<style id='7'>".into(),
+                right: "</style>".into(),
+                left_pattern: String::new(),
+                right_pattern: String::new(),
+                source_text: source.into(),
+            })],
+            original_tokens: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn identify_the_damaged_source_marker_even_after_reordering() {
+        let mut input = styled_input("Result");
+        let value = measurement_placeholder("", 43, 1, "3 nm").unwrap();
+        input.text.push_str(&value.token);
+        input.placeholders.push(InputPlaceholder::Formula(value));
+        for (reply, expected, position) in [
+            ("<style id='7'>结果</style>", OutputError::MissingFormula, 1),
+            ("{43:3 nm}<style id='7'>结果</style>{43:3 nm}", OutputError::DuplicateMarker, 1),
+            ("{43:3 nm}<style id='7'>结果", OutputError::InvalidStyle, 0),
+            ("{43:3 nm}<style id='7'> </style>", OutputError::InvalidStyle, 0),
+        ] {
+            let failure = checked_output(&input, reply, true).unwrap_err();
+            assert!(matches!(failure, OutputFailure::Marker { issue, index } if (issue, index) == (expected, position)));
+        }
+    }
+
+    #[test]
+    fn shared_extra_closing_has_no_unique_source_marker() {
+        let input = styled_input("Result");
+        let reply = "<style id='7'>结果</style></style>";
+        assert!(matches!(checked_output(&input, reply, false),
+            Err(OutputFailure::Reply(OutputError::InvalidStyle))));
+    }
+
+    #[test]
+    fn reject_invented_styles_and_keep_literal_source_tags() {
+        let mut input = prepare_translated_text(&["Result".into()], Vec::new(), Vec::new());
+        for reply in [
+            "结果为<style id='999'>正常</style>。",
+            "结果为<STYLE id=\"42\">正常</STYLE>。",
+            "结果为<b12>正常</b12>。",
+            "结果为正常</style>。",
+            "结果为<ref-0/>正常。",
+            "结果为<ref-part-3>正常</ref-part-3>。",
+        ] {
+            assert_eq!(try_parse_output(&input, reply), Err(OutputError::UnknownMarker));
+        }
+        for reply in ["结果为<page-break-2/>正常。", "结果为<column-break/>正常。"] {
+            assert_eq!(try_parse_output(&input, reply), Err(OutputError::InvalidBreak));
+        }
+        input.text = "The literal tags are <ref-0/> and <page-break/>.".into();
+        assert!(try_parse_output(&input, "字面标签是 <ref-0/> 和 <page-break/>。").is_ok());
+        input.text = "Enter <style id='999'>value</style>".into();
+        let reply = "输入 <style id='999'>value</style>";
+        assert_eq!(parse_output(&input, reply), Some(vec![ParsedPart::Text(reply.into())]));
+        let mut styled = styled_input("Example");
+        styled.text.push_str(&input.text);
+        let reply = format!("<style id='7'>示例</style>{reply}");
+        assert!(try_parse_output(&styled, &reply).is_ok());
+        let nested = styled_input("Use <style id='42'>text</style> here");
+        let reply = "<style id='7'>在这里使用 <style id='42'>text</style> 标签</style>";
+        assert_eq!(
+            parse_output(&nested, reply),
+            Some(vec![ParsedPart::Rich {
+                composition_index: 0,
+                text: "在这里使用 <style id='42'>text</style> 标签".into(),
+                matches_source: false,
+            }]),
+        );
+    }
+
+    #[test]
+    fn choose_a_fresh_opening_id_when_the_closing_tag_is_shared() {
+        struct LiteralTags(String);
+
+        impl PlaceholderRegex for LiteralTags {
+            type Error = ();
+
+            fn compile(&mut self, pattern: &str, _: bool) -> Result<u64, Self::Error> {
+                self.0 = pattern.into();
+                Ok(0)
+            }
+
+            fn find_all(&mut self, _: u64, text: &str) -> Result<Vec<RegexMatch>, Self::Error> {
+                Ok(regex::Regex::new(&self.0).unwrap().find_iter(text).map(|found| RegexMatch {
+                    full: found.as_str().into(),
+                    start: found.start(),
+                    end: found.end(),
+                    groups: Vec::new(),
+                }).collect())
+            }
+        }
+
+        let marker = rich_placeholder(
+            &mut LiteralTags(String::new()),
+            "Example <style id='7'>text</style>",
+            7,
+            0,
+            |id| {
+                assert!(id <= 8);
+                let left = format!("<style id='{id}'>");
+                Ok((left.clone(), "</style>".into(), left, "</style>".into()))
+            },
+            "Example".into(),
+        ).unwrap();
+        assert_eq!(marker.id, 8);
+    }
+
+    #[test]
+    fn reject_emptied_styled_text_but_allow_styled_separators() {
+        for gap in ["", " ", "\u{3000}"] {
+            let reply = format!("<style id='7'>{gap}</style>关键词");
+            assert_eq!(try_parse_output(&styled_input("Keywords"), &reply), Err(OutputError::InvalidStyle));
+            assert!(try_parse_output(&styled_input(" "), &reply).is_ok());
+        }
+    }
+
+    #[test]
+    fn locate_literal_quantities_at_their_original_byte_offsets() {
+        let prefix = "首次{125:89.63%}，再次{1000001:900 nm}，差值为";
+        for quantity in ["89.63％", "89.63 %", "８９.６３\u{202f}％"] {
+            let text = format!("{prefix}{quantity}。");
+            assert_eq!(measurement_offset(&text, "89.63%"), Some(prefix.len()));
+        }
+        assert_eq!(measurement_offset(prefix, "89.63%"), None);
+        assert_eq!(measurement_offset(prefix, "125"), None);
+        assert_eq!(measurement_offset("文献[12]和<style id='12'>120</style>", "12"), None);
+        assert_eq!(measurement_offset("温度−２ °C", "-2°C"), Some("温度".len()));
+    }
 }

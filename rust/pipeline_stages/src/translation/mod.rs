@@ -3,6 +3,8 @@ pub mod cross_references;
 pub mod glossary;
 pub mod llm_only;
 pub mod ordinary;
+pub mod pagination;
+pub mod passage;
 pub mod paragraph_helpers;
 pub mod python_semantics;
 pub mod reference;

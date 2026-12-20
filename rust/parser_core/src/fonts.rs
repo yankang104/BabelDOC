@@ -366,6 +366,13 @@ pub struct FontStyleFlags {
     pub has_opentype: bool,
 }
 
+impl FontStyleFlags {
+    fn apply_named_emphasis(&mut self, name: &str) {
+        self.bold |= name.contains("Semibold") || name.contains("Bold");
+        self.italic |= name.contains("Italic") || name.contains("Oblique");
+    }
+}
+
 // CharacterMap's custom stream decoder tries range widths longest first and
 // falls back to the ordinary CMap unless every decoded CID is strictly positive.
 // Keep numeric ranges instead of propagating every possible source code.
@@ -931,8 +938,7 @@ impl FontBackend {
             .as_ref()
             .is_none_or(|bytes| bytes.is_empty())
         {
-            // PyMuPDF Font(fontbuffer=b"") follows JM_get_font's Noto fallback.
-            out.style = Some(FontStyleFlags {
+            let mut style = FontStyleFlags {
                 mono: false,
                 monospace: false,
                 serif: true,
@@ -941,7 +947,9 @@ impl FontBackend {
                 embed: true,
                 never_embed: false,
                 has_opentype: false,
-            });
+            };
+            style.apply_named_emphasis(&out.font_name);
+            out.style = Some(style);
             out.monospace = Some(false);
         }
         if subtype == "Type3" {
@@ -2105,12 +2113,7 @@ fn freetype_details(
             }
         }
     }
-    if !flags.bold {
-        flags.bold = chosen_name.contains("Semibold") || chosen_name.contains("Bold");
-    }
-    if !flags.italic {
-        flags.italic = chosen_name.contains("Italic") || chosen_name.contains("Oblique");
-    }
+    flags.apply_named_emphasis(&chosen_name);
     // MuPDF uses these trust limits before retaining FreeType ascent/descent.
     let asc = ascender / units;
     let desc = descender / units;
