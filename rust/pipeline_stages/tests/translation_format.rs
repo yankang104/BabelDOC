@@ -542,6 +542,28 @@ fn only_complete_measurements_get_inline_values() {
 }
 
 #[test]
+fn formulas_move_with_their_clauses_and_keep_the_original_pdf_object() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, inline_placeholder};
+    let positive = inline_placeholder("{17:U}", 17, 3, "x > 0", "x > 0");
+    assert_eq!(positive.token, "{18:x > 0}");
+    let threshold = inline_placeholder("", 19, 6, "∆neff,min ≤ 10−3", "∆n_(eff,min) ≤ 10^(−3)");
+    let input = TranslateInput {
+        text: format!("{} and {}", positive.token, threshold.token),
+        placeholders: vec![InputPlaceholder::Formula(positive), InputPlaceholder::Formula(threshold)],
+        original_tokens: vec![],
+    };
+    let reply = "{19:∆n_(eff,min) ≤ 10^(−3)} 且 {18:x > 0}";
+    let parts = parse_output(&input, reply).unwrap();
+    assert_eq!(parts[0], ParsedPart::Formula { composition_index: 6 });
+    assert_eq!(parts[2], ParsedPart::Formula { composition_index: 3 });
+    for wrong in [reply.replace('≤', "≥"), reply.replace('−', ""), reply.replace("19:", "18:"),
+                  reply.replace("{18:x > 0}", ""), format!("{reply}{{18:x > 0}}"), format!("{reply}{{20:U}}")]
+    {
+        assert!(parse_output(&input, &wrong).is_none(), "{wrong}");
+    }
+}
+
+#[test]
 fn identical_values_bind_distinct_pdf_objects_and_reject_changed_markers() {
     use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder};
     let input = TranslateInput {
@@ -560,6 +582,71 @@ fn identical_values_bind_distinct_pdf_objects_and_reject_changed_markers() {
     let literal = TranslateInput { text: "Enter {7:4}".into(), placeholders: vec![], original_tokens: vec![] };
     assert!(parse_output(&literal, "输入 {7:4}").is_some());
     assert!(parse_output(&literal, "输入 {7:4} {8:4}").is_none());
+}
+
+#[test]
+fn repeated_inline_values_are_rejected_on_either_side_of_the_marker() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, inline_placeholder, try_parse_output};
+    for (source, value) in [("U", "U"), ("x < y", "x < y"), ("λi", "λ_(i)"), ("µm", "µm")] {
+        let formula = inline_placeholder("", 2, 0, source, value);
+        let input = TranslateInput {
+            text: format!("Use {}.", formula.token),
+            placeholders: vec![InputPlaceholder::Formula(formula)],
+            original_tokens: vec![],
+        };
+        let marker = input.placeholders[0].opening();
+        for copied in [
+            format!("使用{marker}{value}测量。"),
+            format!("使用{value}{marker}测量。"),
+            format!("Apply {marker} {value}."),
+            format!("Apply {value} {marker}."),
+        ] {
+            assert_eq!(try_parse_output(&input, &copied).unwrap_err().code(), "duplicate_inline_value", "{copied}");
+        }
+        assert!(parse_output(&input, &format!("使用{marker}测量。")).is_some());
+    }
+}
+
+#[test]
+fn inline_values_can_move_next_to_original_literals_words_or_units() {
+    use babeldoc_pipeline_stages::translation::ordinary::{
+        InputPlaceholder, OutputFailure, checked_output, inline_placeholder, try_parse_output,
+    };
+    let mut input = TranslateInput {
+        text: "Use {9:U} and {10:m} then {11:U}.".into(),
+        placeholders: [(9, "U"), (10, "m"), (11, "U")].into_iter().enumerate().map(|(index, (id, value))| {
+            InputPlaceholder::Formula(inline_placeholder("", id, index, value, value))
+        }).collect(),
+        original_tokens: vec![],
+    };
+    for reply in [
+        "{11:U}{9:U} and {10:m}",
+        "GPU{9:U} with {11:U} Units and {10:m} m/s.",
+        "{11:U} U0 with {10:m} mm and {9:U} U_test.",
+    ] {
+        assert_eq!(try_parse_output(&input, reply).unwrap().0, reply);
+    }
+    let repeated = "{11:U}U与{9:U}以及{10:m}";
+    let failure = checked_output(&input, repeated, false).unwrap_err();
+    assert!(matches!(failure, OutputFailure::Marker { issue, index: 2 } if issue.code() == "duplicate_inline_value"));
+    input.text.push_str(" See U.");
+    let reordered = "先用{11:U}，后用{10:m}，再用{9:U} U。";
+    assert_eq!(try_parse_output(&input, reordered).unwrap().0, reordered);
+    assert!(parse_output(&input, "{9:U}U与{11:U}U以及{10:m}").is_none());
+}
+
+#[test]
+fn a_single_exact_quantity_echo_is_still_repaired_next_to_an_inline_marker() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, inline_placeholder, try_parse_output};
+    let input = TranslateInput {
+        text: "Spacing: {7:3 nm}.".into(),
+        placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "3 nm", "3 nm"))],
+        original_tokens: vec![],
+    };
+    let expected = try_parse_output(&input, "间距为{7:3 nm}。").unwrap();
+    for reply in ["间距为{7:3 nm} 3 nm。", "间距为3 nm{7:3 nm}。"] {
+        assert_eq!(try_parse_output(&input, reply).unwrap(), expected);
+    }
 }
 
 #[test]

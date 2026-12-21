@@ -43,7 +43,7 @@ pub struct PlaceholderPatterns {
     pub formula: String,
     pub rich_left: String,
     pub rich_right: String,
-    pub inline_measurements: bool,
+    pub inline_values: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,7 +294,7 @@ pub fn measurement_offset(text: &str, normalized: &str) -> Option<usize> {
 
 pub fn measurement_placeholder(
     paragraph: &str,
-    mut id: i64,
+    id: i64,
     composition_index: usize,
     source_chars: &str,
 ) -> Option<FormulaInput> {
@@ -302,12 +302,21 @@ pub fn measurement_placeholder(
     if value.contains(['\r', '\n']) || quantity_pattern().find(value)?.as_str() != value {
         return None;
     }
-    let mut token = format!("{{{id}:{value}}}");
-    while paragraph.contains(&token) {
+    Some(inline_placeholder(paragraph, id, composition_index, source_chars, value))
+}
+
+pub fn inline_placeholder(
+    paragraph: &str,
+    mut id: i64,
+    composition_index: usize,
+    source_chars: &str,
+    value: &str,
+) -> FormulaInput {
+    while paragraph.contains(&format!("{{{id}:")) {
         id += 1;
-        token = format!("{{{id}:{value}}}");
     }
-    Some(FormulaInput {
+    let token = format!("{{{id}:{value}}}");
+    FormulaInput {
         id,
         composition_index,
         pattern: regex::escape(&token),
@@ -315,7 +324,7 @@ pub fn measurement_placeholder(
         source_chars: source_chars.to_owned(),
         hint_source: false,
         is_list_marker: false,
-    })
+    }
 }
 
 pub(crate) fn starts_with_measurement(text: &str) -> bool {
@@ -504,6 +513,7 @@ pub enum OutputError {
     MissingFormula,
     InvalidStyle,
     DuplicateMarker,
+    DuplicateInlineValue,
     UnknownMarker,
     InvalidBreak,
     MeasurementMismatch,
@@ -520,6 +530,7 @@ impl OutputError {
             Self::MissingFormula => "missing_formula",
             Self::InvalidStyle => "invalid_style",
             Self::DuplicateMarker => "duplicate_marker",
+            Self::DuplicateInlineValue => "duplicate_inline_value",
             Self::UnknownMarker => "unknown_marker",
             Self::InvalidBreak => "invalid_passage_break",
             Self::MeasurementMismatch => "measurement_mismatch",
@@ -681,7 +692,34 @@ pub fn checked_output<'a>(
     }
     let markers = marker_ranges(input, &output)?;
     resolution.map_err(OutputFailure::Measurement)?;
+    for (range, index) in &markers {
+        let InputPlaceholder::Formula(formula) = &input.placeholders[*index] else { continue };
+        if let Some((_, marked)) = formula.token.split_once(':')
+            && let Some(value) = marked.strip_suffix('}')
+            && repeated_inline_value(&input.text, &output, range, value)
+        {
+            return Err(OutputFailure::Marker { issue: OutputError::DuplicateInlineValue, index: *index });
+        }
+    }
     Ok((output, markers))
+}
+
+fn repeated_inline_value(source: &str, output: &str, marker: &std::ops::Range<usize>, value: &str) -> bool {
+    static CONTINUATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Latin}\p{Greek}\p{Cyrillic}\p{N}\p{M}_/∕·^′″⁺⁻]").unwrap()
+    });
+    let joins_word = |glyph: char| CONTINUATION.is_match(glyph.encode_utf8(&mut [0; 4]));
+    let before = output[..marker.start].trim_end().strip_suffix(value);
+    let after = output[marker.end..].trim_start().strip_prefix(value);
+    if !before.is_some_and(|text| !text.ends_with(joins_word))
+        && !after.is_some_and(|text| !text.starts_with(joins_word))
+    {
+        return false;
+    }
+    let occurrences = |text: &str| text.match_indices(value).filter(|(start, _)| {
+        !text[..*start].ends_with(joins_word) && !text[start + value.len()..].starts_with(joins_word)
+    }).count();
+    value.chars().any(char::is_alphabetic) && occurrences(output) > occurrences(source)
 }
 
 fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, OutputFailure> {
@@ -710,12 +748,20 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
     static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)").unwrap()
     });
+    let mut literal_counts = std::collections::HashMap::<&str, usize>::new();
+    for token in MARKER.find_iter(&input.text).map(|matched| matched.as_str()) {
+        if !token_offsets.contains_key(token) && !closings.contains(token) {
+            *literal_counts.entry(token).or_default() += 1;
+        }
+    }
     for matched in MARKER.captures_iter(output) {
         let token = &matched[0];
         if token_offsets.contains_key(token) || closings.contains(token) {
             continue;
         }
-        if output.matches(token).count() > input.text.matches(token).count() {
+        if let Some(count) = literal_counts.get_mut(token).filter(|count| **count > 0) {
+            *count -= 1;
+        } else {
             let issue = if matched.name("boundary").is_some() {
                 OutputError::InvalidBreak
             } else {
@@ -724,13 +770,21 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
             return Err(OutputFailure::Reply(issue));
         }
     }
+    if literal_counts.iter().any(|(token, count)| token.starts_with('{') && *count > 0) {
+        return Err(OutputFailure::Reply(OutputError::UnknownMarker));
+    }
     markers.sort_unstable_by_key(|(range, _)| range.start);
     let mut cursor = 0;
+    let mut previous_style = None;
     for (range, index) in &mut markers {
         if range.start < cursor {
             return Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index });
         }
         if let InputPlaceholder::Rich(style) = &input.placeholders[*index] {
+            if previous_style.is_some_and(|previous| previous > *index) {
+                return Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index });
+            }
+            previous_style = Some(*index);
             let content = style.content_after_opening(&output[range.end..])
                 .ok_or(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index })?;
             range.end += content.len() + style.right.len();
@@ -856,7 +910,7 @@ pub fn context_block(
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 pub(super) fn translation_rules(text: &str) -> Cow<'static, str> {
-    const MARKERS: &str = "Translate every clause. Copy each placeholder exactly once with its clause. Keep {id:original value} intact. Do not repeat the value outside the braces.";
+    const MARKERS: &str = "Translate every clause. Read each {id:original value} as a formula, variable or quantity. Use its meaning, including signs, subscripts _(...) and superscripts ^(...). Copy each placeholder exactly once with its clause, even when reordering clauses. Keep {id:original value} intact. Do not repeat the value outside the braces.";
     if super::glossary::abbreviations(text).next().is_some() {
         return format!("{MARKERS} Keep each parenthesized abbreviation unchanged immediately after its translated full name, even when reordering clauses. If glossary entries overlap, use only the longest matching source term at each occurrence.").into();
     }
@@ -1710,6 +1764,45 @@ mod tests {
             let failure = checked_output(&input, reply, true).unwrap_err();
             assert!(matches!(failure, OutputFailure::Marker { issue, index } if (issue, index) == (expected, position)));
         }
+    }
+
+    #[test]
+    fn preserve_literal_marker_counts_without_creating_pdf_objects() {
+        let input = TranslateInput {
+            text: "The labels are {7:4}, {7:4} and {v3}.".into(),
+            placeholders: Vec::new(),
+            original_tokens: Vec::new(),
+        };
+        let reply = "标签为 {v3}、{7:4} 和 {7:4}。";
+        assert_eq!(parse_output(&input, reply), Some(vec![ParsedPart::Text(reply.into())]));
+        for changed in ["标签为 {7:4}、{7:4}。", "标签为 {v3} 和 {7:4}。", "标签为 {v3}、{v3} 和 {7:4}、{7:4}。"] {
+            assert_eq!(try_parse_output(&input, changed), Err(OutputError::UnknownMarker), "{changed}");
+        }
+    }
+
+    #[test]
+    fn keep_style_order_when_equal_variables_change_places() {
+        let mut input = styled_input("Increase");
+        input.text.push_str(" {8:U} and <style id='9'>record the result</style> when {10:U} changes.");
+        input.placeholders.extend([
+            InputPlaceholder::Formula(inline_placeholder("", 8, 1, "U", "U")),
+            InputPlaceholder::Rich(RichInput {
+                id: 9,
+                composition_index: 2,
+                left: "<style id='9'>".into(),
+                right: "</style>".into(),
+                left_pattern: String::new(),
+                right_pattern: String::new(),
+                source_text: "record the result".into(),
+            }),
+            InputPlaceholder::Formula(inline_placeholder("", 10, 3, "U", "U")),
+        ]);
+        let reply = "当{10:U}变化时，<style id='7'>增大</style>{8:U}并<style id='9'>记录结果</style>。";
+        let (_, markers) = checked_output(&input, reply, false).unwrap();
+        assert_eq!(markers.into_iter().map(|(_, index)| index).collect::<Vec<_>>(), [3, 0, 1, 2]);
+        let reordered = "当{10:U}变化时，<style id='9'>记录结果</style>并<style id='7'>增大</style>{8:U}。";
+        assert!(matches!(checked_output(&input, reordered, false),
+            Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: 0 })));
     }
 
     #[test]

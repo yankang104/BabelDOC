@@ -518,7 +518,7 @@ pub fn process(
         formula,
         rich_left: left,
         rich_right: right,
-        inline_measurements: true,
+        inline_values: true,
     };
     let supports_llm = translator
         .call_method0("probe_il_translator")?

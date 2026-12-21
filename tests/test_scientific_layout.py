@@ -15,7 +15,7 @@ from test_translation_layout import translate
 
 
 class ScientificLayoutTest(unittest.TestCase):
-    def render(self, label, spans, replacements=()):
+    def render(self, label, spans, replacements=(), *, regions=((12, 14, 370, 78),), math_font=False, fraction_bars=()):
         class Layout:
             def handle_document(self, pages, *_):
                 for page in pages:
@@ -25,10 +25,11 @@ class ScientificLayoutTest(unittest.TestCase):
                             {0: label},
                             boxes=[
                                 YoloBox(
-                                    xyxy=np.array([12.0, 14.0, 370.0, 78.0]),
+                                    xyxy=np.array(region, dtype=float),
                                     conf=np.float64(1),
                                     cls=0,
                                 )
+                                for region in regions
                             ],
                         ),
                     )
@@ -53,8 +54,12 @@ class ScientificLayoutTest(unittest.TestCase):
             source = Path(directory) / "paper.pdf"
             with pymupdf.open() as pdf:
                 page = pdf.new_page(width=390, height=100)
+                if math_font:
+                    page.insert_font(fontname="Math", fontbuffer=pymupdf.Font("tiro").buffer)
                 for x, y, size, text in spans:
-                    page.insert_text((x, y), text, fontsize=size, fontname="tiro")
+                    page.insert_text((x, y), text, fontsize=size, fontname="Math" if math_font else "tiro")
+                for start, end in fraction_bars:
+                    page.draw_line(start, end, width=0.4)
                 pdf.save(source)
             result = translate(
                 TranslationConfig(
@@ -77,6 +82,8 @@ class ScientificLayoutTest(unittest.TestCase):
                 )
             )
             with pymupdf.open(result.mono_pdf_path) as pdf:
+                if fraction_bars:
+                    self.assertEqual(len(pdf[0].get_drawings()), len(fraction_bars))
                 glyphs = [
                     ch
                     for block in pdf[0].get_text("rawdict")["blocks"]
@@ -85,6 +92,174 @@ class ScientificLayoutTest(unittest.TestCase):
                     for ch in span["chars"]
                 ]
                 return inputs, pdf[0].get_text(), glyphs
+
+    def test_subscript_comma_at_body_boundary_preserves_sentence_and_next_line(self):
+        lead = "Measured indices n"
+        indices = "eff,min"
+        start = 25 + pymupdf.get_text_length(lead, fontname="tiro", fontsize=10)
+        end = start + pymupdf.get_text_length(indices, fontname="tiro", fontsize=7)
+        inputs, text, glyphs = self.render(
+            "plain text",
+            [
+                (25, 40, 10, lead),
+                (start, 42.5, 7, indices),
+                (end, 40, 10, " in plasma."),
+                (25, 51.5, 10, "Optical fibers transmit light."),
+            ],
+            [("in plasma.", "在等离子体中。"), ("transmit light.", "传输光。")],
+            regions=((12, 14, 370, 41), (12, 42, 370, 78)),
+        )
+        self.assertEqual(len(inputs), 2, inputs)
+        self.assertRegex(inputs[0], r"^Measured indices \{\d+:n_\(eff,min\)\}\s*in plasma\.$")
+        self.assertIn("neff,min在等离子体中。光纤传输光。", "".join(text.split()))
+        points = {glyph["c"]: glyph["origin"] for glyph in glyphs}
+        for character in "efmi":
+            self.assertAlmostEqual(points[character][1], points[","][1], delta=0.1)
+        self.assertGreater(points["光"][1] - points["在"][1], 10)
+
+    def test_interleaved_script_glyphs_are_grouped_by_baseline(self):
+        lead = "Measured indices n"
+        start = 25 + pymupdf.get_text_length(lead, fontname="tiro", fontsize=10)
+        inputs, text, glyphs = self.render(
+            "plain text",
+            [
+                (25, 40, 10, lead),
+                (start, 42.5, 7, "even"),
+                (start + 0.1, 36.5, 7, "x"),
+                (start + 17, 40, 10, "in plasma."),
+            ],
+            [("in plasma.", "在等离子体中。")],
+        )
+        self.assertRegex(inputs[0], r"\{\d+:n_\(even\)\^\(x\)\}")
+        self.assertNotIn("_", text)
+        origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
+        self.assertAlmostEqual(origins["e"][1] - origins["x"][1], 6, delta=0.1)
+
+    def test_formula_and_variables_keep_their_meaning_inside_one_marker(self):
+        for sentence, expected in [
+            ("Measured indices for x > 0 and x < 0.", r"for \{\d+:x > 0\} and \{\d+:x < 0\}\."),
+            ("Measured indices for U and i in a fiber.", r"for \{\d+:U\} and \{\d+:i\} in a fiber\."),
+            ("Measured indices for E=mc².", r"for \{\d+:E=mc²\}\."),
+            ("Measured indices for y = (x + 2)/3.", r"for \{\d+:y = \(x \+ 2\)/3\}\."),
+            ("Measured indices for h = f(g(x, y), z + 1).", r"for \{\d+:h = f\(g\(x, y\), z \+ 1\)\}\."),
+        ]:
+            with self.subTest(sentence=sentence):
+                inputs, text, _ = self.render("plain text", [(25, 40, 10, sentence)])
+                self.assertRegex(inputs[0], expected)
+                self.assertNotIn("{", text)
+                self.assertIn("实测折射率", text)
+
+    def test_nested_formulas_keep_all_operands_and_unicode_powers(self):
+        for expression in ["y = ((x + 2)/(x - 1))²", "σ = √(x² + y²)", "S = ∑(x_i - y_i)²", "0 ≤ i < n"]:
+            with self.subTest(expression=expression):
+                inputs, text, _ = self.render(
+                    "plain text", [(25, 40, 10, f"Measured indices for {expression}.")], math_font=True,
+                )
+                self.assertEqual(inputs, [f"Measured indices for {{1001:{expression}}}."])
+                self.assertIn(expression.replace(" ", ""), "".join(text.split()))
+
+    def test_set_braces_remain_source_glyphs_inside_one_marker(self):
+        for expression in ["S = {1, 2, 3}", "{x : x > 0}", "{h(z)(x)}"]:
+            with self.subTest(expression=expression):
+                inputs, text, _ = self.render("plain text", [(25, 40, 10, f"Measured indices for {expression}.")])
+                visible = expression.replace("{", "｛").replace("}", "｝")
+                self.assertEqual(inputs, [f"Measured indices for {{1001:{visible}}}."])
+                self.assertIn(expression.replace(" ", ""), "".join(text.split()))
+
+    def test_stacked_fraction_keeps_the_bar_and_superscript_in_the_numerator(self):
+        lead = "Measured indices for f(x) +"
+        start = 26 + pymupdf.get_text_length(lead, fontname="tiro", fontsize=10)
+        for heights in [(37.5,), (37.5, 37.5), (37.5, 37.7)]:
+            with self.subTest(heights=heights):
+                inputs, text, glyphs = self.render(
+                    "plain text",
+                    [(25, 40, 10, lead), (start, 35.5, 7, "log"), (start + 9, 33, 5, "2"),
+                     (start + 12, 35.5, 7, "(x+1)"), (start + 12, 44.5, 7, "5")],
+                    fraction_bars=[((start, height), (start + 28, height)) for height in heights],
+                )
+                self.assertRegex("".join(inputs), r"\{\d+:f\(x\) \+\s*\(log\^\(2\)\(x\+1\)\)/\(5\)\}")
+                self.assertEqual("".join(inputs).count("log"), 1)
+                self.assertIn("实测折射率", text)
+                origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
+                self.assertLess(origins["2"][1], origins["g"][1])
+                self.assertLess(origins["g"][1], origins["5"][1])
+
+    def test_reference_title_shows_identifier_but_preserves_metadata(self):
+        inputs, text, _ = self.render(
+            "reference_entry:1:0", [(25, 40, 10, "Chen, A. Fiber9set: Measured indices. 2024")],
+        )
+        self.assertRegex(inputs[0], r"\{\d+:Fiber9set\}: Measured indices")
+        self.assertNotIn("2024", inputs[0])
+        self.assertIn("Fiber9set", text)
+        self.assertIn("实测折射率", text)
+        self.assertIn("2024", text)
+
+    def test_scientific_threshold_and_subscript_are_one_object(self):
+        lead = "Measured indices for ∆n"
+        subscript = "eff,min"
+        relation = " > 1.0 × 10"
+        font = pymupdf.Font("tiro")
+        subscript_start = 25 + font.text_length(lead, fontsize=10)
+        relation_start = subscript_start + font.text_length(subscript, fontsize=7)
+        power_start = relation_start + font.text_length(relation, fontsize=10)
+        inputs, text, glyphs = self.render(
+            "plain text",
+            [(25, 40, 10, lead), (subscript_start, 42.5, 7, subscript),
+             (relation_start, 40, 10, relation), (power_start, 36.5, 7, "−3")],
+            math_font=True,
+        )
+        self.assertRegex(inputs[0], r"for \{\d+:∆n_\(eff,min\) > 1\.0 × 10\^\(−3\)\}$")
+        self.assertIn("∆neff,min>1.0×10−3", "".join(text.split()))
+        origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
+        self.assertAlmostEqual(origins[","][1] - origins["3"][1], 6, delta=0.1)
+
+    def test_function_unit_and_repeated_variable_remain_readable(self):
+        sentence = "Measured indices for f(x) in g/L and U and U."
+        inputs, text, _ = self.render("plain text", [(25, 40, 10, sentence)])
+        self.assertRegex(inputs[0], r"for \{\d+:f\(x\)\} in \{\d+:g/L\} and \{\d+:U\} and \{\d+:U\}\.")
+        self.assertEqual(text.count("U"), 2)
+
+    def test_matrix_separators_and_transpose_keep_their_roles(self):
+        font = pymupdf.Font("tiro")
+        position = 25
+        spans = []
+        for value, baseline, size in [
+            ("Measured indices for X = [∆λ", 40, 10), ("1,", 42, 7),
+            (" ∆λ", 40, 10), ("2,", 42, 7), (" ∆λ", 40, 10), ("3", 42, 7),
+            ("]", 40, 10), ("T", 36, 7),
+        ]:
+            spans.append((position, baseline, size, value))
+            position += font.text_length(value, fontsize=size)
+        inputs, text, glyphs = self.render("plain text", spans, math_font=True)
+        self.assertEqual(inputs, ["Measured indices for {1001:X = [∆λ_(1), ∆λ_(2), ∆λ_(3)]^(T)}"])
+        self.assertIn("X=[∆λ1,∆λ2,∆λ3]T", "".join(text.split()))
+        origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
+        self.assertAlmostEqual(origins[","][1] - origins["T"][1], 6, delta=0.1)
+
+    def test_predicted_and_actual_values_differ_by_the_accent(self):
+        font = pymupdf.Font("tiro")
+        lead = "Measured indices for k"
+        base = 25 + font.text_length(lead, fontsize=10)
+        joining = " and k"
+        prediction = base + 4 + font.text_length(joining, fontsize=10)
+        inputs, text, glyphs = self.render("plain text", [
+            (25, 40, 10, lead), (base, 42, 7, "i"), (base + 4, 40, 10, joining),
+            (prediction - 4, 38, 10, "ˆ"), (prediction, 42, 7, "i"),
+        ], math_font=True)
+        self.assertRegex(inputs[0], r"for \{\d+:k_\(i\)\} and \{\d+:k̂_\(i\)\}$")
+        self.assertEqual(text.count("ˆ"), 1)
+        letters = [glyph for glyph in glyphs if glyph["c"] == "k"]
+        accent = next(glyph for glyph in glyphs if glyph["c"] == "ˆ")
+        self.assertAlmostEqual(accent["origin"][0] - letters[-1]["origin"][0], 1, delta=0.2)
+
+    def test_spaced_decimal_keeps_only_its_own_digits_before_a_comma(self):
+        inputs, text, _ = self.render(
+            "plain text",
+            [(25, 40, 10, "Measured indices above 0. 950, 1 and 2.")],
+            [("above", "高于"), ("and", "和")],
+        )
+        self.assertRegex(inputs[0], r"above \{\d+:0\.950\}")
+        self.assertEqual("".join(text.split()), "实测折射率高于0.950,1和2.")
 
     def test_drop_cap_varies_with_type_size_and_position(self):
         for x, size, scale in [(22, 8, 2.4), (46, 11, 2.8), (31, 12, 2.2)]:
@@ -186,7 +361,8 @@ class ScientificLayoutTest(unittest.TestCase):
             ],
         )
         self.assertIn("实测折射率", text)
-        self.assertNotRegex(" ".join(inputs), r"odd|noy|dd")
+        self.assertIn("n_(odd)^(y)", " ".join(inputs))
+        self.assertNotIn("noy", " ".join(inputs))
         points = {ch["c"]: ch["origin"] for ch in glyphs}
         self.assertLess(points["y"][1], points["n"][1])
         self.assertGreater(points["o"][1], points["n"][1])

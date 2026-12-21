@@ -58,8 +58,15 @@ pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
     static METADATA: LazyLock<Regex> = LazyLock::new(|| {
         let unit = super::ordinary::measurement_unit_pattern();
         let quantity = format!(r"\b\d+(?:[.,]\d+)?(?:\s*[-–—±]\s*\d+(?:[.,]\d+)?)?\s*-?{unit}");
+        let link = r"(?i:(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{4,9}/[^\s<>]+))";
+        let label = r"(?i:\b(?:art\.?\s+no|vol|no|pp?|article)(?:\.\s*|\s+))";
+        let date = r"(?i:\b(?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\.\s*\d{4}[a-z]?\b)";
+        let code = r"(?:[A-Z]\d+[-–—][A-Z]|[A-Za-z]\d{4,}|\d{4,}[A-Za-z])";
+        let field = format!(
+            r"(?:{label}(?:{code}|[A-Za-z]?\d+[A-Za-z]?)|\b{code})(?:\s*[–—-]\s*(?:{code}|\d+))*\b"
+        );
         Regex::new(&format!(
-            r"(?i:(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{{4,9}}/[^\s<>]+)|\b(?:art\.?\s+no\.?|vol\.?|no\.?|pp?\.?|article)\s+\d+(?:\s*[–—-]\s*\d+)?)|{quantity}|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
+            r"{link}|{quantity}|{date}|{field}|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
         ))
         .unwrap()
     });

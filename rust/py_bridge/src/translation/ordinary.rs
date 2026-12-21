@@ -19,7 +19,8 @@ use babeldoc_ir::{
     UnicodeDecodeStatus, XobjId, push_graphic_ops,
 };
 use babeldoc_pipeline_stages::shared::layout_helper::{is_same_style_except_font, reference_entry_label};
-use babeldoc_pipeline_stages::translation::reference;
+use babeldoc_pipeline_stages::stages::styles_and_formulas::is_named_identifier;
+use babeldoc_pipeline_stages::translation::{formula_text, reference};
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, build_content_filter_hint_paragraph,
     build_passthrough_outcome, build_skipped_translation_outcome,
@@ -301,22 +302,21 @@ fn build_input(
         match composition {
             StylesAndFormulasParagraphContent::Formula { id } => {
                 let formula = page.formulas().get(*id);
-                let cid_count = formula
-                    .characters
-                    .iter()
-                    .filter(|ch| is_cid_placeholder(&sf_char_text(ch)))
-                    .count();
-                let hint_source = cid_count as f64 <= formula.characters.len() as f64 * 0.8;
+                let hint_source = !formula.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
                 let is_list_marker = formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::ListMarker);
                 let source_chars = if is_list_marker {
                     raw_character_text(&formula.characters)
+                } else if formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::SpacedDecimal) {
+                    raw_character_text(&formula.characters).replacen(". ", ".", 1)
                 } else {
                     character_text(&formula.characters)
                 };
-                let placeholder = if patterns.inline_measurements && !is_reference && !is_list_marker && hint_source
-                    && let Some(measurement) = stage::measurement_placeholder(&unicode, next_id, index, &source_chars)
+                let show_value = patterns.inline_values && !is_list_marker && hint_source
+                    && (!is_reference || is_named_identifier(source_chars.trim()));
+                let placeholder = if show_value
+                    && let Some(value) = formula_text::inline_value(formula, page.styles(), &source_chars)
                 {
-                    measurement
+                    stage::inline_placeholder(&unicode, next_id, index, &source_chars, &value)
                 } else {
                     stage::formula_placeholder(
                         regex,
@@ -330,7 +330,16 @@ fn build_input(
                     ).map_err(access)?
                 };
                 next_id = placeholder.id + 1;
-                parts.push(InputTextPart::Text(placeholder.token.clone()));
+                let mut marker = placeholder.token.clone();
+                if show_value {
+                    if formula.characters.first().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
+                        marker.insert(0, ' ');
+                    }
+                    if formula.characters.last().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
+                        marker.push(' ');
+                    }
+                }
+                parts.push(InputTextPart::Text(marker));
                 placeholders.push(stage::InputPlaceholder::Formula(placeholder));
             }
             StylesAndFormulasParagraphContent::StyledSourceText { value } => {
@@ -738,12 +747,19 @@ fn restore_fields<'a>(fragment: &ReferenceFragment, part: &'a str) -> Option<Cow
     if part.matches("<ref-").count() != fragment.protected.len() || part.contains("</ref-") {
         return None;
     }
-    let mut text = Cow::Borrowed(part);
-    for (token, value) in &fragment.protected {
-        let (before, after) = text.split_once(token)?;
-        text = Cow::Owned(format!("{before}{value}{after}"));
+    if fragment.protected.is_empty() {
+        return Some(Cow::Borrowed(part));
     }
-    Some(text)
+    let mut text = String::with_capacity(part.len());
+    let mut remaining = part;
+    for (token, value) in &fragment.protected {
+        let (before, after) = remaining.split_once(token)?;
+        text.push_str(before);
+        text.push_str(value);
+        remaining = after;
+    }
+    text.push_str(remaining);
+    Some(Cow::Owned(text))
 }
 
 fn reference_outputs<'a>(
@@ -872,10 +888,9 @@ fn compose_input_text(parts: &[InputTextPart]) -> String {
             }
         }
     }
-    let normalized = babeldoc_pipeline_stages::shared::layout_helper::normalize_unicode_nfkc(&output);
     let mut collapsed = String::new();
     let mut in_space = false;
-    for ch in normalized.chars() {
+    for ch in output.chars() {
         if python_whitespace(ch) {
             if !in_space {
                 collapsed.push(' ');
@@ -1250,7 +1265,7 @@ pub fn process(
         formula: formula_pattern,
         rich_left: left_pattern,
         rich_right: right_pattern,
-        inline_measurements: supports_llm,
+        inline_values: supports_llm,
     };
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
     let (mut jobs, page_lengths, total) = collect(

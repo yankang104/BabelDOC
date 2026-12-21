@@ -920,6 +920,8 @@ class BodyQualityTest(unittest.TestCase):
         self.assertNotIn("values", passage)
         self.assertEqual(first[1].count("The wavelength changes from"), 1)
         self.assertIn("Physical fragment 2: missing=- extra=89.63%", retry[0])
+        self.assertNotIn("every original marker exactly once in source order", retry[0])
+        self.assertIn("Keep tags in order", retry[0])
         self.assertEqual(first[1], retry[1])
         self.assertNotIn("chemical formula", first[0])
         self.assertIn("chemical formula", retry[0])
@@ -1565,6 +1567,8 @@ class BodyQualityTest(unittest.TestCase):
             ("Apples are red.", "empty_output", lambda s: "  ", False),
             ("Chen, A. Apples are red. 2024", "invalid_reference", lambda s: s.replace("<ref-0/>", ""), True),
             ("Chen, A. Apples are red. 2024", "invalid_reference", lambda s: s.replace("<ref-0/>", "<ref-0/><ref-0/>"), True),
+            ("Chen, A. Apples are red. 2024", "invalid_reference",
+             lambda text: re.sub(r"<ref-([01])/>", lambda match: f"<ref-{1 - int(match[1])}/>", text), True),
         ]:
             with self.subTest(reason=reason, reference=reference):
                 translator, cache = RepairTranslator(), BodyCache()
@@ -1747,6 +1751,37 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertNotIn("Formula placeholder hint", prompt)
                 self.assertEqual(self.run_pdf(translator, sheets, **options)[1], text)
                 self.assertEqual(len(translator.requests), 1)
+
+    def test_condition_repair_and_cache_preserve_signs_when_clauses_move(self):
+        class Conditions(BodyTranslator):
+            def __init__(self):
+                super().__init__(2)
+                self.conditions = []
+
+            def translate(self, text, **kwargs):
+                if not text.startswith("Increase"):
+                    return super().translate(text, **kwargs)
+                self.conditions.append(text)
+                positive, negative = text.removeprefix("Increase if ").removesuffix(".").split("and decrease if ")
+                answer = f"当{negative.strip()}时减小，当{positive.strip()}时增大。"
+                return answer.replace(">", "<") if len(self.conditions) == 1 else answer
+
+        translator, cache = Conditions(), BodyCache()
+        sheets = [("Increase if x > 0 and decrease if x < 0.", "Oceans are blue.")]
+        options = dict(body_cache=cache, add_formula_placehold_hint=True)
+        result, text = self.run_pdf(translator, sheets, **options)
+        self.assertRegex(translator.conditions[0], r"Increase if \{\d+:x > 0\} and decrease if \{\d+:x < 0\}\.")
+        self.assertEqual(result.quality["unresolved"], 0)
+        self.assertIn("当x<0时减小，当x>0时增大。", "".join(text.split()))
+        self.assertEqual(len(translator.conditions), 2)
+        self.assertEqual(*translator.conditions)
+        self.assertEqual([kind for kind, _ in translator.requests], ["batch", "llm-single"])
+        for kind, prompt in cache.values:
+            self.assertEqual(prompt.count("x > 0"), 1, kind)
+            self.assertNotIn("formula_placeholders_hint", prompt)
+            self.assertNotIn("Formula placeholder hint", prompt)
+        self.assertEqual(self.run_pdf(translator, sheets, **options)[1], text)
+        self.assertEqual(len(translator.conditions), 2)
 
     def test_missing_measurement_after_one_repair_preserves_source(self):
         class WrongValue(BodyTranslator):

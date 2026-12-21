@@ -19,6 +19,7 @@ use babeldoc_ir::{
 };
 use log::debug;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.styles_and_formulas";
@@ -51,6 +52,26 @@ static INLINE_ARGUMENTS: LazyLock<regex::Regex> = LazyLock::new(|| {
     ))
     .expect("inline formula arguments")
 });
+static MATH_TERM: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let number = r"\d+(?:\.\d+)?(?:[Ee][+−-]?\d+)?";
+    let letter = r"[A-Za-z\p{Greek}µ]";
+    let variable = format!(r"[Δ∆δ]?{letter}(?:_\w+|\d+)?");
+    let differential = r"d[flp-z\p{Greek}]";
+    let entry = format!(r"[+−-]?(?:{variable}|{number})");
+    let matrix = format!(r"\[\s*{entry}(?:(?:\s*[,;]\s*|\s+){entry})+\s*\]T?");
+    let indices = format!(r"\(\s*{variable}\s*=\s*{entry}(?:\s*,\s*(?:\.\s*\.\s*\.\s*,\s*|…\s*,\s*)?{entry})+\s*\)");
+    let elements = format!(r"{entry}(?:\s*,\s*{entry})*");
+    let application = format!(r"(?:{variable}\s*)?(?:\(\s*{elements}\s*\)\s*)+");
+    let predicate = format!(r"{variable}\s*[:|]\s*{entry}(?:\s*[<>=≤≥≠∈∉]\s*{entry})+");
+    let set = format!(r"\{{\s*(?:{elements}|{application}|{predicate})\s*\}}");
+    let norm = format!(r"∥\s*(?:{variable}|·)\s*∥");
+    let inner_product = format!(r"⟨\s*(?:{entry}|·)\s*,\s*(?:{entry}|·)\s*⟩");
+    let product = r"[\p{Greek}µ][A-Za-z]";
+    let operand = format!(r"(?:∆{letter}\b|\b(?:{number}|[1-9]\d*D|{variable}|{product}|{differential}|sin|cos|tan|log|ln|exp)\b)[′″⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]*");
+    regex::Regex::new(&format!(
+        r"{matrix}|{indices}|{set}|{norm}|{inner_product}|{operand}|\barg\s*(?:min|max)\b|\b{letter}{{2}}[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[(),√∑∏∫]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|<=|>=|!=|[-+−±×*/∕÷·^=<>≤≥≈≠∼∈∉⊂⊆]"
+    )).expect("mathematical expression terms")
+});
 
 fn failed(e: impl std::fmt::Display) -> StageError {
     StageError::failed(e.to_string())
@@ -79,6 +100,104 @@ fn extend_unique_reasons(
     }
 }
 
+fn separate_token(reasons: &[FormulaProtectionReason]) -> Option<FormulaProtectionReason> {
+    reasons.iter().copied().find(|reason| matches!(reason,
+        FormulaProtectionReason::ListMarker | FormulaProtectionReason::SpacedDecimal))
+}
+
+fn hat_above_letter(hat: &ParagraphFinderCharacter, letter: &ParagraphFinderCharacter) -> bool {
+    let accent = hat.char_visual_bbox().unwrap();
+    let base = letter.char_visual_bbox().unwrap();
+    let center = (accent.x + accent.x2) * 0.5;
+    let height = letter.bounding_box().y2 - letter.bounding_box().y;
+    (base.x..=base.x2).contains(&center)
+        && (-0.08 * height..=0.25 * height).contains(&(accent.y - base.y2))
+        && letter.char_unicode_cow().is_some_and(|value| {
+            value.starts_with(char::is_alphabetic) && value.chars().count() == 1
+        })
+}
+
+pub(crate) fn joins_vertical_bar<C: CharacterLike>(top: &C, bottom: &C) -> bool {
+    if top.char_unicode_cow().as_deref() != Some("∥") || bottom.char_unicode_cow().as_deref() != Some("∥") {
+        return false;
+    }
+    let upper = top.char_visual_bbox().unwrap();
+    let lower = bottom.char_visual_bbox().unwrap();
+    let width = upper.x2 - upper.x;
+    let height = (upper.y2 - upper.y).min(lower.y2 - lower.y);
+    (upper.x - lower.x).abs() <= 0.05 * width && (upper.x2 - lower.x2).abs() <= 0.05 * width
+        && (upper.y - lower.y2).abs() <= 0.1 * height
+}
+
+fn drawn_consecutively(first: &ParagraphFinderCharacter, second: &ParagraphFinderCharacter) -> bool {
+    use babeldoc_ir::RenderOrder::Original;
+    matches!((first.render_order(), second.render_order()), (Original { order: previous, .. },
+        Original { order: next, .. }) if previous + 1 == *next)
+}
+
+fn attach_split_bars(upper: &mut Vec<ParagraphFinderCharacter>, lower: &mut Vec<ParagraphFinderCharacter>) {
+    for index in (0..upper.len()).rev() {
+        let top = &upper[index];
+        if top.char_unicode_cow().as_deref() == Some("∥")
+            && let Some(position) = lower.iter().position(|bottom| drawn_consecutively(top, bottom) && joins_vertical_bar(top, bottom))
+        {
+            lower.insert(position, upper.remove(index));
+        }
+    }
+}
+
+fn attach_bars_across_paragraphs(paragraphs: &mut [LocalParagraph]) {
+    for index in 1..paragraphs.len() {
+        let (before, after) = paragraphs.split_at_mut(index);
+        let upper = &mut before[index - 1];
+        let lower = &mut after[0];
+        let has_bar = |paragraph: &LocalParagraph| {
+            *paragraph.source.ocr_state() == babeldoc_ir::ParagraphOcrState::VisibleVector
+                && paragraph.source.unicode().as_ref().is_some_and(|text| text.contains('∥'))
+        };
+        if upper.source.scope() != lower.source.scope() || !has_bar(upper) || !has_bar(lower) { continue; }
+        if let Some(LocalComposition::Line { characters: tops, .. }) = upper.compositions.last_mut()
+            && let Some(LocalComposition::Line { characters: bottoms, .. }) = lower.compositions.first_mut()
+        {
+            attach_split_bars(tops, bottoms);
+            if tops.is_empty() { upper.compositions.pop(); }
+        }
+    }
+}
+
+fn operator_position(operator: &ParagraphFinderCharacter, lower: &[ParagraphFinderCharacter]) -> Option<usize> {
+    let position = lower.iter().position(|glyph| drawn_consecutively(operator, glyph))?;
+    let preceding = lower[..position].iter().rev().find(|glyph| !glyph.is_synthetic_space())?;
+    if !drawn_consecutively(preceding, operator) { return None; }
+    let left = preceding.char_visual_bbox().unwrap();
+    let right = lower[position].char_visual_bbox().unwrap();
+    let symbol = operator.char_visual_bbox().unwrap();
+    let center = (symbol.x + symbol.x2) * 0.5;
+    let axis = (symbol.y + symbol.y2) * 0.5;
+    ((left.x2..=right.x).contains(&center) && (left.y..=left.y2).contains(&axis)).then_some(position)
+}
+
+fn attach_detached_math(lines: &mut Vec<LocalComposition>) {
+    for row in 1..lines.len() {
+        let (above, below) = lines.split_at_mut(row);
+        let LocalComposition::Line { characters: upper, .. } = &mut above[row - 1] else { continue };
+        let LocalComposition::Line { characters: lower, .. } = &mut below[0] else { continue };
+        attach_split_bars(upper, lower);
+        for index in (0..upper.len()).rev() {
+            let glyph = &upper[index];
+            let position = match glyph.char_unicode_cow().as_deref() {
+                Some("ˆ" | "\u{302}") => lower.iter().position(|letter| hat_above_letter(glyph, letter)).map(|base| base + 1),
+                Some("∑" | "∏" | "∫") => operator_position(glyph, lower),
+                _ => continue,
+            };
+            if let Some(destination) = position {
+                lower.insert(destination, upper.remove(index));
+            }
+        }
+    }
+    lines.retain(|line| !matches!(line, LocalComposition::Line { characters, .. } if characters.is_empty()));
+}
+
 /// An upper and a lower script may have the same x origin. After x sorting
 /// their letters interleave, even with synthetic gaps inside one script. Keep
 /// the complete cluster as source glyphs so both baselines survive reflow.
@@ -88,6 +207,7 @@ fn protect_stacked_scripts(
     corners: &mut [bool],
     styles: &StylePool,
 ) {
+    let subscript_commas = script_commas(characters);
     for (index, base) in characters.iter().enumerate() {
         if corners[index] || !base.char_unicode_cow().is_some_and(|s| s.chars().count() == 1 && s.starts_with(char::is_alphabetic)) {
             continue;
@@ -106,7 +226,8 @@ fn protect_stacked_scripts(
             if b.x - right > em * 0.25 || b.x < origin.x2 - 0.3 * em
                 || !(0.12..=0.95).contains(&dy.abs())
                 || !styles.get(*ch.style()).font_size.is_some_and(|size| size <= 0.92 * em)
-                || !ch.char_unicode_cow().is_some_and(|s| s.starts_with(char::is_alphanumeric))
+                || !(ch.char_unicode_cow().is_some_and(|s| s.starts_with(char::is_alphanumeric))
+                    || subscript_commas.contains(&i))
             { break; }
             if b.x - origin.x2 <= 0.35 * em {
                 above |= dy > 0.0;
@@ -115,9 +236,13 @@ fn protect_stacked_scripts(
             right = right.max(b.x2);
             end = i + 1;
         }
-        if above && below {
+        let lower_index = below && (index == 0 || !characters[index - 1].char_unicode_cow()
+            .is_some_and(|text| text.ends_with(char::is_alphanumeric) && !text.ends_with(['Δ', '∆', 'δ'])));
+        if (above && below) || lower_index {
             is_formula[index..end].fill(true);
             corners[index + 1..end].fill(true);
+        }
+        if above && below {
             // Keep a panel label with its variable when a caption wraps.
             let mut label_end = index;
             while label_end > 0 && characters[label_end - 1].char_unicode_cow().is_some_and(|s| s.trim().is_empty()) {
@@ -134,6 +259,232 @@ fn protect_stacked_scripts(
     }
 }
 
+fn standalone_variable(text: &str, term: regex::Match<'_>, distinct_style: bool) -> bool {
+    let symbol = term.as_str();
+    if symbol.starts_with(['Δ', '∆', 'δ', '{', '∥', '⟨'])
+        || (symbol.starts_with('(') && symbol.ends_with(')'))
+        || (symbol.starts_with(char::is_numeric) && symbol.ends_with('D'))
+    {
+        return true;
+    }
+    if symbol.starts_with(char::is_alphabetic)
+        && (symbol.contains('_') || symbol.ends_with(|glyph| "′″⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉".contains(glyph)))
+    {
+        return true;
+    }
+    if matches!(symbol, "a" | "A" | "I") || symbol.chars().count() != 1
+        || !symbol.starts_with(char::is_alphabetic)
+    {
+        return false;
+    }
+    let before = &text[..term.start()];
+    let after = &text[term.end()..];
+    if matches!(symbol, "x" | "y" | "z" | "X" | "Y" | "Z") {
+        static AXIS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"^[-‐‑](?:(?:\s+(?:and|or)\s+[x-zX-Z][-‐‑])?(?:axis|axes|directions?|coordinates?))\b").unwrap()
+        });
+        if AXIS.is_match(after) { return true; }
+    }
+    let punctuation = |glyph: char| glyph.is_ascii_punctuation() && !"()[]{}+-*/=<>".contains(glyph);
+    if before.ends_with(['’', '\'', '(', '（', '-', '‐', '‑', '.'])
+        || after.starts_with(['’', '\'', ')', '）', '-', '‐', '‑'])
+        || (before.ends_with(punctuation) && after.chars().take_while(|&glyph| punctuation(glyph)).count() >= 2)
+    {
+        return false;
+    }
+    if let Some(following) = after.strip_prefix('.') {
+        static NAME_PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\b[A-Z](?:[a-z]+,|\.)\s+$").unwrap()
+        });
+        if following.starts_with(char::is_alphabetic)
+            || (symbol.as_bytes()[0].is_ascii_uppercase()
+                && (before.is_empty() || NAME_PREFIX.is_match(before)
+                    || (!distinct_style && following.trim_start().starts_with(char::is_uppercase))))
+        {
+            return false;
+        }
+    }
+    static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i:\b(?:fig(?:ure)?|table|section|appendix|panel|part|eq(?:uation)?)\.?\s+)$").unwrap()
+    });
+    !LABEL.is_match(before)
+}
+
+fn continues_overlaid_word(characters: &[ParagraphFinderCharacter]) -> bool {
+    let [letter, gap, overlap, following @ ..] = characters else { return false };
+    let origin = letter.bounding_box();
+    let height = origin.y2 - origin.y;
+    if !gap.is_synthetic_space() || (overlap.bounding_box().y - origin.y).abs() < 0.8 * height {
+        return false;
+    }
+    following.iter().find(|glyph| !glyph.is_synthetic_space()
+        && (glyph.bounding_box().y - origin.y).abs() < 0.05 * height)
+        .is_some_and(|glyph| (glyph.bounding_box().x - origin.x2).abs() < 0.05 * height
+            && glyph.char_unicode_cow().is_some_and(|text| text.starts_with(char::is_lowercase)))
+}
+
+pub(crate) fn above_fraction_bar<C: CharacterLike>(glyph: &C, bar: &BoundingBox) -> bool {
+    glyph.char_visual_bbox().unwrap().y >= (bar.y + bar.y2) * 0.5
+}
+
+pub(crate) fn fraction_range<C: CharacterLike>(characters: &[C], bar: &BoundingBox) -> Option<Range<usize>> {
+    let axis = (bar.y + bar.y2) * 0.5;
+    let mut range = characters.len()..0;
+    let mut rows = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    let mut height = 0.0_f64;
+    for (index, glyph) in characters.iter().enumerate() {
+        let bounds = glyph.char_bounding_box()?;
+        if !(bar.x..=bar.x2).contains(&((bounds.x + bounds.x2) * 0.5))
+            || glyph.char_unicode_cow()?.trim().is_empty()
+        {
+            continue;
+        }
+        let visual = glyph.char_visual_bbox()?;
+        let above = above_fraction_bar(glyph, bar);
+        if !above && visual.y2 > axis {
+            return None;
+        }
+        height = height.max(bounds.y2 - bounds.y);
+        let row = &mut rows[usize::from(above)];
+        row.0 = row.0.min(bounds.x);
+        row.1 = row.1.max(bounds.x2);
+        range.start = range.start.min(index);
+        range.end = index + 1;
+    }
+    let center = (bar.x + bar.x2) * 0.5;
+    let width = bar.x2 - bar.x;
+    if !(0.0..=0.5).contains(&(bar.y2 - bar.y)) || width < 1.0
+        || rows.iter().any(|&(left, right)| left > right || ((left + right) * 0.5 - center).abs() > 0.35 * height)
+        || rows.iter().all(|&(left, right)| (right - left - width).abs() > 0.5 * height)
+    {
+        return None;
+    }
+    for glyph in &characters[range.clone()] {
+        if glyph.char_unicode_cow()?.trim().is_empty() { continue; }
+        let bounds = glyph.char_bounding_box()?;
+        let visual = glyph.char_visual_bbox()?;
+        if bounds.x < bar.x - height * 0.25 || bounds.x2 > bar.x2 + height * 0.25
+            || visual.y > axis + height || visual.y2 < axis - height
+        {
+            return None;
+        }
+    }
+    Some(range)
+}
+
+fn protect_inline_math(
+    text: &str,
+    offsets: &[usize],
+    characters: &[ParagraphFinderCharacter],
+    scripts: &[bool],
+    fractions: &[Range<usize>],
+    is_formula: &mut [bool],
+) {
+    let mut baseline = std::borrow::Cow::Borrowed(text);
+    for (index, &script) in scripts.iter().enumerate() {
+        if script {
+            let span = offsets[index]..offsets[index + 1];
+            baseline.to_mut().replace_range(span.clone(), &" ".repeat(span.len()));
+        }
+    }
+    for fraction in fractions {
+        let span = offsets[fraction.start]..offsets[fraction.end];
+        baseline.to_mut().replace_range(span.clone(), &"0".repeat(span.len()));
+        is_formula[fraction.clone()].fill(true);
+    }
+    let synthetic_gap = |start: usize, end: usize| {
+        let start_index = offsets.partition_point(|offset| *offset < start);
+        let end_index = offsets.partition_point(|offset| *offset < end);
+        characters[start_index..end_index].iter().all(CharacterLike::is_synthetic_space)
+    };
+    let mut terms = MATH_TERM.find_iter(&baseline).peekable();
+    while let Some(&first) = terms.peek() {
+        let mut end = first.start();
+        let mut complete = first.start();
+        let mut depth = 0usize;
+        let mut needs_operand = true;
+        let mut has_operation = false;
+        while let Some(&term) = terms.peek() {
+            let gap = &baseline[end..term.start()];
+            if !gap.trim().is_empty() {
+                break;
+            }
+            match term.as_str() {
+                "(" if needs_operand || gap.is_empty()
+                    || (baseline[..end].ends_with(char::is_alphabetic) && synthetic_gap(end, term.start())) => {
+                    has_operation |= !needs_operand;
+                    needs_operand = true;
+                    depth += 1;
+                }
+                ")" if depth > 0 && !needs_operand => depth -= 1,
+                "," if depth > 0 && !needs_operand => needs_operand = true,
+                "(" | ")" | "," => break,
+                "√" | "∑" | "∏" | "∫" if needs_operand => has_operation = true,
+                operator if needs_operand && operator.starts_with("arg") => has_operation = true,
+                "+" | "-" | "−" | "±" if needs_operand && end > first.start() => (),
+                operator if operator.starts_with(|glyph| "-+−±×*/∕÷·^=<>≤≥≈≠!∼∈∉⊂⊆".contains(glyph)) => {
+                    if needs_operand { break; }
+                    needs_operand = true;
+                    has_operation = true;
+                }
+                _ if needs_operand => needs_operand = false,
+                factor if factor.starts_with(char::is_alphabetic)
+                    && fractions.iter().any(|range| offsets[range.end] == end) => has_operation = true,
+                power if power.starts_with(|glyph| "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(glyph)) && gap.is_empty() => has_operation = true,
+                _ => break,
+            }
+            end = term.end();
+            if depth == 0 && !needs_operand && has_operation {
+                complete = end;
+            }
+            terms.next();
+        }
+        if end == first.start() { terms.next(); }
+        let start = offsets.partition_point(|offset| *offset < first.start());
+        if complete == first.start() {
+            let end = offsets.partition_point(|offset| *offset < first.end());
+            let distinct_style = first.as_str().starts_with(char::is_alphabetic)
+                && isolated_variable_style(characters, start, end);
+            let differential = distinct_style && first.as_str().starts_with('d') && first.as_str().chars().count() == 2;
+            if !(differential || standalone_variable(text, first, distinct_style)) || continues_overlaid_word(&characters[start..]) {
+                continue;
+            }
+            complete = first.end();
+        }
+        let end = offsets.partition_point(|offset| *offset < complete);
+        is_formula[start..end].fill(true);
+    }
+}
+
+fn isolated_variable_style(characters: &[ParagraphFinderCharacter], start: usize, end: usize) -> bool {
+    let style = characters[start].style();
+    let visible = |glyph: &&ParagraphFinderCharacter| !glyph.is_synthetic_space()
+        && glyph.char_unicode_cow().is_some_and(|value| !value.trim().is_empty());
+    characters[start..end].iter().all(|glyph| glyph.style() == style)
+        && characters[..start].iter().rev().find(visible).is_some_and(|glyph| glyph.style() != style)
+        && characters[end..].iter().find(visible).is_some_and(|glyph| glyph.style() != style)
+}
+
+fn named_identifiers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:[A-Z][A-Za-z]+[0-9]+[A-Za-z]+|[1-9][0-9]{0,2}[Dd](?:[A-Z][A-Za-z]*)?)\b").unwrap()
+    });
+    NAME.find_iter(text).filter_map(|candidate| {
+        let word = candidate.as_str();
+        if crate::translation::reference::inline_references(word).any(|item| item.label.is_some())
+            || crate::translation::ordinary::quantity_pattern().find(word)
+                .is_some_and(|quantity| quantity.end() == word.len())
+        {
+            return None;
+        }
+        Some(candidate.range())
+    })
+}
+
+pub fn is_named_identifier(text: &str) -> bool {
+    named_identifiers(text).any(|range| range.len() == text.len())
+}
+
 fn extend_inline_protection(
     characters: &[ParagraphFinderCharacter],
     is_formula: &mut [bool],
@@ -141,7 +492,9 @@ fn extend_inline_protection(
     styles: &StylePool,
     bibliography: bool,
     caption: bool,
-    list_reasons: Option<&mut [Vec<FormulaProtectionReason>]>,
+    list_start: bool,
+    fractions: &[Range<usize>],
+    reasons: &mut [Vec<FormulaProtectionReason>],
 ) {
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(characters.len() + 1);
@@ -150,6 +503,20 @@ fn extend_inline_protection(
         text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
     }
     offsets.push(text.len());
+    for range in named_identifiers(&text) {
+        if text.as_bytes()[range.start].is_ascii_digit() {
+            if !bibliography { continue; }
+        } else {
+            let title_name = bibliography && text[range.end..].trim_start().starts_with([':', '：']);
+            let has_capitals = text[range.start + 1..range.end].bytes().any(|letter| letter.is_ascii_uppercase());
+            if !title_name && !has_capitals { continue; }
+        }
+        let start = offsets.partition_point(|offset| *offset < range.start);
+        let end = offsets.partition_point(|offset| *offset < range.end);
+        if !is_corner_mark[start..end].contains(&true) {
+            is_formula[start..end].fill(true);
+        }
+    }
     if bibliography {
         // Protect the whole URL before font changes and numeric formula markers
         // can split its path. Other metadata is handled across joined fragments.
@@ -162,13 +529,35 @@ fn extend_inline_protection(
         }
         return;
     }
-    if let Some(reasons) = list_reasons
+    if list_start
         && let Some(marker) = super::paragraph_finder::list_marker_range(&text)
+        && !text[marker.clone()].starts_with('∥')
     {
         let start = offsets.partition_point(|offset| *offset < marker.start);
         let end = offsets.partition_point(|offset| *offset < marker.end);
         is_formula[start..end].fill(true);
         for glyph in &mut reasons[start..end] { glyph.push(FormulaProtectionReason::ListMarker); }
+    }
+    if text.contains("0. ") {
+        static SPACED_DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i:\b(?:exceed(?:s|ed|ing)?|above|below|(?:greater|less|higher|lower|more) than|at (?:least|most)) +)(0\. [0-9]{2,3})(?:[.,;:!?)]|$)").unwrap()
+        });
+        for captures in SPACED_DECIMAL.captures_iter(&text) {
+            let decimal = captures.get(1).unwrap();
+            let start = offsets.partition_point(|offset| *offset < decimal.start());
+            let end = offsets.partition_point(|offset| *offset < decimal.end());
+            let digits = &characters[start..end];
+            if digits.len() != decimal.len() { continue; }
+            let zero = &digits[0];
+            let Some(size) = styles.get(*zero.style()).font_size else { continue };
+            let space = digits[2].bounding_box();
+            if space.x2 - space.x >= 0.5 * size || digits.iter().any(|glyph| {
+                glyph.style() != zero.style() || glyph.link_anchor_id().is_some_and(|id| id > 0)
+                    || (glyph.bounding_box().y - zero.bounding_box().y).abs() > 0.05 * size
+            }) { continue; }
+            is_formula[start..end].fill(true);
+            for glyph in &mut reasons[start..end] { glyph.push(FormulaProtectionReason::SpacedDecimal); }
+        }
     }
     if caption {
         // Panel letters, including a standalone “a”, are identifiers. Leave
@@ -182,6 +571,7 @@ fn extend_inline_protection(
             is_formula[start..end].fill(true);
         }
     }
+    protect_inline_math(&text, &offsets, characters, is_corner_mark, fractions, is_formula);
     static SUBSCRIPT_FORMULA: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b(?:[A-Z][a-z]?)+[₀-₉]+(?:[A-Z][a-z]?[₀-₉]*)*").unwrap()
     });
@@ -208,18 +598,26 @@ fn extend_inline_protection(
             let mut chars = value.chars();
             chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
         });
-        if !is_corner_mark[index]
-            || is_corner_mark[index - 1]
-            || !single_letter
-            || (index >= 2 && alphanumeric(index - 2) && !is_formula[index - 2])
-        {
+        if !is_corner_mark[index] || is_corner_mark[index - 1] || !single_letter {
             continue;
         }
-        is_formula[index - 1] = true;
         let size = styles
             .get(*base.style())
             .font_size
             .unwrap_or_default();
+        if index >= 2 && alphanumeric(index - 2) && !is_formula[index - 2] {
+            if base.bounding_box().y - characters[index].bounding_box().y > size * 0.08
+                && text[offsets[index]..].starts_with(char::is_numeric)
+            {
+                let mut start = index;
+                while start > 0 && alphanumeric(start - 1) { start -= 1; }
+                if text[offsets[start]..offsets[index]].bytes().all(|letter| letter.is_ascii_uppercase()) {
+                    is_formula[start..index].fill(true);
+                }
+            }
+            continue;
+        }
+        is_formula[index - 1] = true;
         let displaced = (base.bounding_box().y - characters[index].bounding_box().y).abs()
             > size * 0.08;
         if !displaced {
@@ -243,6 +641,7 @@ fn classify_characters_in_composition(
     bibliography: bool,
     caption: bool,
     list_start: bool,
+    fractions: &[Range<usize>],
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
         return Ok((Vec::new(), first_is_bullet_so_far));
@@ -308,6 +707,10 @@ fn classify_characters_in_composition(
 
         let previous = index.checked_sub(1).map(|idx| &characters[idx]);
         let next = characters.get(index + 1);
+        if matches!(unicode, "ˆ" | "\u{302}") && previous.is_some_and(|base| hat_above_letter(character, base)) {
+            is_formula_tags[index - 1] = true;
+            is_formula = true;
+        }
         let is_space = character
             .char_unicode_cow()
             .as_deref()
@@ -380,7 +783,7 @@ fn classify_characters_in_composition(
         protect_stacked_scripts(characters, &mut is_formula_tags, &mut corner_mark_flags, styles);
     }
     extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles,
-        bibliography, caption, list_start.then_some(char_reasons.as_mut_slice()));
+        bibliography, caption, list_start, fractions, &mut char_reasons);
 
     Ok((
         is_formula_tags
@@ -656,10 +1059,16 @@ fn linked_url_ranges(
         }
     }
     for uri in targets {
-        if !uri.starts_with("https://") && !uri.starts_with("http://") { continue; }
-        for (offset, _) in compact.match_indices(uri) {
-            let start = positions.partition_point(|p| p.0 < offset);
-            let end = positions.partition_point(|p| p.0 < offset + uri.len());
+        let Some(("http" | "https", address)) = uri.split_once("://") else { continue };
+        let literal = match address.split_once('/') {
+            Some(("doi.org" | "dx.doi.org", doi)) if doi.starts_with("10.") => doi,
+            _ => uri,
+        };
+        let prefix = &uri[..uri.len() - literal.len()];
+        for (offset, _) in compact.match_indices(literal) {
+            let printed_start = compact[..offset].strip_suffix(prefix).map_or(offset, str::len);
+            let start = positions.partition_point(|position| position.0 < printed_start);
+            let end = positions.partition_point(|position| position.0 < offset + literal.len());
             let matched = &positions[start..end];
             if !matched.iter().any(|p| p.3.is_some_and(|s| s == uri)) { continue; }
             for run in matched.chunk_by(|a, b| a.1 == b.1) {
@@ -681,6 +1090,7 @@ fn classify(
         return Ok(());
     }
     let (page_ids, xs) = font_ids(page, fonts, config)?;
+    attach_bars_across_paragraphs(paragraphs);
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
@@ -691,7 +1101,7 @@ fn classify(
             RenderScope::FormXobject { xobj_id } => xs.get(&xobj_id.0).unwrap_or(&page_ids),
             RenderScope::PageMainStream => &page_ids,
         };
-        let existing = std::mem::take(&mut p.compositions);
+        let mut existing = std::mem::take(&mut p.compositions);
         let layout = match p.source.origin() {
             ParagraphOrigin::DocumentText { raw_layout_label, .. } => Some(raw_layout_label.as_str()),
             ParagraphOrigin::ContentFilterHint { .. } => None,
@@ -700,6 +1110,9 @@ fn classify(
         let list_item = lh::is_list_item(layout);
         let caption = matches!(layout, Some("figure_caption" | "figure_title" | "table_caption"
             | "caption" | "caption_hybrid" | "image_caption"));
+        if !bibliography && p.source.unicode().as_ref().is_some_and(|text| text.contains(['ˆ', '\u{302}', '∥', '∑', '∏', '∫'])) {
+            attach_detached_math(&mut existing);
+        }
         let urls = linked_url_ranges(&existing, &config.link_uris);
         for (index, comp) in existing.into_iter().enumerate() {
             let LocalComposition::Line {
@@ -710,6 +1123,10 @@ fn classify(
                 out.push(comp);
                 continue;
             };
+            let fractions = page.curves().iter()
+                .filter(|curve| curve.scope() == p.source.scope() && flat_curve_overlaps_box(curve.bounding_box(), &bounding_box))
+                .filter_map(|curve| fraction_range(&characters, curve.bounding_box()))
+                .collect::<Vec<_>>();
             let (mut tags, bullet) = classify_characters_in_composition(
                 config,
                 &characters,
@@ -719,6 +1136,7 @@ fn classify(
                 bibliography,
                 caption,
                 list_item && index == 0,
+                &fractions,
             )?;
             for range in &urls[index] {
                 for tag in &mut tags[range.clone()] { tag.0 = true; }
@@ -735,10 +1153,10 @@ fn classify(
             let mut corner = false;
             let mut reasons = Vec::new();
             let mut tag = tags[0].0;
-            let mut marker = tags[0].2.contains(&FormulaProtectionReason::ListMarker);
+            let mut token = separate_token(&tags[0].2);
             for (glyph, (formula, is_corner, protections)) in characters.into_iter().zip(tags) {
-                let is_marker = protections.contains(&FormulaProtectionReason::ListMarker);
-                if formula != tag || is_marker != marker {
+                let next_token = separate_token(&protections);
+                if formula != tag || next_token != token {
                     out.push(make_local_comp(
                         std::mem::take(&mut current),
                         tag,
@@ -748,7 +1166,7 @@ fn classify(
                     )?);
                     corner = false;
                     tag = formula;
-                    marker = is_marker;
+                    token = next_token;
                 }
                 current.push(glyph);
                 corner |= is_corner;
@@ -808,17 +1226,20 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 continue;
             }
             let mut current = Vec::new();
-            let mut level = 0usize;
+            static CITATION_TAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+                regex::Regex::new(r"^\s*\d+(?:\s*[,;–—-]\s*\d+)+\s*\]").unwrap()
+            });
+            let mut level = usize::from(CITATION_TAIL.is_match(&text));
             let line_id = f.line_id;
             let reasons = f.protection_reasons;
             let protected_commas = script_commas(&f.characters);
             for (index, ch) in f.characters.into_iter().enumerate() {
                 let text = ch.char_unicode_cow();
                 let s = text.as_deref();
-                if s.is_some_and(|s| LEFT_BRACKET.contains(&s)) {
+                if s.is_some_and(|symbol| symbol == "⟨" || LEFT_BRACKET.contains(&symbol)) {
                     level += 1;
                     current.push(ch);
-                } else if s.is_some_and(|s| RIGHT_BRACKET.contains(&s)) {
+                } else if s.is_some_and(|symbol| symbol == "⟩" || RIGHT_BRACKET.contains(&symbol)) {
                     level = level.saturating_sub(1);
                     current.push(ch);
                 } else if s == Some(",") && level == 0 && !protected_commas.contains(&index) {
@@ -874,8 +1295,8 @@ fn merge_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 };
                 let (aa, bb) = (&a.bounding_box, &b.bounding_box);
                 if a.line_id != b.line_id
-                    || a.protection_reasons.contains(&FormulaProtectionReason::ListMarker)
-                    || b.protection_reasons.contains(&FormulaProtectionReason::ListMarker)
+                    || separate_token(&a.protection_reasons).is_some()
+                    || separate_token(&b.protection_reasons).is_some()
                 {
                     continue;
                 }
@@ -1687,13 +2108,80 @@ mod layout_regression_tests {
     }
 
     #[test]
+    fn printed_doi_follows_its_resolver_across_lines_without_freezing_a_linked_title() {
+        let line = |text: &str, anchor| {
+            let (_, mut characters) = make_line(text);
+            for glyph in &mut characters { glyph.set_link_anchor_id(Some(anchor)); }
+            super::LocalComposition::Line { bounding_box: *characters[0].bounding_box(), characters }
+        };
+        for resolver in ["https://doi.org/", "http://dx.doi.org/"] {
+            let uri = format!("{resolver}10.45678/alpha.42-B");
+            let uris = [(31, uri.clone()), (87, uri.clone()), (103, uri.clone())].into();
+            let lines = [line("Title of the linked paper", 31), line("doi:10.45678/", 87), line("alpha.42-B (2025).", 103)];
+            let ranges = super::linked_url_ranges(&lines, &uris);
+            assert!(ranges[0].is_empty());
+            assert_eq!(ranges[1], [4..13]);
+            assert_eq!(ranges[2], [0..10]);
+            let full = [line(&uri, 31)];
+            assert_eq!(super::linked_url_ranges(&full, &uris)[0], [0..uri.len()]);
+            let different = [line("doi:10.45678/", 87), line("alpha.41-B", 103)];
+            assert!(super::linked_url_ranges(&different, &uris).iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn mixed_identifiers_in_titles_and_prose_preserve_the_name_without_freezing_other_words() {
+        for (bibliography, text, expected) in [
+            (true, "River15maps: A survey with UV2graph and Arc4Lab.", "River15maps|UV2graph|Arc4Lab"),
+            (true, "Ordinary7words in a sentence and the 16th edition of Fig2B.", ""),
+            (true, "A 2D image and 4d shapes. In 3DV, 2023a.", "2D|4d|3DV"),
+            (true, "Fiber at 1550nm. Journal A17-B, e4521, 76542Q (2018d).", ""),
+            (false, "Compare UV2graph and Arc4Lab with a model.", "UV2graph|Arc4Lab"),
+            (false, "Shown in Fig2B for 10 samples and12.4486 trials.", "2B|10|12.4486"),
+            (false, "Dens1ty of99.63% at20K In30V.", "1|99.63%|20K|30V"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut protected = vec![false; characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, bibliography, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+            let marked: String = text.chars().zip(protected)
+                .map(|(glyph, keep)| if keep { glyph } else { '|' }).collect();
+            let spans = marked.split('|').filter(|span| !span.is_empty()).collect::<Vec<_>>();
+            assert_eq!(spans.join("|"), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn reference_identifiers_show_dimensions_and_conference_names_to_the_model() {
+        for name in ["1D", "3d", "4D", "3DV", "2DNet"] {
+            assert!(super::is_named_identifier(name), "{name}");
+        }
+        for field in ["2023d", "2022a", "87321G", "e5431", "10km", "12th", "Fig3B"] {
+            assert!(!super::is_named_identifier(field), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_footnote_between_words_does_not_create_an_identifier() {
+        let text = "Observations2Before analysis.";
+        let (styles, characters) = make_line(text);
+        let scripts = text.chars().map(|glyph| glyph == '2').collect::<Vec<_>>();
+        for bibliography in [false, true] {
+            let mut protected = scripts.clone();
+            extend_inline_protection(&characters, &mut protected, &scripts,
+                &styles, bibliography, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+            assert_eq!(protected, scripts);
+        }
+    }
+
+    #[test]
     fn panel_letters_are_literal_only_in_captions() {
         let text = "(a) a river; b) a delta (data) （C）";
         let (styles, characters) = make_line(text);
         for caption in [true, false] {
             let mut protected = vec![false; characters.len()];
             extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
-                &styles, false, caption, None);
+                &styles, false, caption, false, &[], &mut vec![Vec::new(); characters.len()]);
             let literal: String = text.chars().zip(protected)
                 .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
             assert_eq!(literal, if caption { "(a)b)（C）" } else { "" });
@@ -1710,7 +2198,7 @@ mod layout_regression_tests {
             let mut protected = vec![false; characters.len()];
             let mut protections = vec![Vec::new(); characters.len()];
             extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
-                &styles, false, false, Some(&mut protections));
+                &styles, false, false, true, &[], &mut protections);
             let marker: String = text.chars().zip(protections).filter_map(|(glyph, reasons)|
                 reasons.contains(&super::FormulaProtectionReason::ListMarker).then_some(glyph)).collect();
             assert_eq!(marker, expected, "{text}");
@@ -1757,10 +2245,609 @@ mod layout_regression_tests {
         let (styles, characters) = make_line(text);
         let mut protected = vec![false; characters.len()];
         extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
-            &styles, false, false, None);
+            &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
         let literal: String = text.chars().zip(protected)
             .filter_map(|(ch, keep)| keep.then_some(ch)).collect();
         assert_eq!(literal, "H₂OAl₂O₃CO₂");
+    }
+
+    #[test]
+    fn mathematical_conditions_keep_variables_operators_and_operands_together() {
+        for (text, expected) in [
+            ("Increase U if x > 0 and decrease U if x < 0.", "U|x > 0|U|x < 0"),
+            ("Use E=mc² and y = (x + 2)/3.", "E=mc²|y = (x + 2)/3"),
+            ("Use y = ((x + 2)/(x - 1))².", "y = ((x + 2)/(x - 1))²"),
+            ("Set σ = √(x² + y²) or S = ∑(x_i - y_i)².", "σ = √(x² + y²)|S = ∑(x_i - y_i)²"),
+            ("For 0 ≤ i < n, set U = f(i) + 1.", "0 ≤ i < n|U = f(i) + 1"),
+            ("When ∆n > 1.0 × 10⁻³ then use λ.", "∆n > 1.0 × 10⁻³|λ"),
+            ("Measure ∆ε and ∆T at each step.", "∆ε|∆T"),
+            ("Use X = [∆λ1, ∆λ2, ∆λ3]T; H = [h1, h2, h3]T is the output.", "X = [∆λ1, ∆λ2, ∆λ3]T|H = [h1, h2, h3]T"),
+            ("Compare U and i in a fiber, x and y radii.", "U|i|x|y"),
+            ("Evaluate v(x, y) and φ(x, y, t).", "v(x, y)|φ(x, y, t)"),
+            ("Calculate h = f(g(x, y), z + 1) for each point.", "h = f(g(x, y), z + 1)"),
+            ("Use ⟨p,q⟩ or ⟨w_i, w_j⟩ and ∥·∥.", "⟨p,q⟩|⟨w_i, w_j⟩|∥·∥"),
+            ("Choose S = {1, 2, 3} or {−1, 0.5, n}.", "S = {1, 2, 3}|{−1, 0.5, n}"),
+            ("Use {x : x > 0}, {i | 0 ≤ i < n} and {h(z)(x)}.", "{x : x > 0}|{i | 0 ≤ i < n}|{h(z)(x)}"),
+            ("Sample u ∼ V. Then take z ∈ S.", "u ∼ V|z ∈ S"),
+            ("Sample on Ω. Then project onto Ξ. Start on the z-axis.", "Ω|Ξ|z"),
+            ("The length is measured in the x- and y-directions.", "x|y"),
+            ("Names like X-ray and T-cell, and a one-to-one mapping.", ""),
+            ("Compare x_i, y² and x₁.", "x_i|y²|x₁"),
+            ("A method I use for a fiber’s FEM and XAI models.", ""),
+            ("See Fig. B and Section V, then read C. Smith on X-ray images.", ""),
+            ("See, e.g., the values of U, i.e., for x > 0.", "U|x > 0"),
+            ("Compare x, y, U.", "x|y|U"),
+            ("Bada, J.  L. & Protsch, R.  Proc.  natn.  Acad. Set  U.S.A", ""),
+            ("Rumelhart, D. E., Hinton, G. E. & Williams, R. J. in Parallel", ""),
+            (":N::.:ATU", ""),
+            (";Z;; :R:: ,X,...", ""),
+            ("See Fig. 2(a), Table V, and [12].", "2(a)|V|[12]"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut protected = vec![false; characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+            let marked: String = text.chars().zip(protected)
+                .map(|(glyph, keep)| if keep { glyph } else { '\0' }).collect();
+            let spans = marked.split('\0').filter(|span| !span.is_empty()).collect::<Vec<_>>();
+            assert_eq!(spans.join("|"), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn variable_modifiers_and_index_ranges_keep_their_math_boundaries() {
+        for (text, expected) in [
+            ("Repeat while δt < δt_min, then increase δt.", "δt < δt_min|δt"),
+            ("Let φ′ remain smaller than x″ and use y′′.", "φ′|x″|y′′"),
+            ("Use f′(x) = x″ and y′ + z′′.", "f′(x) = x″|y′ + z′′"),
+            ("Coordinates (i = 1, 2, ..., n) and (k=0,1,…,m).", "(i = 1, 2, ..., n)|(k=0,1,…,m)"),
+            ("Use (a) and (b) in the fiber’s design. Don't edit O'Brien.", ""),
+            ("Evaluate dy/dx and dθ/dt in 1D, 2D or 3D.", "dy/dx|dθ/dt|1D|2D|3D"),
+            ("We do not extract 3days, 3DV or 2 d as dimension labels.", "3|3|2|d"),
+            ("Take {ϕ_k} and {x_i,y_i} from {red, blue}; enter {7:4}.", "{ϕ_k}|{x_i,y_i}|7|4"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut protected = vec![false; characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+            let marked: String = text.chars().zip(protected)
+                .map(|(glyph, keep)| if keep { glyph } else { '|' }).collect();
+            let spans = marked.split('|').filter(|span| !span.is_empty()).collect::<Vec<_>>();
+            assert_eq!(spans.join("|"), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn arg_operators_require_a_mathematical_operand() {
+        for (expression, limits) in [
+            ("ϕmaxΞ = arg maxϕk∥ϕk∥2 Ξ", vec![1..5, 15..17, 19..20, 21..24]),
+            ("q = arg min∥y∥", vec![]),
+            ("x = argmin f(x)", vec![]),
+            ("argmax∥z∥", vec![]),
+        ] {
+            let text = format!("Use {expression} here.");
+            let (styles, characters) = make_line(&text);
+            let mut scripts = vec![false; characters.len()];
+            for limit in limits {
+                scripts[4 + limit.start..4 + limit.end].fill(true);
+            }
+            let mut protected = scripts.clone();
+            extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+                false, &[], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected)
+                .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, expression);
+        }
+        let text = "Compare min and max. Define arg min and argmax in words.";
+        let (styles, characters) = make_line(text);
+        let mut protected = vec![false; characters.len()];
+        extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+            &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+        assert!(!protected.contains(&true));
+    }
+
+    #[test]
+    fn displaced_numeric_indices_belong_to_the_whole_uppercase_symbol() {
+        for (word, shift, expected) in [("AB", -1.8, "AB21"), ("XYZ", -2.0, "XYZ21"), ("ABC", 2.0, "21"), ("Word", -1.8, "21")] {
+            let text = format!("Use {word}21 modes.");
+            let (styles, mut characters) = make_line(&text);
+            let start = 4 + word.len();
+            let mut scripts = vec![false; characters.len()];
+            scripts[start..start + 2].fill(true);
+            for glyph in &mut characters[start..start + 2] {
+                glyph.set_bounding_box(BoundingBox { y: shift, y2: shift + 7., ..*glyph.bounding_box() });
+            }
+            let mut protected = scripts.clone();
+            extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+                false, &[], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected)
+                .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, expected);
+        }
+    }
+
+    #[test]
+    fn wrapped_numeric_citation_keeps_only_its_internal_commas() {
+        use super::*;
+        let (styles, characters) = make_line("32, 17], 2D");
+        let mut paragraphs = classify_sample_paragraphs(styles, vec![characters], vec![], "plain text");
+        let (_, trailing) = make_line("32, 17], 2D");
+        paragraphs[0].compositions = vec![make_local_comp(trailing, true, Some(1), false, vec![]).unwrap()];
+        comma_formulas(&mut paragraphs).unwrap();
+        let parts = paragraphs[0].compositions.iter().filter_map(|part| match part {
+            LocalComposition::Formula(formula) => Some(formula_text(&formula.characters).unwrap()),
+            LocalComposition::Line { .. } => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(parts, ["32, 17]", " 2D"]);
+    }
+
+    #[test]
+    fn implicit_products_keep_coefficients_and_displaced_powers_after_fractions() {
+        for factor in ["µB", "μB", "εP", "ρv"] {
+            let text = format!("Take W = 13 {factor}2 in solution.");
+            let (styles, characters) = make_line(&text);
+            let mut scripts = vec![false; characters.len()];
+            scripts[14] = true;
+            let mut protected = scripts.clone();
+            extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+                false, &[9..11], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected)
+                .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, format!("W = 13 {factor}2"));
+        }
+        let text = "The abbreviation µm denotes a unit.";
+        let (styles, characters) = make_line(text);
+        let mut protected = vec![false; characters.len()];
+        extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+            &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+        assert!(!protected.contains(&true));
+    }
+
+    #[test]
+    fn sentence_final_variables_use_their_distinct_math_style() {
+        let text = "Choose Q. Then compare with C. Smith.";
+        let (mut styles, mut characters) = make_line(text);
+        let variable = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("Math".into()), font_size: Some(10.0),
+        });
+        characters[7].set_style(variable);
+        let mut protected = vec![false; characters.len()];
+        extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+            &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+        let retained: String = text.chars().zip(protected)
+            .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+        assert_eq!(retained, "Q");
+    }
+
+    #[test]
+    fn isolated_differentials_need_a_distinct_math_run() {
+        for (word, expected) in [("ds", "ds"), ("dl", "dl"), ("dx", "dx"), ("do", ""), ("de", "")] {
+            let text = format!("Take {word} and proceed.");
+            let (mut styles, mut characters) = make_line(&text);
+            let variable = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("Italic".into()), font_size: Some(10.0),
+            });
+            for separate in [false, true] {
+                if separate {
+                    for glyph in &mut characters[5..7] { glyph.set_style(variable); }
+                }
+                let mut protected = vec![false; characters.len()];
+                extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                    &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+                let retained: String = text.chars().zip(protected)
+                    .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+                assert_eq!(retained, if separate { expected } else { "" }, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn paired_set_braces_enclose_the_elements_and_carry_their_limits() {
+        for (text, expected) in [
+            ("Use {ϕk}dk=1 in the series.", "{ϕk}dk=1"),
+            ("Use {(xi,yi)}Ni=1 in the series.", "{(xi,yi)}Ni=1"),
+            ("Use {gj(xi)}Ni=1 in the series.", "{gj(xi)}Ni=1"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut scripts = vec![false; characters.len()];
+            let closing = text.chars().position(|glyph| glyph == '}').unwrap();
+            for (index, glyph) in text.chars().enumerate().take(closing) {
+                scripts[index] = "ijk".contains(glyph);
+            }
+            scripts[closing + 1..closing + 5].fill(true);
+            let mut protected = scripts.clone();
+            extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+                false, &[], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected)
+                .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn fraction_bars_join_interleaved_rows_to_the_surrounding_expression() {
+        for (numerator, denominator, scale, base) in [
+            ("x", "10", 1.0, 20.0), ("3sin(x)", "x+1", 0.75, 72.0), ("log2(x+1)", "5", 1.5, 470.0),
+        ] {
+            let width = numerator.len().max(denominator.len()) as f64;
+            let mut rows = Vec::new();
+            for (expression, elevation) in [(numerator, 0.2), (denominator, -1.2)] {
+                for (offset, glyph) in expression.chars().enumerate() {
+                    let column = offset as f64 + (width - expression.len() as f64) * 0.5;
+                    rows.push((column, elevation, glyph));
+                }
+            }
+            rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+            let prefix = "Use f(x) + ";
+            let body = rows.iter().map(|row| row.2).collect::<String>();
+            let text = format!("{prefix}{body} here");
+            let (styles, mut characters) = make_line(&text);
+            let range = prefix.len()..prefix.len() + rows.len();
+            let bar = BoundingBox { x: 50., x2: 50. + width * scale, y: base, y2: base };
+            for (glyph, (column, elevation, _)) in characters[range.clone()].iter_mut().zip(rows) {
+                let left = bar.x + column * scale;
+                let bottom = bar.y + elevation * scale;
+                let bounds = BoundingBox { x: left, y: bottom, x2: left + scale, y2: bottom + scale };
+                glyph.set_bounding_box(bounds);
+                if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() {
+                    *visual_bbox = bounds;
+                }
+            }
+            let fraction = super::fraction_range(&characters, &bar).unwrap();
+            assert_eq!(fraction, range);
+            let mut protected = vec![false; characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, false, false, &[fraction], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected).filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, format!("f(x) + {body}"));
+        }
+    }
+
+    #[test]
+    fn underlines_header_rules_and_table_gridlines_do_not_create_fractions() {
+        let (_, mut characters) = make_line("xy");
+        let bar = BoundingBox { x: 10.0, x2: 16.0, y: 50.0, y2: 50.0 };
+        for (upper, lower, column, width) in [
+            (52.0, 52.0, 10.0, 6.0), (39.0, 39.0, 10.0, 6.0), (45.0, 39.0, 10.0, 6.0),
+            (74.0, 39.0, 10.0, 6.0), (52.0, 39.0, 10.0, 36.0), (52.0, 39.0, 23.0, 6.0),
+        ] {
+            for (glyph, (left, bottom)) in characters.iter_mut().zip([(10.0, upper), (column, lower)]) {
+                let bounds = BoundingBox { x: left, x2: left + 6.0, y: bottom, y2: bottom + 10.0 };
+                glyph.set_bounding_box(bounds);
+                if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() {
+                    *visual_bbox = bounds;
+                }
+            }
+            assert_eq!(super::fraction_range(&characters, &BoundingBox { x2: bar.x + width, ..bar }), None);
+        }
+    }
+
+    #[test]
+    fn delta_variables_accept_displaced_indices_with_internal_commas() {
+        for (variable, index) in [("∆n", "eff,min"), ("Δp", "avg,ref"), ("∆ε", "signal,peak"), ("δt", "min")] {
+            let expression = format!("{variable}{index} > 1.0 × 10⁻³");
+            let text = format!("If {expression} then continue.");
+            let (mut styles, mut characters) = make_line(&text);
+            let small = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("CMR8".into()), font_size: Some(8.5),
+            });
+            let start = "If ".len() + variable.chars().count();
+            for glyph in &mut characters[start..start + index.len()] {
+                glyph.set_style(small);
+                glyph.set_bounding_box(BoundingBox { y: -1.5, y2: 7.0, ..*glyph.bounding_box() });
+            }
+            let mut scripts = vec![false; characters.len()];
+            let mut protected = scripts.clone();
+            super::protect_stacked_scripts(&characters, &mut protected, &mut scripts, &styles);
+            extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+                false, &[], &mut vec![Vec::new(); characters.len()]);
+            let retained: String = text.chars().zip(protected).filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(retained, expression);
+        }
+    }
+
+    #[test]
+    fn overlaid_lines_do_not_turn_the_first_letter_of_a_word_into_a_variable() {
+        for (text, next_letter) in [("c   opyright holder", 4), ("t >io", 3)] {
+            let (styles, mut characters) = make_line(text);
+            for index in [1, next_letter - 1] {
+                if text.as_bytes()[index] == b' ' {
+                    let visual_bbox = *characters[index].bounding_box();
+                    characters[index].set_payload(ParagraphFinderCharacterPayload::SyntheticSpace { visual_bbox });
+                }
+            }
+            characters[2].set_bounding_box(BoundingBox { x: 0., x2: 2., y: -10., y2: 0. });
+            for (start, expected) in [(1.16, false), (3.0, true)] {
+                characters[next_letter].set_bounding_box(BoundingBox { x: start, x2: start + 1., y: 0., y2: 10. });
+                let mut protected = vec![false; characters.len()];
+                extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                    &styles, false, false, false, &[], &mut vec![Vec::new(); characters.len()]);
+                assert_eq!(protected[0], expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn displaced_glyphs_do_not_split_relations_at_the_baseline() {
+        let text = "If nexven > 0 then continue.";
+        let (styles, characters) = make_line(text);
+        let mut scripts = vec![false; characters.len()];
+        scripts[4..9].fill(true);
+        let mut protected = scripts.clone();
+        extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+            false, &[], &mut vec![Vec::new(); characters.len()]);
+        let retained: String = text.chars().zip(protected)
+            .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+        assert_eq!(retained, "nexven > 0");
+    }
+
+    #[test]
+    fn matrix_assignment_keeps_script_commas_and_transpose_with_the_variable() {
+        let text = "X = [∆λ1, ∆λ2, ∆λ3]T is the input";
+        let (styles, characters) = make_line(text);
+        let scripts = text.chars().map(|glyph| "123,T".contains(glyph)).collect::<Vec<_>>();
+        let mut protected = scripts.clone();
+        extend_inline_protection(&characters, &mut protected, &scripts, &styles, false, false,
+            false, &[], &mut vec![Vec::new(); characters.len()]);
+        let retained: String = text.chars().zip(protected)
+            .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+        assert_eq!(retained, "X = [∆λ1, ∆λ2, ∆λ3]T");
+    }
+
+    #[test]
+    fn only_a_displaced_script_joins_the_variable_across_a_synthetic_space() {
+        let (mut styles, mut characters) = make_line("C j");
+        let smaller = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("CMR7".into()), font_size: Some(7.57),
+        });
+        let visual_bbox = *characters[1].bounding_box();
+        characters[1].set_payload(ParagraphFinderCharacterPayload::SyntheticSpace { visual_bbox });
+        characters[2].set_style(smaller);
+        for (baseline, expected) in [(-1.44, true), (0.0, false)] {
+            characters[2].set_bounding_box(BoundingBox { x: 2., x2: 3., y: baseline, y2: baseline + 7.57 });
+            let mut protected = [false; 3];
+            let mut corners = [false; 3];
+            super::protect_stacked_scripts(&characters, &mut protected, &mut corners, &styles);
+            assert_eq!(protected, [expected; 3]);
+            assert_eq!(corners[2], expected);
+        }
+    }
+
+    #[test]
+    fn caption_subscripts_keep_the_whole_equation_and_leave_normal_words_alone() {
+        let text = "(a) Nodd for TE and 3D; r1x = 1.65, then continue.";
+        let (mut styles, mut characters) = make_line(text);
+        let smaller = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("CMR8".into()), font_size: Some(8.5),
+        });
+        for (part, baseline) in [("odd", -2.4), ("E", 0.0), ("D", 0.0), ("1x", -1.5)] {
+            let start = text.find(part).unwrap();
+            for glyph in &mut characters[start..start + part.len()] {
+                glyph.set_style(smaller);
+                glyph.set_bounding_box(BoundingBox {
+                    y: baseline, y2: baseline + 8.5, ..*glyph.bounding_box()
+                });
+            }
+        }
+        let mut corners = vec![false; characters.len()];
+        let mut protected = vec![false; characters.len()];
+        super::protect_stacked_scripts(&characters, &mut protected, &mut corners, &styles);
+        let retained = |flags: &[bool]| text.chars().zip(flags)
+            .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect::<String>();
+        assert_eq!(retained(&corners), "odd1x");
+        assert_eq!(retained(&protected), "Noddr1x");
+        extend_inline_protection(&characters, &mut protected, &corners, &styles, false, true,
+            false, &[], &mut vec![Vec::new(); characters.len()]);
+        assert_eq!(retained(&protected), "(a)Nodd3Dr1x = 1.65");
+    }
+
+    #[test]
+    fn detached_operator_follows_its_visible_line_and_original_neighbors() {
+        for (symbol, shift, gap, belongs_below) in [
+            ('∑', -2.0, false, true), ('∏', -2.0, false, true), ('∫', -2.0, false, true),
+            ('∑', 11.0, false, false), ('∑', -2.0, true, false), ('P', -2.0, false, false),
+        ] {
+            let (_, mut upper) = make_line("of");
+            let (_, mut lower) = make_line(&format!("g={symbol}N"));
+            let mut operator = lower.remove(2);
+            let bounds = *operator.bounding_box();
+            operator.set_bounding_box(BoundingBox { y: 8.0, y2: 18.0, ..bounds });
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = operator.payload_mut() {
+                *visual_bbox = BoundingBox { y: shift, y2: shift + 10.0, ..bounds };
+            }
+            upper.insert(1, operator);
+            if gap { lower.remove(1); }
+            let (_, mut spacing) = make_line(" ");
+            let mut space = spacing.remove(0);
+            space.set_payload(ParagraphFinderCharacterPayload::SyntheticSpace { visual_bbox: bounds });
+            lower.insert(lower.len() - 1, space);
+            let result = joined_math_lines(upper, lower);
+            let expected_upper = if belongs_below { "of".to_owned() } else { format!("o{symbol}f") };
+            let expected_lower = if gap { "g N".to_owned() } else if belongs_below { format!("g= {symbol}N") } else { "g= N".to_owned() };
+            assert_eq!(super::formula_text(&result[0]).unwrap(), expected_upper);
+            assert_eq!(super::formula_text(&result[1]).unwrap(), expected_lower);
+        }
+    }
+
+    fn joined_math_lines(upper: Vec<ParagraphFinderCharacter>, lower: Vec<ParagraphFinderCharacter>) -> Vec<Vec<ParagraphFinderCharacter>> {
+        use super::{LocalComposition, attach_detached_math, make_local_comp};
+        let mut lines = vec![make_local_comp(upper, false, None, false, vec![]).unwrap(),
+            make_local_comp(lower, false, None, false, vec![]).unwrap()];
+        attach_detached_math(&mut lines);
+        lines.into_iter().map(|line| {
+            let LocalComposition::Line { characters, .. } = line else { unreachable!() };
+            characters
+        }).collect()
+    }
+
+    #[test]
+    fn detached_norm_across_paragraphs_belongs_to_one_formula_not_a_list_marker() {
+        use super::*;
+        let (styles, mut lower) = make_line("∥∥λ∥∥");
+        let (_, mut upper) = make_line("new term");
+        for (position, destination) in [(3, upper.len()), (0, 0)] {
+            let mut top = lower.remove(position);
+            let bottom = lower[position].bounding_box();
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = top.payload_mut() {
+                *visual_bbox = BoundingBox { y: 9.35, y2: 19.35, ..*bottom };
+            }
+            upper.insert(destination, top);
+        }
+        let paragraphs = classify_sample_paragraphs(styles, vec![upper, lower], vec![], "list_item");
+        let [LocalComposition::Line { characters, .. }] = paragraphs[0].compositions.as_slice()
+            else { panic!("the upper paragraph still contains math") };
+        assert_eq!(formula_text(characters).unwrap(), "new term");
+        let [LocalComposition::Formula(norm)] = paragraphs[1].compositions.as_slice()
+            else { panic!("the norm was split across objects") };
+        assert_eq!(formula_text(&norm.characters).unwrap(), "∥∥λ∥∥");
+        assert!(!norm.protection_reasons.contains(&FormulaProtectionReason::ListMarker));
+    }
+
+    fn classify_sample_paragraphs(styles: StylePool, lines: Vec<Vec<ParagraphFinderCharacter>>,
+        mut curves: Vec<super::ParagraphFinderCurve>, label: &str) -> Vec<super::LocalParagraph> {
+        use super::*;
+        use babeldoc_ir::{DebugId, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphId, ParagraphLayoutRole, ParagraphOcrState};
+        let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typography-metrics.ttf");
+        let fonts = vec![("Test".into(), font)];
+        struct FullCoverage;
+        impl fh::FontCoverage for FullCoverage {
+            fn has_char(&self, _: &str) -> bool { true }
+        }
+        let mut config = StylesAndFormulasConfig::from_font_paths(fonts.clone(), vec![], vec![], fonts, None).unwrap();
+        config.font_mapper = std::sync::Arc::new(FullCoverage);
+        let bounds = BoundingBox { x: 0., y: -20., x2: 100., y2: 20. };
+        let page = ParagraphFinderIrPage::new(PageNumber(0), PageObjectId(1), bounds, PageOcrSignals::default(),
+            vec![], vec![], vec![], styles, vec![], vec![], vec![], vec![], vec![], curves.clone(), vec![]);
+        let mut paragraphs = lines.into_iter().enumerate().map(|(index, characters)| {
+            let text = formula_text(&characters).unwrap();
+            let origin = ParagraphOrigin::DocumentText { debug_id: DebugId(format!("sample-{index}")), layout_id: LayoutId(1),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label.into() };
+            let source = ParagraphFinderParagraph::new(vec![], ParagraphId(index as u32), origin, Some(bounds), None, vec![],
+                RenderScope::PageMainStream, Some(text), false, false, None, ParagraphOcrState::VisibleVector, None);
+            LocalParagraph { source, has_debug_id: true, compositions: vec![make_local_comp(characters, false, None, false, vec![]).unwrap()] }
+        }).collect::<Vec<_>>();
+        classify(&page, &FontPool::default(), &config, &mut paragraphs).unwrap();
+        comma_formulas(&mut paragraphs).unwrap();
+        merge_formulas(&mut paragraphs).unwrap();
+        assign_elements(&mut paragraphs, &mut curves, &mut Vec::new()).unwrap();
+        paragraphs
+    }
+
+    #[test]
+    fn fraction_keeps_the_inner_product_comma_and_the_fraction_bar() {
+        use super::*;
+        use babeldoc_ir::{CurveKind, CtmId};
+        let (styles, mut characters) = make_line("∥⟨x1∥,2Ly⟩2");
+        let positions = [(0., -7.), (2., 2.), (4., -7.), (5., 2.), (8., -7.), (9., 2.),
+            (12., -4.), (12., -9.), (12., 2.), (16., 2.), (16., -10.)];
+        for (glyph, (left, bottom)) in characters.iter_mut().zip(positions) {
+            let height = if matches!(left, 12. | 16.) && bottom < 0. { 4. } else { 7. };
+            let bounds = BoundingBox { x: left, y: bottom, x2: left + 4., y2: bottom + height };
+            glyph.set_bounding_box(bounds);
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() {
+                *visual_bbox = bounds;
+            }
+        }
+        let bar = BoundingBox { x: 1., y: 0., x2: 21., y2: 0. };
+        assert_eq!(fraction_range(&characters, &bar), Some(0..characters.len()));
+        let curve = ParagraphFinderCurve::new(bar, GraphicStateId(0), None, RenderScope::PageMainStream,
+            RenderOrder::Original { order: 22, sub: 0 }, CtmId(0), CurveKind::Path { fill_background: false,
+                stroke_path: true, evenodd: false, primitive_rect: None, segments: vec![], render_in_normal_mode: true });
+        let paragraphs = classify_sample_paragraphs(styles, vec![characters], vec![curve], "plain text");
+        let [LocalComposition::Formula(fraction)] = paragraphs[0].compositions.as_slice()
+            else { panic!("a comma split the fraction") };
+        assert_eq!(fraction.curves.len(), 1);
+        assert_eq!(formula_text(&fraction.characters).unwrap(), "∥⟨x1∥,2Ly⟩2");
+    }
+
+    #[test]
+    fn inner_product_keeps_its_comma_but_not_the_following_separator() {
+        use super::*;
+        let (styles, characters) = make_line("Take ⟨u, v⟩, then proceed.");
+        let paragraphs = classify_sample_paragraphs(styles, vec![characters], vec![], "plain text");
+        let formulas = paragraphs[0].compositions.iter().filter_map(|part| match part {
+            LocalComposition::Formula(formula) => Some(formula_text(&formula.characters).unwrap()),
+            LocalComposition::Line { .. } => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(formulas, ["⟨u, v⟩"]);
+    }
+
+    #[test]
+    fn detached_norm_joins_both_halves_in_original_order() {
+        let (_, mut upper) = make_line("defining");
+        let (_, mut lower) = make_line("∥∥ϕ∥∥");
+        for (position, destination) in [(3, upper.len()), (0, 0)] {
+            let mut top = lower.remove(position);
+            let bottom = lower[position].bounding_box();
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = top.payload_mut() {
+                *visual_bbox = BoundingBox { y: 9.35, y2: 19.35, ..*bottom };
+            }
+            upper.insert(destination, top);
+        }
+        let result = joined_math_lines(upper, lower);
+        assert_eq!(super::formula_text(&result[0]).unwrap(), "defining");
+        assert_eq!(super::formula_text(&result[1]).unwrap(), "∥∥ϕ∥∥");
+        for (index, glyph) in result[1].iter().enumerate() {
+            assert_eq!(*glyph.render_order(), RenderOrder::Original { order: index as i64, sub: 0 });
+        }
+    }
+
+    #[test]
+    fn detached_norm_does_not_move_prose_or_unrelated_strokes() {
+        for (text, offset, height) in [("||", 0., 9.35), ("ff", 0., 9.35), ("∥x∥", 0., 9.35),
+            ("∥∥", 0., 12.), ("∥∥", 1., 9.35), ("∥∥", 0., 0.)] {
+            let (_, mut lower) = make_line(text);
+            let mut top = lower.remove(0);
+            let bottom = lower.last().unwrap().bounding_box();
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = top.payload_mut() {
+                *visual_bbox = BoundingBox { x: bottom.x + offset, x2: bottom.x2 + offset, y: height, y2: height + 10.0 };
+            }
+            assert_eq!(joined_math_lines(vec![top], lower).len(), 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn detached_hats_follow_the_letter_below_them_without_splitting_text_above() {
+        for (upper_text, lower_text, accent_index, expected) in [
+            ("ˆ", "ki and ki", 0, vec!["ki and kˆi"]),
+            ("sect\u{302}ion", "Xi", 4, vec!["section", "X\u{302}i"]),
+        ] {
+            let (_, mut upper) = make_line(upper_text);
+            let (_, lower) = make_line(lower_text);
+            let target = lower[lower.len() - 2].bounding_box();
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = upper[accent_index].payload_mut() {
+                *visual_bbox = BoundingBox { y: 10.4, y2: 11.5, ..*target };
+            }
+            let texts = joined_math_lines(upper, lower).iter().map(|characters|
+                super::formula_text(characters).unwrap()).collect::<Vec<_>>();
+            assert_eq!(texts, expected);
+        }
+    }
+
+    #[test]
+    fn spaced_decimal_after_a_comparison_keeps_its_point_with_the_digits() {
+        for (text, expected) in [
+            ("The score is exceeding 0. 950. And this shows", "0. 950"),
+            ("The score is greater than 0. 85, so", "0. 85"),
+            ("The score is above 0. 2023 was different.", "02023"),
+            ("The score is above 0. 950 samples passed.", "0950"),
+            ("We set it to 0. 125 samples remain.", "0125"),
+            ("0. 950 samples", "0950"),
+            ("See Fig. 10. 950 trials.", "10950"),
+            ("The score is below 0.950.", "0.950"),
+        ] {
+            let (styles, characters) = make_line(text);
+            let mut protected = vec![false; characters.len()];
+            let mut reasons = vec![Vec::new(); characters.len()];
+            extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
+                &styles, false, false, false, &[], &mut reasons);
+            assert_eq!(reasons.iter().flatten().any(|reason| *reason == super::FormulaProtectionReason::SpacedDecimal),
+                expected.contains(". "), "{text}");
+            let literal: String = text.chars().zip(protected)
+                .filter_map(|(glyph, keep)| keep.then_some(glyph)).collect();
+            assert_eq!(literal, expected, "{text}");
+        }
     }
 
     #[test]
@@ -1775,7 +2862,9 @@ mod layout_regression_tests {
             &styles,
             false,
             false,
-            None,
+            false,
+            &[],
+            &mut vec![Vec::new(); characters.len()],
         );
 
         let protected = text

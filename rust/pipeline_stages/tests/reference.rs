@@ -25,6 +25,24 @@ fn bibliography_quantities_keep_their_units_and_decimal_parts() {
 }
 
 #[test]
+fn bibliography_preserves_year_suffixes_article_codes_and_volume_series() {
+    for (source, expected) in [
+        ("Seasonal change. Journal 12, e4827 (2019b).", vec!["12", "e4827", "2019b"]),
+        ("Growth rates. Journal B71-A, 8–12 (2020a, 2020c).", vec!["B71-A", "8–12", "2020a", "2020c"]),
+        ("Imaging. Proceedings 24, 83412Q–1–83412Q–6.", vec!["24", "83412Q–1–83412Q–6"]),
+        ("Title. Journal, Art. no. 76543R, 2024.", vec!["Art. no. 76543R", "2024"]),
+        ("Title. Journal, vol. B71-A, Art. no. e143.", vec!["vol. B71-A", "Art. no. e143"]),
+        ("Paper. Journal vol.9,no.4, Apr.2020, Art. no.00318.", vec!["vol.9", "no.4", "Apr.2020", "Art. no.00318"]),
+        ("Second paper. J. Soc., pp.35–38, Sept.2021b.", vec!["pp.35–38", "Sept.2021b"]),
+        ("The slope may change in May. See Fig. 6.", vec!["6"]),
+        ("Compare 2DNet and 3d imaging at the 11th edition of 3DV.", vec![]),
+    ] {
+        let fields: Vec<_> = reference_metadata_ranges(source).into_iter().map(|range| &source[range]).collect();
+        assert_eq!(fields, expected, "{source}");
+    }
+}
+
+#[test]
 fn unchanged_reference_links_reuse_the_input_buffer() {
     for source in [
         "J. Zhang. Measurement of μ. https://doi.org/10.1234/example (2026).",

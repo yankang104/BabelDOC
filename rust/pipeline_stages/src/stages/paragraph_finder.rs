@@ -899,6 +899,27 @@ pub fn process_with(
     Ok(document.into_paragraph_finder(pf_pages))
 }
 
+fn split_margin_role<'page>(line: &BoundingBox, layouts: &'page [ParagraphFinderLayoutRegion]) -> Option<&'page str> {
+    let mut regions = Vec::new();
+    for layout in layouts {
+        let label = layout.class_name().as_str();
+        if label == "fallback_line" { continue; }
+        let bounds = layout.bounding_box();
+        let overlap = line.x2.min(bounds.x2) - line.x.max(bounds.x);
+        let height = line.y2.min(bounds.y2) - line.y.max(bounds.y);
+        if overlap <= 0. || height <= 0.5 * (line.y2 - line.y).min(bounds.y2 - bounds.y) { continue; }
+        if !matches!(label, "abandon" | "header" | "page_header" | "page_header_hybrid" |
+            "footer" | "page_footer" | "page_footer_hybrid") {
+            return None;
+        }
+        if overlap > 0.5 * (bounds.x2 - bounds.x) {
+            regions.push((bounds, label));
+        }
+    }
+    let left = regions.iter().min_by(|first, second| first.0.x2.total_cmp(&second.0.x2))?;
+    regions.iter().any(|(bounds, _)| bounds.x >= left.0.x2).then_some(left.1)
+}
+
 fn clipped_line_layouts(layouts: &[ParagraphFinderLayoutRegion], crop: &BoundingBox) -> HashMap<LayoutId, Layout> {
     let semantic = layouts.iter().filter(|layout| matches!(layout.class_name().as_str(),
         "figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "title" | "doc_title" |
@@ -908,6 +929,11 @@ fn clipped_line_layouts(layouts: &[ParagraphFinderLayoutRegion], crop: &Bounding
     layouts.iter().filter(|layout| layout.class_name() == "fallback_line").filter_map(|line| {
         let b = line.bounding_box();
         if b.x2 <= b.x || b.y2 <= b.y { return None; }
+        if (b.y2 > crop.y2 - margin || b.y < crop.y + margin)
+            && let Some(role) = split_margin_role(b, layouts)
+        {
+            return Some((*line.id(), Layout::new(*line.id(), role)));
+        }
         let target = semantic.iter().filter_map(|layout| {
             let a = layout.bounding_box();
             let width = b.x2.min(a.x2) - b.x.max(a.x);
@@ -951,6 +977,27 @@ fn cut_inside_word(a: &WorkingParagraph, b: &WorkingParagraph) -> bool {
         && last.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_alphabetic()))
 }
 
+fn separates_inline_indices(head: &WorkingParagraph, part: &WorkingParagraph, tail: &WorkingParagraph) -> bool {
+    let (Some(left), [separator], Some(right)) = (
+        head.direct_chars.last(), part.direct_chars.as_slice(), tail.direct_chars.first(),
+    ) else { return false; };
+    if separator.char_unicode_cow().as_deref() != Some(",") || *separator.vertical()
+        || !is_body_layout_label(&head.raw_layout_label) || !is_body_layout_label(&part.raw_layout_label)
+    {
+        return false;
+    }
+    let bounds = separator.bounding_box();
+    let size = bounds.y2 - bounds.y;
+    let aligned = |glyph: &ParagraphFinderCharacter, gap: f64| {
+        let neighbor = glyph.bounding_box();
+        !*glyph.vertical() && gap.abs() < 0.12 * size
+            && (neighbor.y - bounds.y).abs() <= 0.05 * size
+            && (neighbor.y2 - bounds.y2).abs() <= 0.05 * size
+            && glyph.char_unicode_cow().is_some_and(|text| text.chars().all(char::is_alphanumeric))
+    };
+    aligned(left, bounds.x - left.bounding_box().x2) && aligned(right, right.bounding_box().x - bounds.x2)
+}
+
 fn aligned_wrap(prev: &WorkingParagraph, part: &WorkingParagraph) -> bool {
     let (Some(end), Some(start)) = (prev.direct_chars.last(), part.direct_chars.first()) else {
         return false;
@@ -982,7 +1029,7 @@ fn rejoin_word_ends(paras: &mut Vec<WorkingParagraph>) {
                 && cut_inside_word(part, next);
             let wrapped = part.raw_layout_label == "fallback_line" && is_body_layout_label(&prev.raw_layout_label)
                 && cut_inside_word(part, next) && aligned_wrap(prev, part);
-            if letter || clipped || wrapped {
+            if letter || clipped || wrapped || separates_inline_indices(prev, part, next) {
                 let mut middle = paras.remove(i);
                 let mut tail = paras.remove(i);
                 let head = &mut paras[i - 1];
@@ -1616,6 +1663,33 @@ mod masthead_tests {
     }
 
     #[test]
+    fn split_margin_regions_share_their_role_without_absorbing_content() {
+        for (role, baseline, scale) in [("abandon", 756., 1.), ("page_header", 756., 2.), ("footer", 32., 0.5)] {
+            let region = |id, label: &str, left, bottom, right, top| ParagraphFinderLayoutRegion::new(
+                LayoutId(id), BoundingBox { x: left * scale, y: bottom * scale, x2: right * scale, y2: top * scale }, label.into(),
+            );
+            let crop = BoundingBox { x: 0., y: 0., x2: 600. * scale, y2: 800. * scale };
+            let mut regions = vec![
+                region(1, role, 50., baseline - 6., 150., baseline + 8.),
+                region(2, "fallback_line", 55., baseline, 500., baseline + 12.),
+            ];
+            assert!(clipped_line_layouts(&regions, &crop).is_empty());
+            regions.push(region(3, role, 420., baseline + 2., 510., baseline + 11.));
+            let lines = clipped_line_layouts(&regions, &crop);
+            let margin = &lines[&LayoutId(2)];
+            assert_eq!(margin.id, LayoutId(2));
+            assert_eq!(margin.name, role);
+            for content in ["plain text", "title", "formula", "figure_caption"] {
+                regions.push(region(4, content, 175., baseline, 390., baseline + 12.));
+                assert!(clipped_line_layouts(&regions, &crop).is_empty());
+                regions.pop();
+            }
+            regions[2] = region(3, role, 52., baseline, 146., baseline + 9.);
+            assert!(clipped_line_layouts(&regions, &crop).is_empty());
+        }
+    }
+
+    #[test]
     fn a_clipped_body_row_keeps_both_ends_but_never_bridges_columns() {
         let region = |id, label: &str, x, y, x2, y2| ParagraphFinderLayoutRegion::new(
             LayoutId(id), BoundingBox { x, y, x2, y2 }, label.into(),
@@ -1705,6 +1779,43 @@ mod masthead_tests {
             rejoin_word_ends(&mut p);
             assert_eq!(p.len(), count);
             if count == 1 { assert_eq!(text_chars(&p[0].direct_chars), "structural design"); }
+        }
+    }
+
+    #[test]
+    fn detached_subscript_comma_stays_with_its_neighbors_on_the_same_baseline() {
+        let fragment = |owner, text: &str, left, width, baseline| {
+            let mut glyphs = row_at(text, "", baseline, left, width).characters().clone();
+            for glyph in &mut glyphs {
+                glyph.set_bounding_box(BoundingBox { y2: baseline + 6.65, ..*glyph.bounding_box() });
+            }
+            WorkingParagraph {
+                layout_id: LayoutId(owner), raw_layout_label: "plain text".into(), debug_id: "ABCDE".into(),
+                direct_chars: glyphs, lines: vec![], bounding_box: None, scope: RenderScope::PageMainStream,
+                unicode: None, vertical: false, first_line_indent: false, render_order: None,
+            }
+        };
+        for (owner, baseline, start, mark, expected) in [
+            (1, 104.775, 103.525, ",", 1),
+            (1, 103.0, 103.525, ",", 3),
+            (1, 104.775, 108.0, ",", 3),
+            (4, 104.775, 103.525, ",", 3),
+            (1, 104.775, 103.525, "*", 3),
+        ] {
+            let mut punctuation = fragment(3, mark, 101.676, 1.663, baseline);
+            punctuation.direct_chars[0].set_style(babeldoc_ir::StyleId(1));
+            let mut paragraphs = vec![
+                fragment(1, "eff", 95.126, 2.183, 104.775),
+                punctuation,
+                fragment(owner, "min in perfect accordance", start, 3., 104.775),
+                fragment(3, "The benchmark", 58.1, 4., 95.645),
+            ];
+            rejoin_word_ends(&mut paragraphs);
+            assert_eq!(paragraphs.len(), expected + 1, "{mark} at {baseline}, {start}");
+            if expected == 1 {
+                assert_eq!(text_chars(&paragraphs[0].direct_chars), "eff,min in perfect accordance");
+                assert_eq!(text_chars(&paragraphs[1].direct_chars), "The benchmark");
+            }
         }
     }
 

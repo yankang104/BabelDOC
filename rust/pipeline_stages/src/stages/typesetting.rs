@@ -111,6 +111,23 @@ struct LocalFormula {
 }
 
 impl LocalFormula {
+    fn close_decimal_gap(&mut self) -> Result<(), StageError> {
+        let gap = self.pdf_character.iter().position(|glyph| glyph.char_unicode.as_deref() == Some(" "))
+            .ok_or_else(|| StageError::failed("spaced decimal has no gap"))?;
+        let space = self.pdf_character.remove(gap);
+        let fractional_digits = &mut self.pdf_character[gap..];
+        let shift = fractional_digits[0].r#box.x - space.r#box.x;
+        for digit in fractional_digits {
+            digit.r#box.x -= shift;
+            digit.r#box.x2 -= shift;
+            let bounds = need(digit.visual_bbox.as_mut(), "formula character has no visual box")?;
+            bounds.x -= shift;
+            bounds.x2 -= shift;
+        }
+        self.r#box.x2 -= shift;
+        Ok(())
+    }
+
     fn avoid_translated_glyph(&mut self, previous: &TypesettingUnit) -> Result<(), StageError> {
         if self.x_offset >= 0. || previous.unicode.is_none() || previous.calc_is_space() {
             return Ok(());
@@ -1518,6 +1535,11 @@ impl Typesetting {
                         .try_get(*id)
                         .ok_or_else(|| StageError::failed("formula missing in FormulaPool"))?;
                     let mut formula = read_formula(f, styles);
+                    if matches!(p.translation_outcome(), ParagraphTranslationOutcome::Translated { .. })
+                        && f.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::SpacedDecimal)
+                    {
+                        formula.close_decimal_gap()?;
+                    }
                     if let Some(previous) = out.last() {
                         formula.avoid_translated_glyph(previous)?;
                     }
@@ -1871,11 +1893,16 @@ impl Typesetting {
     // Latin cap-height boxes can be much shorter than one translated CJK line.
     // Reserve space for the following line (including a raised bold run) and
     // limit upward movement to the nearest obstacle in the same column.
-    fn heading_limits(&self, page: &TypesettingIrPage, index: usize, b: &BoundingBox,
+    fn short_line_limits(&self, page: &TypesettingIrPage, index: usize, b: &BoundingBox,
                       plan: ParagraphPlan, units: &[TypesettingUnit]) -> Option<(f64, f64)> {
-        if !self.is_cjk || !matches!(plan.role, Some(Role::Heading | Role::Title)) { return None; }
+        if !self.is_cjk { return None; }
         let size = units.iter().filter_map(|u| u.font_size).max_by(f64::total_cmp)?;
-        if b.y2 - b.y >= 1.6 * size { return None; }
+        let required_height = match plan.role {
+            Some(Role::Heading | Role::Title) => 1.6 * size,
+            Some(Role::Body) if !plan.byline => size - 0.1,
+            _ => return None,
+        };
+        if b.y2 - b.y >= required_height { return None; }
         let crop = self.visible_bounds(page);
         let mut ceiling = crop.y2.min(b.y2 + size);
         let mut floor = crop.y;
@@ -1996,7 +2023,7 @@ impl Typesetting {
             else { 0.95 * preferred };
         let minimum = if plan.byline { 0.8 } else { 0.1 };
         let segments = if plan.byline { Self::byline_segments(page, b, units) } else { Vec::new() };
-        let heading = self.heading_limits(page, exclude_para_idx, &b, plan, units);
+        let mut line_limits = self.short_line_limits(page, exclude_para_idx, &b, plan, units);
         let title_width = self.uniform_title_width(plan, first_line_indent, units)?;
         while scale >= minimum {
             if let Some(width) = title_width {
@@ -2028,7 +2055,7 @@ impl Typesetting {
                 trial
             };
             if let Ok((mut placed, mut fit)) = trial {
-                if fit && let Some((floor, ceiling)) = heading {
+                if fit && let Some((floor, ceiling)) = line_limits {
                     let mut bottom = f64::INFINITY;
                     let mut top = b.y2;
                     for u in &mut placed {
@@ -2037,12 +2064,12 @@ impl Typesetting {
                         bottom = bottom.min(visible.y);
                         top = top.max(visible.y2);
                     }
-                    let lift = floor - bottom;
-                    if top + lift.max(0.) > ceiling + 0.01 {
+                    let lowest_shift = floor - bottom;
+                    let highest_shift = ceiling - top;
+                    if lowest_shift > highest_shift + 0.01 {
                         fit = false;
-                    } else if lift > 0.01 {
-                        // Re-run placement so inline glyphs and formulas move together.
-                        b.y2 += lift;
+                    } else if lowest_shift > 0.01 || highest_shift < -0.01 {
+                        b.y2 += lowest_shift.max(0.).min(highest_shift);
                         *expanded_box = true;
                         continue;
                     }
@@ -2096,7 +2123,7 @@ impl Typesetting {
             let smaller = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
             if (flexible_body || smaller < expansion_threshold) && !plan.single_line && !plan.byline && expand < 2 {
                 let mut expanded = false;
-                if expand == 0 && heading.is_none() {
+                if expand == 0 && line_limits.is_none() {
                     let y = self.conflict(&b, page, exclude_para_idx, true) + 2.;
                     if y < b.y {
                         b.y = y;
@@ -2109,6 +2136,7 @@ impl Typesetting {
                     let x = plan.column_right.map_or(x, |right| right.min(x));
                     if plan.alignment == Alignment::Left && x > b.x2 {
                         b.x2 = x;
+                        line_limits = self.short_line_limits(page, exclude_para_idx, &b, plan, units);
                         *expanded_box = true;
                         expanded = true;
                     }
@@ -3382,6 +3410,24 @@ mod tests {
             is_passthrough_unit: false,
         };
         let area = BoundingBox { x: 0., y: 0., x2: 15., y2: 23. };
+        {
+            use babeldoc_ir::{PageNumber, PageObjectId, PageOcrSignals};
+            let line = BoundingBox { x: 0., y: 1., x2: 40., y2: 9. };
+            let crop = BoundingBox { y: 0., ..line };
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop,
+                PageOcrSignals::default(), vec![], vec![], StylePool::default(), FormulaPool::default(),
+                vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let marker = BoundingBox { x: 0., y: 0., x2: 5., y2: 10.4 };
+            let number = TypesettingUnit::from_formula(LocalFormula {
+                r#box: marker, pdf_character: vec![glyph("3.", marker)], pdf_curve: vec![], pdf_form: vec![],
+                x_offset: 0., y_offset: 0., x_advance: 0.,
+            }, RenderScope::PageMainStream);
+            let mut reference = [number, letter(), letter()];
+            let plan = ParagraphPlan { role: Some(Role::Body), ..Default::default() };
+            let (scale, _, fits) = typesetter.optimal_on_box(&mut page, 0, Some(line), false, false,
+                &mut reference, 1., true, false, &mut false, &mut false, plan).unwrap();
+            assert!(fits && (0.8..=0.85).contains(&scale), "reference scale {scale}");
+        }
         for (depth, fits) in [(0., true), (9., false)] {
             let nominal = BoundingBox { x: 0., y: -depth, x2: 5., y2: 18. };
             let formula = TypesettingUnit::from_formula(LocalFormula {
@@ -3462,15 +3508,23 @@ mod tests {
             script: vec![], fallback: vec![] };
         let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
             false, HashMap::new());
-        let crop = BoundingBox { x: 0., y: 0., x2: 100., y2: 110. };
-        for (label, height, rule_y, graphic_left, full_size, expanded) in [
-            ("plain text", 34., 64., 35., true, false),
-            ("list_item", 20., 58., 35., true, true),
-            ("plain text", 20., 78., 35., false, false),
-            ("list_item", 20., 58., 10., false, false),
+        let right = BoundingBox { x: 35., y: 40., x2: 55., y2: 80.2 };
+        let below = BoundingBox { x: 10., x2: 30., ..right };
+        let upper_right = BoundingBox { y: 101., y2: 110., ..right };
+        for (label, height, rule_y, graphic, column_right, page_top, repeats, full_size, expanded) in [
+            ("plain text", 34., 64., right, 30., 110., 6, true, false),
+            ("list_item", 20., 58., right, 30., 110., 6, true, true),
+            ("plain text", 20., 78., right, 30., 110., 6, false, false),
+            ("list_item", 20., 58., below, 30., 110., 6, false, false),
+            ("plain text", 5.8, 92.2, right, 30., 110., 1, true, true),
+            ("plain text", 5.8, 92.2, right, 30., 100., 1, false, false),
+            ("plain text", 9.984, 88., right, 30., 100., 1, true, false),
+            ("plain text", 5.8, 70., right, 30., 110., 1, true, false),
+            ("plain text", 5.8, 92.2, right, 55., 110., 4, true, true),
+            ("plain text", 5.8, 92.2, upper_right, 55., 110., 4, false, false),
         ] {
+            let crop = BoundingBox { x: 0., y: 0., x2: 100., y2: page_top };
             let bounds = BoundingBox { x: 10., y: 100. - height, x2: 30., y2: 100. };
-            let graphic = BoundingBox { x: graphic_left, y: 40., x2: graphic_left + 20., y2: 80.2 };
             let layouts = vec![babeldoc_ir::TypesettingLayoutRegion::new(LayoutId(1), graphic, "figure".into())];
             let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
                 vec![], vec![], StylePool::default(), FormulaPool::default(), layouts, vec![], vec![], vec![],
@@ -3480,7 +3534,7 @@ mod tests {
                 RenderOrder::Original { order: 1, sub: 0 }, CtmId(0), None,
                 CurveKind::Path { fill_background: false, stroke_path: true, evenodd: false, primitive_rect: None,
                     segments: vec![], render_in_normal_mode: true }));
-            let text = "中文".repeat(6);
+            let text = "中文".repeat(repeats);
             let units = text.chars().map(|c| TypesettingUnit::from_unicode(c.to_string(), face.clone(), 10.,
                 LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
                 RenderScope::PageMainStream, false)).collect();
@@ -3491,23 +3545,27 @@ mod tests {
                 ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
                     path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
                 ParagraphTypesettingOutcome::PassthroughPreserved));
-            let plan = ParagraphPlan { column_right: Some(bounds.x2), ..page_plans(&page, crop, 0, &HashMap::new())[0] };
+            let plan = ParagraphPlan { column_right: Some(column_right), ..page_plans(&page, crop, 0, &HashMap::new())[0] };
             let mut prepared = PreparedParagraphUnits { units, ..Default::default() };
             let (scale, fitted) = typesetter.measure_paragraph(&mut page, 0, &mut prepared, plan).unwrap();
             assert!(fitted, "{label} at height {height}");
-            assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
             assert_eq!(*page.paragraphs()[0].bounding_box(), Some(bounds));
             page.paragraphs_mut()[0].set_optimal_scale(Some(scale));
             typesetter.render_paragraph(&mut page, 0, &mut prepared, GraphicStateId(0), plan).unwrap();
             let paragraph = &page.paragraphs()[0];
-            assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
-            assert_eq!(paragraph.content().len(), 12);
+            assert_eq!(paragraph.content().len(), 2 * repeats);
             assert!(paragraph.bounding_box().unwrap().y >= rule_y + 2.);
             for item in paragraph.content() {
                 let TypesettingParagraphContent::RenderedCharacter { value } = item else { panic!() };
                 assert!(value.bounding_box().y >= rule_y + 2.);
+                assert!(value.bounding_box().y2 <= page_top);
+                let glyph = value.bounding_box();
+                assert!(glyph.x2 <= graphic.x || glyph.x >= graphic.x2 || glyph.y >= graphic.y2 || glyph.y2 <= graphic.y,
+                    "glyph {glyph:?} intersects graphic {graphic:?}");
                 assert_eq!(page.styles().get(*value.style()).font_size, Some(10. * scale));
             }
+            assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
+            assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
         }
     }
 

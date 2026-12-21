@@ -793,6 +793,7 @@ enum FormulaProtectionReason {
     BboxMismatch,
     CornerMark,
     ListMarker,
+    SpacedDecimal,
 }
 
 #[object(generated_at = StylesAndFormulas)]

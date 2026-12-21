@@ -418,7 +418,7 @@ impl PassageBatch {
     ) -> String {
         self.pending = failures.iter().map(|(id, _)| *id).collect();
         let mut correction = String::from(
-            "\nTranslate only the supplied items. Keep every original marker exactly once in source order. Do not output page or column separators.",
+            "\nTranslate only the supplied items. Keep tags in order. Copy each placeholder exactly once with its clause in the same item. Do not output page or column separators.",
         );
         for (index, (_, rejection)) in failures.iter().enumerate() {
             if let Some(instruction) = rejection.cause.repair_instruction() {

@@ -1273,6 +1273,18 @@ fn is_pdf_delimiter(b: u8) -> bool {
     b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b)
 }
 
+#[test]
+fn decode_named_math_symbols_without_a_unicode_entry() {
+    for (name, symbol) in [
+        ("hatwide", "\u{302}"), ("hatwider", "\u{302}"), ("prime", "′"),
+        ("summationdisplay", "∑"), ("summationtext", "∑"), ("P", "P"), ("vextenddouble", "∥"),
+        ("bracketleftBigg", "["), ("bracketrightBigg", "]"), ("Delta1", "Δ"), ("Lambda1", "Λ"),
+    ] {
+        assert_eq!(glyph_name_unicode(name).as_deref(), Some(symbol), "{name}");
+    }
+    assert_eq!(glyph_name_unicode("unmappedglyph"), None);
+}
+
 fn glyph_name_unicode(name: &str) -> Option<String> {
     let name = name.split('.').next()?;
     if name.contains('_') {
@@ -1284,6 +1296,17 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
     }
     if let Some(value) = GLYPH_LIST.get(name).and_then(|v| v.as_str()) {
         return Some(value.to_owned());
+    }
+    match name {
+        "hatwide" | "hatwider" => return Some("\u{302}".to_owned()),
+        "prime" => return Some("′".to_owned()),
+        "summationtext" | "summationdisplay" => return Some("∑".to_owned()),
+        "vextenddouble" => return Some("∥".to_owned()),
+        "bracketleftbig" | "bracketleftBig" | "bracketleftbigg" | "bracketleftBigg" => return Some("[".to_owned()),
+        "bracketrightbig" | "bracketrightBig" | "bracketrightbigg" | "bracketrightBigg" => return Some("]".to_owned()),
+        "Delta1" => return Some("Δ".to_owned()),
+        "Lambda1" => return Some("Λ".to_owned()),
+        _ => {}
     }
     if let Some(hex) = name.strip_prefix("uni") {
         if !hex.is_empty() && hex.len() % 4 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {

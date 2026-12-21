@@ -218,6 +218,7 @@ pub enum FormulaProtectionReason {
     BboxMismatch,
     CornerMark,
     ListMarker,
+    SpacedDecimal,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ParagraphLayoutRole {
