@@ -1835,23 +1835,23 @@ impl Typesetting {
     }
 
     fn obstacles<'page>(bounds: &BoundingBox, page: &'page TypesettingIrPage, exclude_para_idx: usize)
-        -> impl Iterator<Item = BoundingBox> + 'page {
+        -> impl Iterator<Item = (BoundingBox, Option<usize>)> + 'page {
         let mut boxes = Vec::new();
         for (index, paragraph) in page.paragraphs().iter().enumerate() {
             if index == exclude_para_idx {
                 continue;
             }
             if let Some(neighbor) = paragraph.bounding_box() && !same_box(neighbor, bounds) {
-                boxes.push(*neighbor);
+                boxes.push((*neighbor, Some(index)));
             }
         }
         for label in page.debug_labels() {
             let label_box = label.bounding_box();
             if !same_box(label_box, bounds) {
-                boxes.push(*label_box);
+                boxes.push((*label_box, None));
             }
         }
-        boxes.into_iter().chain(Self::fixed_obstacles(page))
+        boxes.into_iter().chain(Self::fixed_obstacles(page).map(|area| (area, None)))
     }
 
     fn fixed_obstacles(page: &TypesettingIrPage) -> impl Iterator<Item = BoundingBox> + '_ {
@@ -1877,7 +1877,7 @@ impl Typesetting {
         let crop = self.visible_bounds(page);
         let mut limit = if bottom { crop.y } else { crop.x2 - (crop.x2 - crop.x) * 0.1 };
         let (cx, cy, cx2, cy2) = (b.x, b.y, b.x2, b.y2);
-        for candidate in Self::obstacles(b, page, exclude_para_idx) {
+        for (candidate, _) in Self::obstacles(b, page, exclude_para_idx) {
             let (x, y, x2, y2) = (candidate.x, candidate.y, candidate.x2, candidate.y2);
             if bottom {
                 if y <= cy && y2 < cy2 && x < cx2 && x2 > cx {
@@ -1894,7 +1894,7 @@ impl Typesetting {
     // Reserve space for the following line (including a raised bold run) and
     // limit upward movement to the nearest obstacle in the same column.
     fn short_line_limits(&self, page: &TypesettingIrPage, index: usize, b: &BoundingBox,
-                      plan: ParagraphPlan, units: &[TypesettingUnit]) -> Option<(f64, f64)> {
+                      plan: ParagraphPlan, units: &[TypesettingUnit]) -> Option<(f64, f64, bool)> {
         if !self.is_cjk { return None; }
         let size = units.iter().filter_map(|u| u.font_size).max_by(f64::total_cmp)?;
         let required_height = match plan.role {
@@ -1906,15 +1906,35 @@ impl Typesetting {
         let crop = self.visible_bounds(page);
         let mut ceiling = crop.y2.min(b.y2 + size);
         let mut floor = crop.y;
-        for r in Self::obstacles(b, page, index) {
+        let list = page.paragraphs().get(index).and_then(list_group);
+        let mut shared_gap = false;
+        for (r, neighbor) in Self::obstacles(b, page, index) {
             if r.x >= b.x2 || r.x2 <= b.x { continue; }
+            if let (Some(group), Some(row)) = (list, neighbor)
+                && let ParagraphOrigin::DocumentText { layout_id, .. } = page.paragraphs()[row].origin()
+                && *layout_id == group
+            {
+                let neighbor = &page.paragraphs()[row];
+                let r = neighbor.source_bounding_box().unwrap();
+                let share = if *neighbor.ocr_state() == babeldoc_ir::ParagraphOcrState::BackgroundOcr
+                    && list_group(neighbor).is_none() { 0.75 } else { 0.5 };
+                if r.y2 <= b.y + 0.1 {
+                    floor = floor.max(b.y - (b.y - r.y2) * share + 0.025 * size);
+                } else if r.y >= b.y2 - 0.1 {
+                    ceiling = ceiling.min(b.y2 + (r.y - b.y2) * share - 0.025 * size);
+                } else {
+                    continue;
+                }
+                shared_gap = true;
+                continue;
+            }
             if r.y2 <= b.y + 0.1 {
                 floor = floor.max(r.y2 + (0.25 * size).clamp(1.5, 3.));
             } else if r.y >= b.y2 - 0.1 {
                 ceiling = ceiling.min(r.y - 2.);
             }
         }
-        (floor > b.y2 - 1.5 * size).then_some((floor, ceiling.max(b.y2)))
+        (floor > b.y2 - 1.5 * size).then_some((floor, ceiling.max(b.y2), shared_gap))
     }
 
     // Small inline identity badges and their URI rectangles are fixed PDF
@@ -2013,9 +2033,10 @@ impl Typesetting {
         }
         let mut scale = initial;
         let skip = default_line_spacing(self.is_cjk);
-        let flexible_body = self.is_cjk && plan.role == Some(Role::Body)
+        let flexible_leading = self.is_cjk && matches!(plan.role, Some(Role::Body | Role::Caption))
             && !plan.single_line && !plan.byline && !is_non_retryable;
-        let has_body_formula = flexible_body && units.iter().any(|unit| unit.formula.is_some());
+        let flexible_body = flexible_leading && plan.role == Some(Role::Body);
+        let has_formula = flexible_leading && units.iter().any(|unit| unit.formula.is_some());
         let mut expand = 0;
         let preferred = plan.preferred_scale.unwrap_or(1.);
         let expansion_threshold = if preferred > 1. { preferred }
@@ -2046,21 +2067,30 @@ impl Typesetting {
                 let mut place = |leading, compact_formulas| self.layout(units, &b, clip, scale, leading, indent, english,
                     if apply { plan.alignment } else { Alignment::Left }, !plan.single_line, compact_formulas);
                 let mut trial = place(if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip }, false);
-                if flexible_body && scale > 0.8 {
-                    for (leading, compact_formulas) in [(1.35, false), (1.2, has_body_formula)] {
+                if flexible_leading && scale > 0.8 {
+                    for (leading, compact_formulas) in [(1.35, false), (1.2, has_formula)] {
                         if !matches!(trial, Ok((_, false))) { break; }
                         trial = place(leading, compact_formulas);
+                    }
+                    if has_formula && matches!(trial, Ok((_, false))) {
+                        trial = place(1.1, true);
                     }
                 }
                 trial
             };
             if let Ok((mut placed, mut fit)) = trial {
-                if fit && let Some((floor, ceiling)) = line_limits {
+                if fit && let Some((floor, ceiling, shared_gap)) = line_limits {
                     let mut bottom = f64::INFINITY;
-                    let mut top = b.y2;
-                    for u in &mut placed {
-                        if u.is_space() { continue; }
-                        let visible = u.visible_box()?;
+                    let mut top = f64::NEG_INFINITY;
+                    let mut occupied = Vec::new();
+                    for unit in &mut placed {
+                        if shared_gap {
+                            unit.collect_ink(&mut occupied)?;
+                        } else if !unit.is_space() {
+                            occupied.push(unit.visible_box()?);
+                        }
+                    }
+                    for visible in occupied {
                         bottom = bottom.min(visible.y);
                         top = top.max(visible.y2);
                     }
@@ -2120,7 +2150,11 @@ impl Typesetting {
                 return Ok((scale, Vec::new(), false));
             }
             if scale == minimum { break; }
-            let smaller = (scale - if scale > 0.6 { 0.05 } else { 0.1 }).max(minimum);
+            let step = if scale <= 0.6 { 0.1 }
+                else if matches!(line_limits, Some((_, _, true)))
+                    && *page.paragraphs()[exclude_para_idx].ocr_state() == babeldoc_ir::ParagraphOcrState::BackgroundOcr { 0.01 }
+                else { 0.05 };
+            let smaller = (scale - step).max(minimum);
             if (flexible_body || smaller < expansion_threshold) && !plan.single_line && !plan.byline && expand < 2 {
                 let mut expanded = false;
                 if expand == 0 && line_limits.is_none() {
@@ -2857,6 +2891,11 @@ impl Typesetting {
 
             }
         }
+        if self.is_cjk && self.style_for(Some(Role::Body)).scale.is_none() {
+            for page in pages {
+                align_list_sizes(page);
+            }
+        }
         Ok(())
     }
 
@@ -3339,6 +3378,41 @@ fn record_scale(
     }
 }
 
+fn list_group(paragraph: &TypesettingParagraph) -> Option<babeldoc_ir::LayoutId> {
+    match paragraph.origin() {
+        ParagraphOrigin::DocumentText { layout_id, raw_layout_label, .. }
+            if crate::shared::layout_helper::is_list_item(Some(raw_layout_label)) => Some(*layout_id),
+        _ => None,
+    }
+}
+
+fn align_list_sizes(page: &mut TypesettingIrPage) {
+    let list_layouts = page.paragraphs().iter().filter_map(list_group).collect::<HashSet<_>>();
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for (index, paragraph) in page.paragraphs().iter().enumerate() {
+        let scanned = *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::BackgroundOcr;
+        if let ParagraphOrigin::DocumentText { layout_id, raw_layout_label, .. } = paragraph.origin()
+            && list_layouts.contains(layout_id)
+            && (list_group(paragraph).is_some() || scanned && raw_layout_label == "plain text")
+            && matches!(paragraph.translation_outcome(), ParagraphTranslationOutcome::Translated { .. })
+            && let Some(size) = paragraph.style().and_then(|style| page.styles().get(style).font_size)
+            && let Some(scale) = *paragraph.optimal_scale()
+        {
+            groups.entry((*layout_id, scanned)).or_default().push((index, size, scale));
+        }
+    }
+    for ((_, scanned), rows) in groups {
+        let target = rows.iter().map(|(_, size, scale)| size * scale).min_by(f64::total_cmp).unwrap();
+        let smallest = rows.iter().map(|(_, size, _)| *size).min_by(f64::total_cmp).unwrap();
+        for (index, size, scale) in rows {
+            let reference = if scanned && size <= 1.12 * smallest { smallest } else { size };
+            if target >= 0.85 * reference && target < size * scale {
+                page.paragraphs_mut()[index].set_optimal_scale(Some(target / size));
+            }
+        }
+    }
+}
+
 fn body_scale_is_comparable(
     role: Option<Role>,
     has_translated_prose: bool,
@@ -3428,6 +3502,23 @@ mod tests {
                 &mut reference, 1., true, false, &mut false, &mut false, plan).unwrap();
             assert!(fits && (0.8..=0.85).contains(&scale), "reference scale {scale}");
         }
+        {
+            use babeldoc_ir::{PageNumber, PageObjectId, PageOcrSignals};
+            let bounds = BoundingBox { x: 0., y: 0., x2: 20., y2: 33.5 };
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), bounds,
+                PageOcrSignals::default(), vec![], vec![], StylePool::default(), FormulaPool::default(),
+                vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let symbol = BoundingBox { x: 0., y: 0., x2: 18., y2: 8. };
+            let formula = TypesettingUnit::from_formula(LocalFormula {
+                r#box: symbol, pdf_character: vec![glyph("z", symbol)], pdf_curve: vec![], pdf_form: vec![],
+                x_offset: 0., y_offset: 0., x_advance: 0.,
+            }, RenderScope::PageMainStream);
+            let mut units = [letter(), letter(), letter(), letter(), formula, letter(), letter(), letter(), letter()];
+            let plan = ParagraphPlan { role: Some(Role::Body), ..Default::default() };
+            let (scale, _, fits) = typesetter.optimal_on_box(&mut page, 0, Some(bounds), false, false,
+                &mut units, 1., true, false, &mut false, &mut false, plan).unwrap();
+            assert!(fits && scale == 1., "tight formula paragraph scale {scale}");
+        }
         for (depth, fits) in [(0., true), (9., false)] {
             let nominal = BoundingBox { x: 0., y: -depth, x2: 5., y2: 18. };
             let formula = TypesettingUnit::from_formula(LocalFormula {
@@ -3513,6 +3604,7 @@ mod tests {
         let upper_right = BoundingBox { y: 101., y2: 110., ..right };
         for (label, height, rule_y, graphic, column_right, page_top, repeats, full_size, expanded) in [
             ("plain text", 34., 64., right, 30., 110., 6, true, false),
+            ("figure_caption", 34., 64., right, 30., 110., 6, true, false),
             ("list_item", 20., 58., right, 30., 110., 6, true, true),
             ("plain text", 20., 78., right, 30., 110., 6, false, false),
             ("list_item", 20., 58., below, 30., 110., 6, false, false),
@@ -3566,6 +3658,66 @@ mod tests {
             }
             assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
             assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
+        }
+    }
+
+    #[test]
+    fn neighboring_list_rows_share_the_gap_between_short_source_boxes() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphLayoutRole, ParagraphOcrState, TranslationPath};
+
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let crop = BoundingBox { x: 0., y: 0., x2: 180., y2: 120. };
+        for (spacing, height, full_size) in [(11., 8.8, true), (7., 6.8, false)] {
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
+                vec![], vec![], StylePool::default(), FormulaPool::default(), vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let style = page.styles_mut().push(CharacterStyle { graphic_state: GraphicStateId(0),
+                font_key: Some("Test".into()), font_size: Some(10.) });
+            for number in 0..3 {
+                let top = 95. - spacing * f64::from(number);
+                let bounds = BoundingBox { x: 20., y: top - height, x2: 100., y2: top };
+                page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(number),
+                    ParagraphOrigin::DocumentText { debug_id: DebugId(number.to_string()), layout_id: LayoutId(3),
+                        layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "list_item".into() },
+                    Some(bounds), Some(bounds), Some(style), vec![], RenderScope::PageMainStream, Some("中文".into()),
+                    None, false, false, None, ParagraphOcrState::VisibleVector, None,
+                    ParagraphTranslationOutcome::Translated { path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
+                    ParagraphTypesettingOutcome::PassthroughPreserved));
+            }
+            let units = "中文".chars().map(|letter| TypesettingUnit::from_unicode(letter.to_string(), face.clone(), 10.,
+                LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                RenderScope::PageMainStream, false)).collect();
+            let plan = page_plans(&page, crop, 0, &HashMap::new())[1];
+            let mut prepared = PreparedParagraphUnits { units, ..Default::default() };
+            let (scale, fitted) = typesetter.measure_paragraph(&mut page, 1, &mut prepared, plan).unwrap();
+            assert!(fitted);
+            assert_eq!(scale == 1., full_size, "spacing {spacing}, scale {scale}");
+            for (row, fitted_scale) in page.paragraphs_mut().iter_mut().zip([1., 0.95, 1.]) {
+                row.set_optimal_scale(Some(fitted_scale));
+            }
+            align_list_sizes(&mut page);
+            assert!(page.paragraphs().iter().all(|row| *row.optimal_scale() == Some(0.95)));
+            for (index, size) in [7.6, 7., 7.2].into_iter().enumerate() {
+                let style = page.styles_mut().push(CharacterStyle { graphic_state: GraphicStateId(0),
+                    font_key: Some("Test".into()), font_size: Some(size) });
+                let row = &page.paragraphs()[index];
+                let scanned = TypesettingParagraph::new(vec![], *row.id(), row.origin().clone(),
+                    *row.bounding_box(), *row.source_bounding_box(), Some(style), vec![], RenderScope::PageMainStream,
+                    Some("中文".into()), Some(0.90), false, false, None, ParagraphOcrState::BackgroundOcr, None,
+                    row.translation_outcome().clone(), ParagraphTypesettingOutcome::PassthroughPreserved);
+                page.paragraphs_mut()[index] = scanned;
+            }
+            align_list_sizes(&mut page);
+            for row in page.paragraphs() {
+                let size = page.styles().get(row.style().unwrap()).font_size.unwrap();
+                assert!((size * row.optimal_scale().unwrap() - 6.3).abs() < 0.01);
+            }
         }
     }
 

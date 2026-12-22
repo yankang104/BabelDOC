@@ -5,7 +5,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::generated::{
     BoundingBox, CharacterStyle, ClipId, ClipNode, CtmId, FontId, FontResource, FormulaId,
@@ -49,7 +49,7 @@ impl_pool_index!(
 /// Generic append-only pool with typed ID indexing (`C1`, `F1`).
 ///
 /// Entries are immutable once pushed; there is intentionally no `get_mut`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AppendOnlyPool<T, Id> {
     entries: Vec<T>,
@@ -149,6 +149,12 @@ pub struct StylePool {
 impl PartialEq for StylePool {
     fn eq(&self, other: &Self) -> bool {
         self.entries == other.entries
+    }
+}
+
+impl<'de> Deserialize<'de> for StylePool {
+    fn deserialize<Reader: serde::Deserializer<'de>>(reader: Reader) -> Result<Self, Reader::Error> {
+        Vec::deserialize(reader).map(Self::from_vec)
     }
 }
 
@@ -260,8 +266,10 @@ impl StylesAndFormulasIrPage {
 /// Plain immutable formula entry stored in per-page `FormulaPool` (`F1`).
 ///
 /// `StylesAndFormulas`-only `line_id` stays stage-local and is not stored in the pool.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Formula {
+    pub expression: Option<String>,
+    pub continues_previous: bool,
     pub bounding_box: BoundingBox,
     pub characters: Vec<StylesAndFormulasCharacter>,
     pub curves: Vec<StylesAndFormulasCurve>,

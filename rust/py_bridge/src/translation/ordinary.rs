@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::{
-    callbacks::{self, CancelFlag, ProgressError, PythonProgress, PythonService, Recorder},
+    callbacks::{self, CancelFlag, ProgressError, PythonService, Recorder},
     font_mapper::FontMapperHandle,
     translation_service::{BodyRequests, TranslatorPoolPair},
 };
@@ -21,6 +21,7 @@ use babeldoc_ir::{
 use babeldoc_pipeline_stages::shared::layout_helper::{is_same_style_except_font, reference_entry_label};
 use babeldoc_pipeline_stages::stages::styles_and_formulas::is_named_identifier;
 use babeldoc_pipeline_stages::translation::{formula_text, reference};
+use babeldoc_pipeline_stages::translation::math_request::{MathRequest, ReadOnlyMath, context_tokens};
 use babeldoc_pipeline_stages::translation::ordinary::{
     self as stage, build_content_filter_hint_paragraph,
     build_passthrough_outcome, build_skipped_translation_outcome,
@@ -229,6 +230,7 @@ impl FontStyleLookupError {
 fn build_input(
     paragraph: &StylesAndFormulasParagraph,
     page: &StylesAndFormulasIrPage,
+    absolute_page: usize,
     document: &StylesAndFormulasIrDocument,
     service: &Bound<'_, PyAny>,
     regex: &mut RegexService<'_>,
@@ -297,25 +299,44 @@ fn build_input(
 
     let mut parts = Vec::new();
     let mut placeholders = Vec::new();
-    let mut next_id = (paragraph.id().0 as i64) * 1000 + (page.page_number().0 as i64) * 1_000_000 + 1;
-    for (index, composition) in content.iter().enumerate() {
-        match composition {
+    let mut next_id = (paragraph.id().0 as i64) * 1000 + (absolute_page as i64) * 1_000_000 + 1;
+    let mut next_index = 0;
+    for group in content.chunk_by(|_, current| matches!(current,
+        StylesAndFormulasParagraphContent::Formula { id } if page.formulas().get(*id).continues_previous)) {
+        let index = next_index;
+        next_index += group.len();
+        match &group[0] {
             StylesAndFormulasParagraphContent::Formula { id } => {
                 let formula = page.formulas().get(*id);
-                let hint_source = !formula.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
+                let mut last = formula;
+                let mut hint_source = !formula.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
                 let is_list_marker = formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::ListMarker);
-                let source_chars = if is_list_marker {
+                let mut source_chars = if is_list_marker {
                     raw_character_text(&formula.characters)
                 } else if formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::SpacedDecimal) {
                     raw_character_text(&formula.characters).replacen(". ", ".", 1)
                 } else {
                     character_text(&formula.characters)
                 };
+                let mut expression = if group.len() > 1 {
+                    formula.expression.clone()
+                } else {
+                    formula_text::inline_value(formula, page.styles(), &source_chars)
+                };
+                for continuation in &group[1..] {
+                    let StylesAndFormulasParagraphContent::Formula { id } = continuation else { unreachable!() };
+                    last = page.formulas().get(*id);
+                    hint_source &= !last.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
+                    source_chars.push_str(&character_text(&last.characters));
+                    expression = expression.zip(last.expression.as_ref()).map(|(mut head, tail)| {
+                        head.push(' ');
+                        head.push_str(tail);
+                        head
+                    });
+                }
                 let show_value = patterns.inline_values && !is_list_marker && hint_source
                     && (!is_reference || is_named_identifier(source_chars.trim()));
-                let placeholder = if show_value
-                    && let Some(value) = formula_text::inline_value(formula, page.styles(), &source_chars)
-                {
+                let mut placeholder = if show_value && let Some(value) = expression {
                     stage::inline_placeholder(&unicode, next_id, index, &source_chars, &value)
                 } else {
                     stage::formula_placeholder(
@@ -329,13 +350,14 @@ fn build_input(
                         is_list_marker,
                     ).map_err(access)?
                 };
+                placeholder.composition_range.end = next_index;
                 next_id = placeholder.id + 1;
                 let mut marker = placeholder.token.clone();
                 if show_value {
                     if formula.characters.first().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
                         marker.insert(0, ' ');
                     }
-                    if formula.characters.last().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
+                    if last.characters.last().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
                         marker.push(' ');
                     }
                 }
@@ -368,7 +390,11 @@ fn build_input(
                             return Ok(None);
                         }
                     };
-                    preserve_style |= run_traits != base_traits || !is_same_style_except_font(
+                    let separator = index > 0
+                        && matches!(content[index - 1], StylesAndFormulasParagraphContent::Formula { .. })
+                        && matches!(content.get(next_index), Some(StylesAndFormulasParagraphContent::Formula { .. }))
+                        && source_text.chars().all(|symbol| symbol.is_whitespace() || matches!(symbol, ',' | ';' | '，' | '；' | '、'));
+                    preserve_style |= (!separator && run_traits != base_traits) || !is_same_style_except_font(
                         Some(run),
                         Some(base),
                         document.graphic_states(),
@@ -572,6 +598,7 @@ pub(crate) struct Job {
     pub(crate) box_y2: Option<f64>,
     pub(crate) title_paragraph: bool,
     pub(crate) token_count: usize,
+    pub(crate) math_context: Option<serde_json::Value>,
     pub(crate) title: Option<(String, String)>,
     pub(crate) local_title: Option<(String, String)>,
     pub(crate) eligible: bool,
@@ -932,6 +959,8 @@ pub(crate) fn collect(
     llm_only_recent_title_admission: bool,
     translate_references: bool,
 ) -> PyResult<(Vec<Job>, Vec<usize>, usize)> {
+    let math_index = root.math_index(document);
+    let page_offset = root.page_offset();
     let mut jobs = Vec::new();
     let mut count = 0;
     let mut page_lengths = Vec::new();
@@ -983,6 +1012,7 @@ pub(crate) fn collect(
         }
     }
     for (page_index, page) in document.pages().iter().enumerate() {
+        let absolute_page = page_offset + page.page_number().0 as usize;
         let paragraph_len = page.paragraphs().len();
         page_lengths.push(paragraph_len);
         let font_styles = PageFontMaps::new(page, document.fonts());
@@ -1031,6 +1061,7 @@ pub(crate) fn collect(
                     paragraph: paragraph_index,
                     debug_id,
                     token_count: 0,
+                    math_context: None,
                     unicode_present: unicode.is_some(),
                     layout_label: label,
                     cid,
@@ -1093,8 +1124,9 @@ pub(crate) fn collect(
                     || text.trim().eq_ignore_ascii_case("references")
                     || text.trim().eq_ignore_ascii_case("bibliography")
                 );
-                let protected_source = !translatable_reference
-                    && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text));
+                let protected_source = math_index.is_display_part(absolute_page, paragraph_index)
+                    || (!translatable_reference
+                        && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text)));
                 let (input, fallback_input, fallback_missing_font_style) = if protected_source {
                     (None, None, None)
                 } else if vertical {
@@ -1105,6 +1137,7 @@ pub(crate) fn collect(
                     let input = build_input(
                         paragraph,
                         page,
+                        absolute_page,
                         document,
                         service,
                         regex,
@@ -1123,6 +1156,7 @@ pub(crate) fn collect(
                     let fallback_input = build_input(
                         paragraph,
                         page,
+                        absolute_page,
                         document,
                         service,
                         regex,
@@ -1136,6 +1170,11 @@ pub(crate) fn collect(
                     (input, fallback_input, deferred_fallback_font_style)
                 };
                 let eligible = input.is_some();
+                let math_context = if patterns.inline_values && eligible && !translatable_reference {
+                    math_index.for_paragraph(absolute_page, paragraph_index)
+                } else {
+                    None
+                };
                 let passes_llm_filters = debug_id.is_some()
                     && text.chars().count() >= min_text_length
                     && !cid
@@ -1156,7 +1195,9 @@ pub(crate) fn collect(
                     page: page_index,
                     paragraph: paragraph_index,
                     debug_id,
-                    token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text),
+                    token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text)
+                        + context_tokens(math_context.as_ref()),
+                    math_context,
                     unicode_present: !protected_source,
                     layout_label: label,
                     cid,
@@ -1185,6 +1226,7 @@ pub(crate) fn collect(
                     paragraph: paragraph_index,
                     debug_id,
                     token_count: 0,
+                    math_context: None,
                     unicode_present: false,
                     layout_label: label,
                     cid,
@@ -1324,6 +1366,19 @@ pub fn process(
         config.getattr("debug")?.extract::<bool>()? || !config.getattr("working_dir")?.is_none();
     let glossaries = root.get_glossaries_for_translation(auto_extract);
     let roles = stage::role_block(custom_prompt.as_deref(), &lang_out);
+    let single_prompt = move |job: &Job, input: &stage::TranslateInput, text: &str, math_context: Option<&serde_json::Value>| {
+        let context = stage::context_block(
+            job.title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
+            job.local_title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
+            add_formula_hint.then(|| formula_hint(input)).flatten().as_deref(),
+            math_context,
+        );
+        stage::render_prompt(
+            &roles, &lang_out, &stage::glossary_block(job.glossary_text(input), &glossaries),
+            &context, text,
+        )
+    };
+    let page_offset = root.page_offset();
     let recorder = Recorder::for_dispatcher(py, dispatcher.bind(py));
     let service = PythonService {
         dispatcher,
@@ -1367,10 +1422,11 @@ pub fn process(
             let mut current_page = None;
             let mut submitted = 0usize;
             let mut response_by_id = HashMap::new();
+            let mut repairs = HashMap::<(usize, usize), (String, MathRequest)>::new();
             let mut jobs = dispatch_jobs.iter();
             // Keep one waiting request per worker so the gate can immediately refill,
             // without queuing an entire book ahead of completed paragraphs.
-            loop {
+            'dispatch: loop {
                 while page_error.is_none() && !requests.stopped() && tasks.len() < workers.saturating_mul(2) {
                     let Some(job) = jobs.next() else { break };
                     if current_page != Some(job.page) {
@@ -1401,25 +1457,7 @@ pub fn process(
                     slot.llm_translate_trackers
                         .push(stage::LlmTracking::default());
                     let request_text = if supports_llm {
-                        let context = stage::context_block(
-                            job.title
-                                .as_ref()
-                                .map(|(id, text)| (id.as_str(), text.as_str())),
-                            job.local_title
-                                .as_ref()
-                                .map(|(id, text)| (id.as_str(), text.as_str())),
-                            add_formula_hint
-                                .then(|| formula_hint(input))
-                                .flatten()
-                                .as_deref(),
-                        );
-                        let prompt = stage::render_prompt(
-                            &roles,
-                            &lang_out,
-                            &stage::glossary_block(job.glossary_text(input), &glossaries),
-                            &context,
-                            &input.text,
-                        );
+                        let prompt = single_prompt(job, input, &input.text, job.math_context.as_ref());
                         if let Some(track) = slot.llm_translate_trackers.last_mut() {
                             track.input = prompt.clone();
                         }
@@ -1429,7 +1467,7 @@ pub fn process(
                     };
                     let admitted = spawn_request(
                         &mut tasks, Arc::clone(&pool), requests.clone(), job.clone(), request_text, supports_llm,
-                        flag.clone(), progress.clone(),
+                        flag.clone(),
                     );
                     submitted += 1;
                     if submitted <= workers {
@@ -1438,31 +1476,85 @@ pub fn process(
                     tokio::task::yield_now().await;
                 }
                 let Some(joined) = tasks.join_next().await else { break };
-                let Some((job, result)) = joined.map_err(access)?? else { continue };
+                let Some((mut job, result)) = joined.map_err(access)?? else { continue };
+                let key = (job.page, job.paragraph);
                 let slot = &mut tracking.page[job.page].paragraph[job.paragraph];
                 let input = job.input.as_ref().expect("admitted input");
                 slot.pdf_unicode = Some(job.text.clone());
                 slot.input = Some(input.text.clone());
                 slot.original_placeholders = input.original_tokens.clone();
                 slot.placeholders = tracking_placeholders(input);
-                let response = match result {
+                let mut response = match result {
                     RequestOutcome::ContentFilter => {
-                        response_by_id.insert((job.page, job.paragraph), AppliedOutcome::ContentFilter);
+                        response_by_id.insert(key, AppliedOutcome::ContentFilter);
+                        progress.report(1, None).map_err(ProgressError::into_python)?;
                         continue;
                     }
                     RequestOutcome::Response(response) => response,
                 };
+                let repair = repairs.remove(&key);
+                let context = match &repair {
+                    Some((_, retry)) => retry.context.as_ref(),
+                    None => job.math_context.as_ref(),
+                };
                 let mut accepted = true;
-                for (page, paragraph, input, text) in expanded_job_output(&job, input, response.raw.as_deref()) {
+                let mut corrected = None;
+                for (page, paragraph, part, text) in expanded_job_output(&job, input, response.raw.as_deref()) {
                     let src = &source_document.pages()[page].paragraphs()[paragraph];
                     let slot = &mut tracking.page[page].paragraph[paragraph];
-                    let applied = apply_output(src, input, text.as_deref(), TranslationPath::Ordinary, slot)?.0;
+                    let restored = text.as_deref().map(|reply| {
+                        ReadOnlyMath::restore_single(part, reply, context)
+                    }).transpose();
+                    let (applied, failure) = match restored {
+                        Ok(output) => apply_output(src, part, output.as_deref(), TranslationPath::Ordinary, slot)?,
+                        Err(issue) => (AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText), Some((issue, None))),
+                    };
+                    let protected = context.is_some() || !part.placeholders.is_empty();
+                    if supports_llm && !job.is_reference() && protected
+                        && let Some((issue, _)) = failure
+                        && !matches!(issue, stage::OutputError::Unchanged { .. } | stage::OutputError::NoTranslatedText)
+                        && let Some(reply) = text.as_deref()
+                    {
+                        let can_retry = repair.is_none() && !requests.stopped();
+                        let page_number = page_offset + source_document.pages()[page].page_number().0 as usize + 1;
+                        log::warn!(target: "babeldoc.translation",
+                            "page={page_number} paragraph={} stage=ordinary reason={} retry={can_retry}",
+                            job.paragraph + 1, issue.code());
+                        let track = slot.llm_translate_trackers.last_mut().unwrap();
+                        track.output = reply.to_owned();
+                        track.has_error = true;
+                        track.error_message = issue.code().into();
+                        track.fallback_to_translate = can_retry;
+                        if can_retry {
+                            let mut retry = MathRequest::new(input, job.math_context.clone());
+                            retry.shorten_copy_errors(input, reply);
+                            let prompt = single_prompt(&job, input, &retry.text, retry.context.as_ref());
+                            slot.llm_translate_trackers.push(stage::LlmTracking { input: prompt.clone(), ..Default::default() });
+                            job.token_count = retry.tokens();
+                            repairs.insert(key, (response.request.text, retry));
+                            drop(spawn_request(&mut tasks, Arc::clone(&pool), requests.clone(), job.clone(), prompt, true, flag.clone()));
+                            continue 'dispatch;
+                        }
+                    }
+                    if !job.is_reference() && let AppliedParagraph::Translated { text: output, .. } = &applied
+                        && text.as_deref() != Some(output)
+                    {
+                        corrected = Some(output.clone());
+                    }
                     accepted &= applied.send_draft(drafts.as_ref(), page, paragraph, src)?;
                     response_by_id.insert((page, paragraph), AppliedOutcome::Response(applied));
+                }
+                if let Some((original, _)) = repair {
+                    response.request.text = original;
+                    response.hit = false;
+                }
+                if corrected.is_some() {
+                    response.raw = corrected;
                 }
                 if accepted && !response.hit {
                     Python::attach(|py| response.commit(translator_service.bind(py)))?;
                 }
+                progress.report(1, None).map_err(ProgressError::into_python)?;
             }
             if let Some(error) = page_error {
                 return Err(error);
@@ -1675,7 +1767,6 @@ fn spawn_request(
     input: String,
     llm: bool,
     flag: CancelFlag,
-    progress: PythonProgress,
 ) -> oneshot::Receiver<()> {
     let (admitted_tx, admitted_rx) = oneshot::channel();
     tasks.spawn(async move {
@@ -1702,7 +1793,6 @@ fn spawn_request(
                 return Err(crate::callbacks::BridgeError::new_err(message));
             }
         };
-        progress.report(1, None).map_err(ProgressError::into_python)?;
         Ok(Some((job, result)))
     });
     admitted_rx

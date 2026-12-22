@@ -1,7 +1,52 @@
 use babeldoc_pipeline_stages::translation::llm_only::{
-    ParagraphFacts, batch_json, interpret_response, plan_batches, render_batch_prompt,
+    ParagraphFacts, RequestRow, batch_json, interpret_response, plan_batches, render_batch_prompt,
 };
 use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_output, render_prompt};
+
+fn row(text: &str, layout: Option<&str>) -> RequestRow {
+    RequestRow {
+        input: text.into(), layout_label: layout.map(str::to_owned), hint: None, math_context: None,
+    }
+}
+
+#[test]
+fn direct_equations_are_retained_when_the_batch_budget_requires_fewer_items() {
+    use babeldoc_pipeline_stages::translation::{math_request::context_tokens, token_count::count_tokens};
+
+    let context = serde_json::json!({
+        "equations": [{"label": "(21)", "lines": ["u = v + w".repeat(44)]}],
+        "variables": {"v": "initial speed"},
+    });
+    let text = "Use Equation (21).";
+    let mut related = row(text, Some("plain text"));
+    related.math_context = Some(context.clone());
+    let serialized = batch_json(&[related, row("Independent sentence.", None)]);
+    let items: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(items[0]["math_context"], context);
+    assert!(items[1].get("math_context").is_none());
+    let paragraph = |index: usize, source: &str, math_tokens| ParagraphFacts {
+        debug_id: Some(index.to_string()), unicode: Some(source.into()),
+        layout_label: Some("plain text".into()), math_tokens, ..Default::default()
+    };
+    let math_tokens = context_tokens(Some(&context));
+    let paragraphs = vec![
+        paragraph(1, "Reported results follow.", 0),
+        paragraph(2, text, math_tokens),
+        paragraph(3, "Independent sentence.", 0),
+    ];
+    let planned = plan_batches(&[paragraphs.clone()], 1);
+    assert_eq!(planned.len(), 3);
+    assert_eq!(planned[1].token_count, math_tokens + count_tokens(text));
+    assert_eq!(planned[1].paragraphs[0].index, 1);
+    let individual_pages = paragraphs.into_iter().map(|paragraph| vec![paragraph]).collect::<Vec<_>>();
+    assert_eq!(plan_batches(&individual_pages, 1).len(), 3);
+}
+
+#[test]
+fn returned_read_only_fields_leave_the_corresponding_reply_unassigned() {
+    let reply = r#"[{"id":0,"output":"左"},{"id":1,"output":"右","math_context":{"inline":{"v5":"U"}}}]"#;
+    assert_eq!(interpret_response(reply, 2), [Some("左".into()), None]);
+}
 
 #[test]
 fn academic_guidance_is_shared_by_batch_and_single_translation() {
@@ -9,7 +54,7 @@ fn academic_guidance_is_shared_by_batch_and_single_translation() {
 
     let role = role_block(None, "zh-CN");
     let text = "The association may not be causal.";
-    let json = batch_json(&[(text.into(), None, None)]);
+    let json = batch_json(&[row(text, None)]);
     let batch = render_batch_prompt(&role, "zh-CN", &json, text, None, None, &[], false);
     let single = render_prompt(&role, "zh-CN", "", "", text);
     for prompt in [batch, single] {
@@ -115,15 +160,13 @@ fn the_first_page_elsevier_masthead_title_is_submitted_between_its_labels() {
 #[test]
 fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
     let values = [
-        (
-            "For optical fiber design, compared with the Gaussian profile at a certain".into(),
-            Some("cross_column_body:0:start".into()),
-            None,
+        row(
+            "For optical fiber design, compared with the Gaussian profile at a certain",
+            Some("cross_column_body:0:start"),
         ),
-        (
-            "wavelength, the M-type fiber is easier to obtain FT beam".into(),
-            Some("cross_column_body:0:continuation".into()),
-            None,
+        row(
+            "wavelength, the M-type fiber is easier to obtain FT beam",
+            Some("cross_column_body:0:continuation"),
         ),
     ];
     let json_input = batch_json(&values);
@@ -218,7 +261,7 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
         text: "Jo Lane {v2}Jo Lane a,†".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 2,
-            composition_index: 1,
+            composition_range: 1..2,
             token: "{v2}".into(),
             pattern: String::new(),
             source_chars: "[2], ".into(),
@@ -398,7 +441,7 @@ fn garbage_output_is_rejected_for_measurement_placeholders() {
             babeldoc_pipeline_stages::translation::ordinary::InputPlaceholder::Formula(
                 babeldoc_pipeline_stages::translation::ordinary::FormulaInput {
                     id: 1,
-                    composition_index: 0,
+                    composition_range: 0..1,
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "50 kΩ".into(),
@@ -437,7 +480,7 @@ fn local_objects_follow_their_markers_in_translated_order() {
                 let id = i as i64 + 1;
                 InputPlaceholder::Formula(FormulaInput {
                     id,
-                    composition_index: i,
+                    composition_range: i..i + 1,
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
@@ -468,7 +511,7 @@ fn list_markers_and_leading_measurements_keep_distinct_roles() {
     let mut input = TranslateInput {
         text: "{v1} Inspect the sample".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
             source_chars: "(iv)".into(), hint_source: true, is_list_marker: true,
         })],
         original_tokens: vec![],
@@ -499,14 +542,10 @@ fn only_prose_counts_when_distinguishing_titles_from_markup_and_acronyms() {
 
 #[test]
 fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
-    let values = vec![(
-        "{v1} x {2:99.63%} {v3} {v4}".into(),
-        Some("list_item".into()),
-        None,
-    )];
+    let values = vec![row("{v1} x {2:99.63%} {v3} {v4}", Some("list_item"))];
     let json = batch_json(&values);
     let items: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(items[0], serde_json::json!({"id": 0, "input": values[0].0, "layout_label": "list_item"}));
+    assert_eq!(items[0], serde_json::json!({"id": 0, "input": values[0].input, "layout_label": "list_item"}));
     let prompt = render_batch_prompt("", "Chinese", &json, "", None, None, &[], true);
     assert!(prompt.contains("Keep each list item separate."));
     assert_eq!(prompt.matches("99.63%").count(), 1);
@@ -515,7 +554,7 @@ fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
 #[test]
 fn batch_and_single_send_only_one_marked_sentence() {
     let input = "<style id='1'>An input layer</style> ({1:9} nodes), {2:4} hidden layers ({3:50} nodes in each layer) and an output layer ({4:4} nodes).";
-    let json = batch_json(&[(input.into(), Some("figure_caption".into()), None)]);
+    let json = batch_json(&[row(input, Some("figure_caption"))]);
     let batch = render_batch_prompt("", "zh-CN", &json, input, None, None, &[], false);
     let single = render_prompt("", "zh-CN", "", "", input);
     for prompt in [batch, single] {
@@ -560,6 +599,29 @@ fn formulas_move_with_their_clauses_and_keep_the_original_pdf_object() {
                   reply.replace("{18:x > 0}", ""), format!("{reply}{{18:x > 0}}"), format!("{reply}{{20:U}}")]
     {
         assert!(parse_output(&input, &wrong).is_none(), "{wrong}");
+    }
+}
+
+#[test]
+fn one_multiline_marker_restores_each_source_row_in_order_after_reordering() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, inline_placeholder};
+    let mut wrapped = inline_placeholder("", 21, 2, "F(x,y) =z+1", "F(x,y) = z+1");
+    wrapped.composition_range.end = 4;
+    let independent = inline_placeholder("", 22, 5, "v", "v");
+    let input = TranslateInput {
+        text: format!("Compute {} and {}.", wrapped.token, independent.token),
+        placeholders: vec![InputPlaceholder::Formula(wrapped), InputPlaceholder::Formula(independent)],
+        original_tokens: vec![],
+    };
+    let reply = "{22:v} 和 {21:F(x,y) = z+1}";
+    assert_eq!(parse_output(&input, reply).unwrap(), [
+        ParsedPart::Formula { composition_index: 5 },
+        ParsedPart::Text(" 和 ".into()),
+        ParsedPart::Formula { composition_index: 2 },
+        ParsedPart::Formula { composition_index: 3 },
+    ]);
+    for altered in ["{22:v}", "{22:v} 和 {21:F(x,y) =}", "{22:v} {21:F(x,y) = z+1} {21:F(x,y) = z+1}"] {
+        assert!(parse_output(&input, altered).is_none());
     }
 }
 
@@ -655,7 +717,7 @@ fn restore_word_spaces_keeps_the_original_number_boundaries() {
     let input = TranslateInput {
         text: "an input layer ({v1}nodes)".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 1, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 1..2, token: "{v1}".into(), pattern: String::new(),
             source_chars: "9".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -666,6 +728,17 @@ fn restore_word_spaces_keeps_the_original_number_boundaries() {
     let mut different = "aninput layer (90 nodes)".to_owned();
     input.restore_word_spaces(&mut different);
     assert_eq!(different, "aninput layer (90 nodes)");
+}
+
+#[test]
+fn equation_references_can_continue_an_unfinished_sentence() {
+    use babeldoc_pipeline_stages::translation::paragraph_helpers::sentence_continues;
+    for prefix in ["See Eq.", "We use Equation", "Substitute in Eqs.", "根据公式"] {
+        assert!(sentence_continues(prefix, "(4) to obtain the rate."));
+        assert!(!sentence_continues(prefix, "(4)"));
+    }
+    assert!(!sentence_continues("We report the results.", "(4) Trials are complete."));
+    assert!(!sentence_continues("We use Equation", "(FEM) Method"));
 }
 
 #[test]
@@ -682,7 +755,7 @@ fn a_parenthesized_abbreviation_can_continue_an_unfinished_sentence() {
 #[test]
 fn abbreviation_guidance_is_shared_and_only_sent_for_definitions() {
     let sentence = "We use the Finite Element Method (FEM).";
-    let json = batch_json(&[(sentence.into(), None, None)]);
+    let json = batch_json(&[row(sentence, None)]);
     let rule = "Keep each parenthesized abbreviation unchanged immediately after its translated full name";
     for prompt in [
         render_batch_prompt("", "zh-CN", &json, sentence, None, None, &[], false),
@@ -749,7 +822,7 @@ fn manual_name_keeps_only_the_abbreviation_from_the_paper() {
         assert_eq!(glossaries[1].entries[0].target, expected);
         assert!(missing_term(&glossaries, &root.unique_name(), source, expected, None).is_none());
         let sentence = format!("{source} or Finite Element Method");
-        let json = batch_json(&[(sentence.clone(), None, None)]);
+        let json = batch_json(&[row(&sentence, None)]);
         let block = babeldoc_pipeline_stages::translation::ordinary::glossary_block(&sentence, &glossaries);
         for prompt in [
             render_batch_prompt("", "zh-CN", &json, &sentence, None, None, &glossaries, false),
@@ -829,7 +902,7 @@ fn manual_terms_ignore_style_boundaries_protected_formulas_and_nested_matches() 
                 left_pattern: String::new(), right_pattern: String::new(), source_text: "modes".into(),
             }),
             InputPlaceholder::Formula(FormulaInput {
-                id: 2, composition_index: 2, token: "{v2}".into(), pattern: String::new(),
+                id: 2, composition_range: 2..3, token: "{v2}".into(), pattern: String::new(),
                 source_chars: "NaCl".into(), hint_source: true, is_list_marker: false,
             }),
         ],
@@ -852,7 +925,7 @@ fn caption_and_citation_markers_are_not_extra_measurements() {
             .enumerate()
             .map(|(i, value)| InputPlaceholder::Formula(FormulaInput {
                 id: i as i64 + 1,
-                composition_index: i,
+                composition_range: i..i + 1,
                 token: format!("{{v{}}}", i + 1),
                 pattern: String::new(),
                 source_chars: value.into(),
@@ -872,7 +945,7 @@ fn count_words_can_be_written_as_digits_without_relaxing_measurement_checks() {
     let mut input = TranslateInput {
         text: "Nineteen holes, two elliptical, four modes at {v1}, group 31.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
             source_chars: "1.282 μm".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -905,7 +978,7 @@ fn a_styled_volume_next_to_an_abbreviation_is_not_a_decimal() {
     let mut input = TranslateInput {
         text: "<style id='1'>J. Forest Sci.</style><style id='2'>72</style>, 31–49. {v3} (2021).".into(),
         placeholders: vec![style(1, "J. Forest Sci."), style(2, "72"), InputPlaceholder::Formula(FormulaInput {
-            id: 3, composition_index: 3, token: "{v3}".into(), pattern: String::new(),
+            id: 3, composition_range: 3..4, token: "{v3}".into(), pattern: String::new(),
             source_chars: "https://doi.org/10.0000/abc.33".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -937,7 +1010,7 @@ fn chemical_subscripts_keep_their_formula_and_multiplicity() {
     let input = TranslateInput {
         text: "Al2O3, H2O and H2O at {v1}, .5 mm (No4).".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
             source_chars: "23 °C".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -958,7 +1031,7 @@ fn number_diagnostics_share_the_quantity_validator_and_exclude_prose() {
     let mut input = TranslateInput {
         text: "Private experiment at {v1} and 4.2 nm, 4.2 nm.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
             source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -983,7 +1056,7 @@ fn only_one_unambiguous_adjacent_unit_expansion_is_recoverable() {
     let mut input = TranslateInput {
         text: "Efficiency was {v1}.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 0, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
             source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],
@@ -1021,7 +1094,7 @@ fn reordered_measurements_still_pass() {
             .map(|(i, (id, value))| {
                 InputPlaceholder::Formula(FormulaInput {
                     id,
-                    composition_index: i,
+                    composition_range: i..i + 1,
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
@@ -1045,7 +1118,7 @@ fn tampered_or_dropped_measurement_fails() {
             .map(|(i, (id, value))| {
                 InputPlaceholder::Formula(FormulaInput {
                     id,
-                    composition_index: i,
+                    composition_range: i..i + 1,
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
@@ -1071,7 +1144,7 @@ fn duplicate_same_token_markers_advance_to_the_next_occurrence() {
             .map(|composition_index| {
                 InputPlaceholder::Formula(FormulaInput {
                     id: 1,
-                    composition_index,
+                    composition_range: composition_index..composition_index + 1,
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "99.63%".into(),
@@ -1136,7 +1209,7 @@ fn recover_only_whitespace_styles_attached_to_an_identifiable_object() {
     let mut input = TranslateInput {
         text: "Fig. {v1}<style id='2'> </style>Test samples".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 1, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 1..2, token: "{v1}".into(), pattern: String::new(),
             source_chars: "4.".into(), hint_source: true, is_list_marker: false,
         }), style(2, "   ")],
         original_tokens: vec![],
@@ -1165,7 +1238,7 @@ fn bind_an_unambiguous_decimal_literal_back_to_its_source_glyphs() {
     let mut input = TranslateInput {
         text: "Creative Commons Attribution {v1}International License".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-            id: 1, composition_index: 3, token: "{v1}".into(), pattern: String::new(),
+            id: 1, composition_range: 3..4, token: "{v1}".into(), pattern: String::new(),
             source_chars: "4.0".into(), hint_source: true, is_list_marker: false,
         })],
         original_tokens: vec![],

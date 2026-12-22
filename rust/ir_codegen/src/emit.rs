@@ -31,12 +31,12 @@ pub(crate) fn render(slice: &Slice, dag: &DagInfo) -> Result<String> {
             .all(|v| matches!(v.fields, Fields::Unit));
         let tokens = if all_unit {
             quote! {
-                #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+                #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
                 pub enum #name { #variants }
             }
         } else {
             quote! {
-                #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+                #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
                 pub enum #name { #variants }
             }
         };
@@ -105,12 +105,12 @@ fn render_id(output: &mut String, id: &IdDecl) -> Result<()> {
     );
     let tokens = if is_copy {
         quote! {
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
             pub struct #name(pub #inner);
         }
     } else {
         quote! {
-            #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+            #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
             pub struct #name(pub #inner);
         }
     };
@@ -129,12 +129,12 @@ fn render_value(output: &mut String, val: &ValueDecl) -> Result<()> {
             });
             if val.copy {
                 quote! {
-                    #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+                    #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
                     pub struct #name { #(#field_tokens,)* }
                 }
             } else {
                 quote! {
-                    #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+                    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
                     pub struct #name { #(#field_tokens,)* }
                 }
             }
@@ -142,12 +142,12 @@ fn render_value(output: &mut String, val: &ValueDecl) -> Result<()> {
         ValueData::Enum(variants) => {
             if val.copy {
                 quote! {
-                    #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+                    #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
                     pub enum #name { #(#variants,)* }
                 }
             } else {
                 quote! {
-                    #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+                    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
                     pub enum #name { #(#variants,)* }
                 }
             }
@@ -203,8 +203,9 @@ fn render_struct(
         methods.push(transition(slice, object, fields, stage, next));
     }
 
+    let restore_part = (stage == "StylesAndFormulas").then(|| quote!(, serde::Deserialize));
     output.push_str(&format_items(quote! {
-        #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+        #[derive(Debug, Clone, PartialEq, serde::Serialize #restore_part)]
         pub struct #name { #(#members,)* }
     })?);
     let impl_code = format_items(quote! {
@@ -327,8 +328,9 @@ fn render_enum(
             variant
         })
         .collect();
+    let restore_part = (stage == "StylesAndFormulas").then(|| quote!(, serde::Deserialize));
     output.push_str(&format_items(quote! {
-        #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+        #[derive(Debug, Clone, PartialEq, serde::Serialize #restore_part)]
         pub enum #name { #(#active_variants,)* }
     })?);
 

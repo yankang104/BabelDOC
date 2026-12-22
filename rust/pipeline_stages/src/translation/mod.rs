@@ -3,6 +3,8 @@ pub mod cross_references;
 pub mod formula_text;
 pub mod glossary;
 pub mod llm_only;
+pub mod math_context;
+pub mod math_request;
 pub mod ordinary;
 pub mod pagination;
 pub mod passage;

@@ -49,7 +49,7 @@ pub struct PlaceholderPatterns {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormulaInput {
     pub id: i64,
-    pub composition_index: usize,
+    pub composition_range: std::ops::Range<usize>,
     pub token: String,
     pub pattern: String,
     pub source_chars: String,
@@ -130,7 +130,7 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
         if regex.find_all(compiled, paragraph)?.is_empty() {
             return Ok(FormulaInput {
                 id,
-                composition_index,
+                composition_range: composition_index..composition_index + 1,
                 token,
                 pattern,
                 source_chars,
@@ -312,13 +312,13 @@ pub fn inline_placeholder(
     source_chars: &str,
     value: &str,
 ) -> FormulaInput {
-    while paragraph.contains(&format!("{{{id}:")) {
+    while paragraph.contains(&format!("{{{id}:")) || paragraph.contains(&format!("{{v{id}}}")) {
         id += 1;
     }
     let token = format!("{{{id}:{value}}}");
     FormulaInput {
         id,
-        composition_index,
+        composition_range: composition_index..composition_index + 1,
         pattern: regex::escape(&token),
         token,
         source_chars: source_chars.to_owned(),
@@ -390,6 +390,10 @@ impl TranslateInput {
         self.remove_markers(text, |_| " ")
     }
 
+    pub(super) fn visible_text(&self) -> String {
+        self.remove_markers(&self.text, |formula| &formula.source_chars)
+    }
+
     fn remove_markers(&self, text: &str, formula_text: impl Fn(&FormulaInput) -> &str) -> String {
         let mut prose = text.to_owned();
         for placeholder in &self.placeholders {
@@ -409,7 +413,7 @@ impl TranslateInput {
         if self.placeholders.is_empty() {
             return;
         }
-        let expanded = self.remove_markers(&self.text, |formula| &formula.source_chars);
+        let expanded = self.visible_text();
         let mut original = source.char_indices().filter(|(_, character)| !character.is_whitespace());
         let mut spaces = Vec::new();
         let mut previous = ' ';
@@ -514,6 +518,7 @@ pub enum OutputError {
     InvalidStyle,
     DuplicateMarker,
     DuplicateInlineValue,
+    CopiedMathContext,
     UnknownMarker,
     InvalidBreak,
     MeasurementMismatch,
@@ -531,6 +536,7 @@ impl OutputError {
             Self::InvalidStyle => "invalid_style",
             Self::DuplicateMarker => "duplicate_marker",
             Self::DuplicateInlineValue => "duplicate_inline_value",
+            Self::CopiedMathContext => "copied_math_context",
             Self::UnknownMarker => "unknown_marker",
             Self::InvalidBreak => "invalid_passage_break",
             Self::MeasurementMismatch => "measurement_mismatch",
@@ -808,19 +814,21 @@ fn parse_parts(input: &TranslateInput, output: &str, markers: MarkerRanges) -> V
             parts.push(ParsedPart::Text(preceding.to_owned()));
         }
         cursor = range.end;
-        parts.push(match &input.placeholders[index] {
-            InputPlaceholder::Formula(formula) => ParsedPart::Formula {
-                composition_index: formula.composition_index,
-            },
+        match &input.placeholders[index] {
+            InputPlaceholder::Formula(formula) => {
+                parts.extend(formula.composition_range.clone().map(|composition_index| {
+                    ParsedPart::Formula { composition_index }
+                }));
+            }
             InputPlaceholder::Rich(style) => {
                 let text = &output[range.start + style.left.len()..range.end - style.right.len()];
-                ParsedPart::Rich {
+                parts.push(ParsedPart::Rich {
                     composition_index: style.composition_index,
                     text: text.to_owned(),
                     matches_source: style.matches_source(text),
-                }
+                });
             }
-        });
+        }
     }
     if cursor < output.len() {
         parts.push(ParsedPart::Text(output[cursor..].to_owned()));
@@ -879,6 +887,7 @@ pub fn context_block(
     first: Option<(&str, &str)>,
     recent: Option<(&str, &str)>,
     formula_hint: Option<&str>,
+    math_context: Option<&serde_json::Value>,
 ) -> String {
     let mut lines = Vec::new();
     if let Some((_, text)) = first {
@@ -901,6 +910,9 @@ pub fn context_block(
             lines.len() + 1
         ));
     }
+    if let Some(context) = math_context {
+        lines.push(format!("math_context = {context}"));
+    }
     if lines.is_empty() {
         String::new()
     } else {
@@ -910,7 +922,7 @@ pub fn context_block(
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 pub(super) fn translation_rules(text: &str) -> Cow<'static, str> {
-    const MARKERS: &str = "Translate every clause. Read each {id:original value} as a formula, variable or quantity. Use its meaning, including signs, subscripts _(...) and superscripts ^(...). Copy each placeholder exactly once with its clause, even when reordering clauses. Keep {id:original value} intact. Do not repeat the value outside the braces.";
+    const MARKERS: &str = "Translate every clause. Read each {id:original value} as a formula, variable or quantity. Use its meaning, including signs, subscripts _(...) and superscripts ^(...). Copy each placeholder exactly once with its clause, even when reordering clauses. Keep {id:original value} intact. Do not repeat the value outside the braces. Keep each marker in its own item and style span. Preserve precision, signs, units and operators. Use math_context only to understand equations, variables and {v1} references. Never copy math_context into the output. Do not calculate, simplify, derive or rewrite formulas.";
     if super::glossary::abbreviations(text).next().is_some() {
         return format!("{MARKERS} Keep each parenthesized abbreviation unchanged immediately after its translated full name, even when reordering clauses. If glossary entries overlap, use only the longest matching source term at each occurrence.").into();
     }

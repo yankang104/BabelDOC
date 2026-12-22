@@ -414,11 +414,13 @@ pub fn calculate_iou_for_boxes(
     })
 }
 
+pub const MAX_MATH_RULE_HEIGHT: f64 = 0.75;
+
 pub fn flat_curve_overlaps_box(curve_box: &BoundingBox, bounds: &BoundingBox) -> bool {
     let height = curve_box.y2 - curve_box.y;
     let width = curve_box.x2 - curve_box.x;
     let bounds_width = bounds.x2 - bounds.x;
-    if !(0.0..=0.5).contains(&height)
+    if !(0.0..=MAX_MATH_RULE_HEIGHT).contains(&height)
         || width < 1.0
         || bounds_width <= 0.0
         || width > bounds_width + 4.0
@@ -725,6 +727,7 @@ pub fn is_curve_in_figure_table_layout_with_threshold(
         return Ok(false);
     };
     const LABELS: &[&str] = &[
+        "isolate_formula",
         "figure",
         "table",
         "figure_text",
@@ -744,7 +747,7 @@ pub fn is_curve_in_figure_table_layout_with_threshold(
         "code_algo_hybrid",
     ];
     let (x, y, x2, y2) = coords(curve_box);
-    let query = if y2 - y <= 0.5 {
+    let query = if y2 - y <= MAX_MATH_RULE_HEIGHT {
         (x, y - 2.0, x2, y2 + 2.0)
     } else {
         (x, y, x2, y2)
@@ -1266,6 +1269,45 @@ fn reference_edge_does_not_capture_glyphs_inside_a_heading() {
             char_unicode: Some("g".into()), is_synthetic_space: false,
         };
         assert_eq!(get_character_layout(&glyph, &index, &map).unwrap().unwrap().id, LayoutId(expected));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn thin_filled_rules_and_hairlines_share_the_formula_boundary() {
+    let formula = BoundingBox { x: 10., y: 20., x2: 45., y2: 40. };
+    for height in [0., 0.4, 0.6, 0.75] {
+        let rule = BoundingBox { x: 12., y: 29., x2: 43., y2: 29. + height };
+        assert!(flat_curve_overlaps_box(&rule, &formula));
+    }
+    let block = BoundingBox { x: 12., y: 29., x2: 43., y2: 31. };
+    assert!(!flat_curve_overlaps_box(&block, &formula));
+}
+
+#[cfg(test)]
+#[test]
+fn display_rules_at_the_layout_edge_are_distinct_from_text_underlines() {
+    let formula = BoundingBox { x: 12., y: 10., x2: 100., y2: 38. };
+    let body = BoundingBox { x: 4., y: 37., x2: 125., y2: 70. };
+    let (index, map) = LayoutIndex::build(&[
+        LayoutRegionEntry {
+            id: LayoutId(1), class_name: "isolate_formula".into(), bounding_box: Some(formula),
+        },
+        LayoutRegionEntry {
+            id: LayoutId(2), class_name: "plain text".into(), bounding_box: Some(body),
+        },
+    ]).unwrap();
+    for (left, right, baseline, protected) in [
+        (30., 85., 38.5, true),
+        (20., 80., 23., true),
+        (30., 85., 42., false),
+        (102., 118., 38.5, false),
+        (4., 125., 38.5, false),
+    ] {
+        let rule = BoundingBox { x: left, y: baseline, x2: right, y2: baseline };
+        assert_eq!(is_curve_in_figure_table_layout_with_threshold(
+            Some(&rule), &index, &map, 0.9,
+        ).unwrap(), protected, "{rule:?}");
     }
 }
 

@@ -88,10 +88,13 @@ fn preserve_formula_fragments_without_hiding_prose() {
 pub fn sentence_continues(left: &str, right: &str) -> bool {
     let end = left.trim_end().trim_end_matches(['\'', '"', '’', '”', ')', ']', '}', '»', '」', '』']).trim_end();
     let start = right.trim_start().trim_start_matches(['(', '“', '‘']).trim_start();
-    if end.is_empty() || start.is_empty()
-        || end.ends_with(['.', '?', '!', ':', ';', '。', '！', '？', '：', '；', '…'])
-        || !end.chars().any(char::is_alphabetic) || !start.chars().any(char::is_alphabetic)
-    {
+    if !end.chars().any(char::is_alphabetic) || !start.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if super::cross_references::continues_equation_reference(left, right) {
+        return true;
+    }
+    if end.ends_with(['.', '?', '!', ':', ';', '。', '！', '？', '：', '；', '…']) {
         return false;
     }
     if start.starts_with(char::is_lowercase) || start.starts_with([',', ')', ']', '–', '—']) {

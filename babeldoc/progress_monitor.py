@@ -29,6 +29,7 @@ class ProgressMonitor:
         self.total_parts = total_parts
         self.raw_stages = stages
         self.part_results = {}
+        self._part_progress = {}
 
         # Convert stages list to dict with name and weight
         self.stage = {}
@@ -178,14 +179,14 @@ class ProgressMonitor:
     def calculate_current_progress(self, stage=None):
         if self.disable or self.parent_monitor and self.parent_monitor.disable:
             return 100
-        part_weight = 1 / self.total_parts
+        progress = self._calculate_current_progress(stage)
         if self.parent_monitor:
-            part_offset = self.part_index * part_weight
-        else:
-            part_offset = len(self.part_results) * part_weight
-        part_offset *= 100
-        progress = self._calculate_current_progress(stage) * part_weight + part_offset
-        return progress
+            return self.parent_monitor.update_part_progress(self.part_index, progress, self.total_parts)
+        return (len(self.part_results) * 100 + progress) / self.total_parts
+
+    def update_part_progress(self, part_index, progress, total_parts):
+        self._part_progress[part_index] = progress
+        return sum(self._part_progress.values()) / total_parts
 
     def _calculate_current_progress(self, stage=None):
         """Calculate overall progress including part progress"""

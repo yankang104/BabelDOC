@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 from asyncio import CancelledError
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
@@ -592,6 +593,7 @@ def do_translate(
             pm.translate_done(result)
             return result
         run_context = create_document_run_context(translation_config)
+        run_context.shared_context.start_math_index(links.internal_destinations())
         peak_memory_usage = 0
         with MemoryMonitor() as memory_monitor:
             # Check if split translation is enabled
@@ -627,6 +629,7 @@ def do_translate(
                         )
                         original_doc = Document(original_pdf_path)
                         split_original_doc = original_doc
+                        indexed_parts = {}
                         first_translated_part_dispatched = False
                         for i, split_point in enumerate(split_points):
                             try:
@@ -719,28 +722,32 @@ def do_translate(
                                     i, len(split_points)
                                 )
 
-                                # Process this part
-                                result = _do_translate_single(
-                                    part_monitor,
-                                    part_config,
-                                    run_context,
-                                    links,
-                                    split_point.start_page,
+                                index_math = not (part_config.only_parse_generate_pdf or part_config.skip_translation)
+                                part = _do_translate_single(
+                                    part_monitor, part_config, run_context, links,
+                                    split_point.start_page, index_math=index_math,
                                 )
                                 if should_translate_pages:
                                     first_translated_part_dispatched = True
-                                results[i] = result
+                                if isinstance(part, IndexedPart):
+                                    indexed_parts[i] = part
+                                else:
+                                    results[i] = part
+                                    translation_config.cleanup_part_working_dir(i)
 
                             except Exception as e:
                                 logger.error(f"Error in part {i}: {e}")
                                 pm.translate_error(e)
                                 raise
-                            finally:
-                                # Clean up part working directory
-                                translation_config.cleanup_part_working_dir(i)
 
                         original_doc.close()
                         split_original_doc = None
+                        for part_index, part in indexed_parts.items():
+                            results[part_index] = _do_translate_single(
+                                part.config.progress_monitor, part.config, run_context, links,
+                                part.page_offset, indexed_part=part,
+                            )
+                            translation_config.cleanup_part_working_dir(part_index)
 
                         # Restore original watermark mode
                         translation_config.watermark_output_mode = (
@@ -1085,17 +1092,16 @@ def _rust_writer_inputs(config, run_context, temp_pdf_path):
     return writer_config, writer_assets, paths
 
 
-def _do_translate_single(
-    pm: ProgressMonitor,
-    translation_config: TranslationConfig,
-    run_context,
-    links: PdfLinks,
-    page_offset: int = 0,
-) -> TranslateResult:
-    """Parse and retain native IR through the Rust production entry."""
-    _require_stage_capture_feature(translation_config)
-    translation_config.progress_monitor = pm
+@dataclass
+class IndexedPart:
+    config: TranslationConfig
+    page_offset: int
+    document: object
+    crops: dict
+    media_boxes: dict
 
+
+def _prepare_source_pdf(translation_config, temp_pdf_path):
     snapshot = getattr(
         translation_config.shared_context_cross_split_part, "ocr_mode_snapshot", None
     )
@@ -1117,7 +1123,6 @@ def _do_translate_single(
             output_path = translation_config.get_working_file_path(
                 "input.decompressed.pdf",
             )
-            # Fix null xref in PDF file
             try:
                 fix_null_page_content(doc_input)
                 fix_filter(doc_input)
@@ -1126,11 +1131,8 @@ def _do_translate_single(
                 logger.exception("auto fix failed, please check the pdf file")
             safe_save(doc_input, output_path, expand=True, pretty=True)
 
-    # Continue with original processing
-    temp_pdf_path = translation_config.get_working_file_path("input.pdf")
     doc_pdf2zh = open_pdf_with_save_fallback(original_pdf_path, temp_pdf_path)
 
-    # Fix null xref in PDF file
     try:
         fix_null_page_content(doc_pdf2zh)
         fix_filter(doc_pdf2zh)
@@ -1140,11 +1142,73 @@ def _do_translate_single(
 
     crops = original_crops(doc_pdf2zh) if not translation_config.only_parse_generate_pdf else {}
     mediabox_data = fix_media_box(doc_pdf2zh)
-
-    # for page in doc_pdf2zh:
-    #     page.insert_font(resfont, None)
-
     doc_pdf2zh = save_pdf_with_same_path_fallback(doc_pdf2zh, temp_pdf_path)
+
+    return doc_pdf2zh, crops, mediabox_data
+
+
+def _parse_part(translation_config, temp_pdf_path, doc_pdf2zh, anchors, run_context, run, pm):
+    from babeldoc import _rust_il
+
+    parser_config = {
+        "disable_parser_resource_limits": translation_config.disable_parser_resource_limits,
+        "pages": [
+            number
+            for number in range(doc_pdf2zh.page_count)
+            if translation_config.should_translate_page(number + 1)
+        ],
+        "enable_graphic_element_process": translation_config.enable_graphic_element_process,
+        "visual_roundtrip_mode": getattr(
+            translation_config,
+            "visual_roundtrip_mode",
+            False,
+        ),
+    }
+    if anchors:
+        parser_config["link_anchors"] = anchors
+    capture_path = translation_config.get_stage_capture_file_path("parser")
+    debug_path = (
+        translation_config.get_working_file_path("create_il.debug.json")
+        if translation_config.debug
+        else None
+    )
+    logger.debug(f"start parse il from {temp_pdf_path}")
+    rust_document = _rust_il.parse_prepared_pdf_product(
+        str(temp_pdf_path),
+        json.dumps(parser_config),
+        run_context.font_mapper,
+        run_context.shared_context,
+        run.flag,
+        pm,
+        only_include_translated_page=translation_config.only_include_translated_page,
+        capture_path=None if capture_path is None else str(capture_path),
+        debug_path=None if debug_path is None else str(debug_path),
+    )
+    pm.raise_if_cancelled()
+    logger.debug(f"finish parse il from {temp_pdf_path}")
+    return rust_document
+
+
+def _do_translate_single(
+    pm: ProgressMonitor,
+    translation_config: TranslationConfig,
+    run_context,
+    links: PdfLinks,
+    page_offset: int = 0,
+    *,
+    index_math: bool = False,
+    indexed_part: IndexedPart | None = None,
+) -> TranslateResult | IndexedPart | None:
+    _require_stage_capture_feature(translation_config)
+    translation_config.progress_monitor = pm
+
+    temp_pdf_path = translation_config.get_working_file_path("input.pdf")
+    if indexed_part is None:
+        doc_pdf2zh, crops, mediabox_data = _prepare_source_pdf(translation_config, temp_pdf_path)
+    else:
+        doc_pdf2zh = Document(temp_pdf_path)
+        crops = indexed_part.crops
+        mediabox_data = indexed_part.media_boxes
 
     try:
         from babeldoc import _rust_il
@@ -1152,57 +1216,27 @@ def _do_translate_single(
         cancel_event = pm.cancel_event or threading.Event()
         with CallbackRun({}, cancel_event, _rust_il, record_requests=False) as run:
             pm.raise_if_cancelled()
-            parser_config = {
-                "disable_parser_resource_limits": translation_config.disable_parser_resource_limits,
-                "pages": [
-                    number
-                    for number in range(doc_pdf2zh.page_count)
-                    if translation_config.should_translate_page(number + 1)
-                ],
-                "enable_graphic_element_process": translation_config.enable_graphic_element_process,
-                "visual_roundtrip_mode": getattr(
-                    translation_config,
-                    "visual_roundtrip_mode",
-                    False,
-                ),
-            }
-            anchors = links.anchors(page_offset, doc_pdf2zh.page_count)
-            if anchors:
-                parser_config["link_anchors"] = anchors
-            capture_path = translation_config.get_stage_capture_file_path("parser")
-            debug_path = (
-                translation_config.get_working_file_path("create_il.debug.json")
-                if translation_config.debug
-                else None
-            )
-            logger.debug(f"start parse il from {temp_pdf_path}")
-            rust_document = _rust_il.parse_prepared_pdf_product(
-                str(temp_pdf_path),
-                json.dumps(parser_config),
-                run_context.font_mapper,
-                run_context.shared_context,
-                run.flag,
-                pm,
-                only_include_translated_page=translation_config.only_include_translated_page,
-                capture_path=None if capture_path is None else str(capture_path),
-                debug_path=None if debug_path is None else str(debug_path),
-            )
-            pm.raise_if_cancelled()
-            logger.debug(f"finish parse il from {temp_pdf_path}")
-            if rust_document is None:
-                return None
             stage_config = (
                 {}
                 if translation_config.only_parse_generate_pdf
                 else _rust_stage_configs(translation_config, run_context, page_offset)
             )
-            if anchors and "styles" in stage_config:
-                stage_config["styles"]["link_uris"] = {
-                    anchor: link.action
-                    for page in range(page_offset, page_offset + doc_pdf2zh.page_count)
-                    for anchor, link in links.links.get(page, {}).items()
-                    if link.has_text and isinstance(link.action, str)
-                }
+            if indexed_part is None:
+                anchors = links.anchors(page_offset, doc_pdf2zh.page_count)
+                rust_document = _parse_part(
+                    translation_config, temp_pdf_path, doc_pdf2zh, anchors, run_context, run, pm
+                )
+                if rust_document is None:
+                    return None
+                if anchors and "styles" in stage_config:
+                    stage_config["styles"]["link_uris"] = {
+                        anchor: link.action
+                        for page in range(page_offset, page_offset + doc_pdf2zh.page_count)
+                        for anchor, link in links.links.get(page, {}).items()
+                        if link.has_text and isinstance(link.action, str)
+                    }
+            else:
+                rust_document = indexed_part.document
             if crops:
                 stage_config["paragraph"]["original_crops"] = crops
                 stage_config["typesetting"]["original_crops"] = crops
@@ -1295,7 +1329,10 @@ def _do_translate_single(
                     pm,
                     translation_config.capture_stages,
                     json.dumps(capture_paths),
+                    index_path=translation_config.get_working_file_path("indexed.json") if index_math else None,
                 )
+                if index_math:
+                    return IndexedPart(translation_config, page_offset, rust_document, crops, mediabox_data)
             finally:
                 # The Rust stages normally request these cleanups themselves. Keep
                 # service teardown idempotent for failures before those callbacks.

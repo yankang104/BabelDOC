@@ -14,14 +14,14 @@ use babeldoc_ir::{
     WriterCharacterPayload, WriterIrDocument, WriterIrPage, WriterParagraphContent, XobjId, XrefId,
     push_absent_graphic_state, push_empty_graphic_state,
 };
+use babeldoc_pipeline_stages::stages::ocr_classification::OcrMode;
 use pyo3::{
     exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
     types::{PyDict, PyList, PyString, PyTuple},
 };
 use sha2::{Digest, Sha256};
-#[cfg(feature = "stage-capture")]
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
@@ -32,6 +32,8 @@ use std::{
 #[serde(untagged)]
 pub(crate) enum PipelineSessionState {
     Parser(ParserIrDocument),
+    #[serde(skip)]
+    IndexedPart { path: std::path::PathBuf, keep_pages: Vec<i64> },
     LayoutParser(LayoutParserIrDocument),
     StylesAndFormulas(StylesAndFormulasIrDocument),
     Translation(TranslationIrDocument),
@@ -412,7 +414,7 @@ impl PipelineSession {
         Ok(counts)
     }
 
-    #[pyo3(signature=(run_context, config, executors, stage_config_json, paths_json, writer_config_json, writer_assets_json, flag, monitor, capture_stages, capture_paths_json))]
+    #[pyo3(signature=(run_context, config, executors, stage_config_json, paths_json, writer_config_json, writer_assets_json, flag, monitor, capture_stages, capture_paths_json, index_path=None))]
     fn run_part(
         &mut self,
         py: Python<'_>,
@@ -427,6 +429,7 @@ impl PipelineSession {
         monitor: Py<PyAny>,
         capture_stages: bool,
         capture_paths_json: &str,
+        index_path: Option<std::path::PathBuf>,
     ) -> PyResult<(Option<String>, Option<String>, Option<String>)> {
         #[cfg(not(feature = "stage-capture"))]
         if capture_stages {
@@ -455,18 +458,9 @@ impl PipelineSession {
         #[cfg(not(feature = "stage-capture"))]
         let _ = capture_stages;
 
-        let doc = match self.take_state()? {
-            PipelineSessionState::Parser(doc) => doc,
-            other => {
-                self.state = Some(other);
-                return Err(PyRuntimeError::new_err("run_part expects Parser IR"));
-            }
-        };
-
         let mut writer_cfg: crate::writer::WriteConfig =
             serde_json::from_str(writer_config_json)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        writer_cfg.keep_pages = writer_keep_pages(&doc, config)?;
         writer_cfg.track_links = self.track_links;
         let writer_assets: Vec<crate::writer::AssetSpec> = serde_json::from_str(writer_assets_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -487,152 +481,60 @@ impl PipelineSession {
                 .ok_or_else(|| PyValueError::new_err(format!("missing {name} callback executor")))
                 .map(Bound::unbind)
         };
-        let debug = config.getattr("debug")?.extract::<bool>()?;
-        if config
-            .getattr("only_parse_generate_pdf")?
-            .extract::<bool>()?
-        {
+        let state = self.take_state()?;
+        if config.getattr("only_parse_generate_pdf")?.extract::<bool>()? {
+            let PipelineSessionState::Parser(doc) = state else {
+                self.state = Some(state);
+                return Err(PyRuntimeError::new_err("parse-only output expects Parser IR"));
+            };
+            writer_cfg.keep_pages = writer_keep_pages(&doc, config)?;
             let mut writer_doc = parser_into_writer(doc);
             let result = write_part(
-                py,
-                &mut writer_doc,
-                writer_cfg,
-                writer_assets,
-                &mapper,
-                executor("writer")?,
-                flag,
-                monitor,
+                py, &mut writer_doc, writer_cfg, writer_assets, &mapper,
+                executor("writer")?, flag, monitor,
             );
             self.state = Some(PipelineSessionState::Writer(writer_doc));
             return result;
         }
-
+        let debug = config.getattr("debug")?.extract::<bool>()?;
+        let page_offset: u64 = serde_json::from_value(stages["paragraph"]["page_offset"].clone())
+            .map_err(|error| PyValueError::new_err(format!("Invalid page offset: {error}")))?;
+        let root = crate::shared_context::root_from_handle(shared_context.bind(py))?;
+        let skip_translation = config.getattr("skip_translation")?.extract::<bool>()?;
         let ocr_mode = crate::scan_detection::extract_ocr_mode(config)?;
-        let skip_scanned_detection = config
-            .getattr("skip_scanned_detection")?
-            .extract::<bool>()?;
-        let should_run_scan = !skip_scanned_detection
-            && ocr_mode == babeldoc_pipeline_stages::stages::ocr_classification::OcrMode::Auto;
-        let ocr_workaround =
-            ocr_mode == babeldoc_pipeline_stages::stages::ocr_classification::OcrMode::On;
-        let remove_non_formula_lines = config
-            .getattr("remove_non_formula_lines")?
-            .extract::<bool>()?;
-        stages["styles"]["config_fields"]["remove_non_formula_lines"] =
-            remove_non_formula_lines.into();
-        writer_cfg.ocr_workaround = ocr_workaround;
-
-        let layout_doc = if should_run_scan {
-            let scan_doc = parser_into_scan_detection(doc);
-            let (layout_doc, _) = crate::scan_detection::process(
-                py,
-                scan_doc,
-                config,
-                shared_context.bind(py),
-                executor("scan")?,
-                flag.clone(),
-                monitor.clone_ref(py),
-            )?;
-            if debug {
-                dump_at(&layout_doc, &paths, "scan")?;
+        writer_cfg.ocr_workaround = ocr_mode == OcrMode::On;
+        let sf_doc = match state {
+            PipelineSessionState::Parser(doc) => {
+                writer_cfg.keep_pages = writer_keep_pages(&doc, config)?;
+                let document = analyze_part(
+                    py, doc, config, shared_context.bind(py), executors, &mapper,
+                    &flag, &monitor, &mut stages, &paths,
+                    #[cfg(feature = "stage-capture")]
+                    &capture_paths,
+                    debug, ocr_mode, root.previous_page_body(page_offset as usize),
+                )?;
+                if !skip_translation {
+                    py.detach(|| root.index_part(&document, page_offset as usize));
+                }
+                if let Some(path) = index_path {
+                    py.detach(|| store_indexed_part(&path, &document))?;
+                    self.state = Some(PipelineSessionState::IndexedPart {
+                        path, keep_pages: writer_cfg.keep_pages,
+                    });
+                    return Ok((None, None, None));
+                }
+                document
             }
-            layout_doc
-        } else {
-            parser_into_layout_parser(doc)
+            PipelineSessionState::IndexedPart { path, keep_pages } => {
+                writer_cfg.keep_pages = keep_pages;
+                py.detach(|| load_indexed_part(&path))?
+            }
+            other => {
+                self.state = Some(other);
+                return Err(PyRuntimeError::new_err("run_part expects Parser IR or an indexed part"));
+            }
         };
-        #[cfg(feature = "stage-capture")]
-        if capture_stages {
-            capture_ir(&layout_doc, &capture_paths, "scan")?;
-        }
-
-        let layout_executor = executor("layout")?;
-        let layout_service = executors
-            .get_item("layout")?
-            .ok_or_else(|| PyValueError::new_err("missing layout callback executor"))?;
-        let characters = layout_service
-            .getattr("service")?
-            .getattr("characters")?
-            .extract::<bool>()?;
-        drop(layout_service);
-        let (layout_doc, _) = crate::layout_parser::process(
-            py,
-            layout_doc,
-            layout_executor,
-            flag.clone(),
-            monitor.clone_ref(py),
-            debug,
-            characters,
-            debug_path(&paths, "layout"),
-        )?;
-        #[cfg(feature = "stage-capture")]
-        if capture_stages {
-            capture_ir(&layout_doc, &capture_paths, "layout")?;
-        }
-
-        let scan_executor_for_case3 = executors.get_item("scan")?.map(Bound::unbind);
-        let layout_doc = crate::occluded_text_filter::process(
-            py,
-            layout_doc,
-            config,
-            scan_executor_for_case3,
-            flag.clone(),
-        )?;
-
-        let is_ocr_on = ocr_workaround;
-        let paragraph_config = &stages["paragraph"];
-        let paragraph_mapper = crate::font_mapper::FontMapperHandle::from_shared(
-            std::sync::Arc::clone(&mapper.mapper),
-        );
-        let paragraph_monitor = monitor.clone_ref(py);
-        let paragraph_flag = flag.clone();
-        let paragraph_doc = py.detach(move || {
-            crate::production_stages::paragraph_finder(
-                layout_doc,
-                paragraph_config,
-                is_ocr_on,
-                &paragraph_mapper,
-                paragraph_monitor,
-                &paragraph_flag,
-            )
-        })?;
-        let scan_executor = executors.get_item("scan")?.map(Bound::unbind);
-        let paragraph_doc = crate::ocr_classification::process(
-            py,
-            paragraph_doc,
-            config,
-            scan_executor,
-            flag.clone(),
-        )?;
-        if debug {
-            dump_at(&paragraph_doc, &paths, "paragraph")?;
-        }
-        #[cfg(feature = "stage-capture")]
-        if capture_stages {
-            capture_ir(&paragraph_doc, &capture_paths, "paragraph")?;
-        }
-
-        let styles_config = stages["styles"].clone();
-        let styles_mapper = crate::font_mapper::FontMapperHandle::from_shared(
-            std::sync::Arc::clone(&mapper.mapper),
-        );
-        let styles_monitor = monitor.clone_ref(py);
-        let styles_flag = flag.clone();
-        let sf_doc = py.detach(move || {
-            crate::production_stages::styles_and_formulas(
-                paragraph_doc,
-                &styles_config,
-                &styles_mapper,
-                styles_monitor,
-                &styles_flag,
-            )
-        })?;
-        if debug {
-            dump_at(&sf_doc, &paths, "styles")?;
-        }
-        #[cfg(feature = "stage-capture")]
-        if capture_stages {
-            capture_ir(&sf_doc, &capture_paths, "styles")?;
-        }
+        root.set_page_offset(page_offset as usize);
 
         // The 0.6.4 probe happens after styles and before term extraction. Keep
         // it as a Python callback so caller supplied translator objects retain
@@ -659,8 +561,6 @@ impl PipelineSession {
             )?;
         }
 
-        let skip_translation = config.getattr("skip_translation")?.extract::<bool>()?;
-        let page_offset = stages["paragraph"]["page_offset"].as_u64().unwrap_or(0);
         let stage = crate::production_stages::build_typesetting_stage(&stages["typesetting"], &mapper)?;
         let typesetting_monitor = monitor.clone_ref(py);
         let typesetting_flag = flag.clone();
@@ -717,7 +617,6 @@ impl PipelineSession {
             }
         };
 
-        writer_cfg.ocr_workaround = ocr_workaround;
         if debug {
             dump_at(&ts_doc, &paths, "typesetting")?;
         }
@@ -1008,6 +907,161 @@ fn dump_at<T: serde::Serialize>(
         return Ok(());
     };
     write_ir_debug_json(value, &path)
+}
+
+fn analyze_part(
+    py: Python<'_>,
+    doc: ParserIrDocument,
+    config: &Bound<'_, PyAny>,
+    shared_context: &Bound<'_, PyAny>,
+    executors: &Bound<'_, PyDict>,
+    mapper: &crate::font_mapper::FontMapperHandle,
+    flag: &CancelFlag,
+    monitor: &Py<PyAny>,
+    stages: &mut serde_json::Value,
+    paths: &serde_json::Value,
+    #[cfg(feature = "stage-capture")] capture_paths: &serde_json::Value,
+    debug: bool,
+    ocr_mode: OcrMode,
+    previous_page_body: Option<String>,
+) -> PyResult<StylesAndFormulasIrDocument> {
+    let skip_scanned_detection = config
+        .getattr("skip_scanned_detection")?
+        .extract::<bool>()?;
+    let should_run_scan = !skip_scanned_detection && ocr_mode == OcrMode::Auto;
+    let remove_non_formula_lines = config
+        .getattr("remove_non_formula_lines")?
+        .extract::<bool>()?;
+    stages["styles"]["config_fields"]["remove_non_formula_lines"] =
+        remove_non_formula_lines.into();
+
+    let layout_doc = if should_run_scan {
+        let scan_doc = parser_into_scan_detection(doc);
+        let (layout_doc, _) = crate::scan_detection::process(
+            py,
+            scan_doc,
+            config,
+            shared_context,
+            executors.get_item("scan")?.ok_or_else(|| PyValueError::new_err("missing scan callback executor"))?.unbind(),
+            flag.clone(),
+            monitor.clone_ref(py),
+        )?;
+        if debug {
+            dump_at(&layout_doc, paths, "scan")?;
+        }
+        layout_doc
+    } else {
+        parser_into_layout_parser(doc)
+    };
+    #[cfg(feature = "stage-capture")]
+    if !capture_paths.is_null() {
+        capture_ir(&layout_doc, capture_paths, "scan")?;
+    }
+
+    let layout_service = executors
+        .get_item("layout")?
+        .ok_or_else(|| PyValueError::new_err("missing layout callback executor"))?;
+    let characters = layout_service
+        .getattr("service")?
+        .getattr("characters")?
+        .extract::<bool>()?;
+    let layout_executor = layout_service.unbind();
+    let (layout_doc, _) = crate::layout_parser::process(
+        py,
+        layout_doc,
+        layout_executor,
+        flag.clone(),
+        monitor.clone_ref(py),
+        debug,
+        characters,
+        debug_path(paths, "layout"),
+    )?;
+    #[cfg(feature = "stage-capture")]
+    if !capture_paths.is_null() {
+        capture_ir(&layout_doc, capture_paths, "layout")?;
+    }
+
+    let scan_executor_for_case3 = executors.get_item("scan")?.map(Bound::unbind);
+    let layout_doc = crate::occluded_text_filter::process(
+        py,
+        layout_doc,
+        config,
+        scan_executor_for_case3,
+        flag.clone(),
+    )?;
+
+    let is_ocr_on = ocr_mode == OcrMode::On;
+    let paragraph_config = &stages["paragraph"];
+    let paragraph_mapper = crate::font_mapper::FontMapperHandle::from_shared(
+        std::sync::Arc::clone(&mapper.mapper),
+    );
+    let paragraph_monitor = monitor.clone_ref(py);
+    let paragraph_flag = flag.clone();
+    let paragraph_doc = py.detach(move || {
+        crate::production_stages::paragraph_finder(
+            layout_doc,
+            paragraph_config,
+            is_ocr_on,
+            &paragraph_mapper,
+            paragraph_monitor,
+            &paragraph_flag,
+        )
+    })?;
+    let scan_executor = executors.get_item("scan")?.map(Bound::unbind);
+    let paragraph_doc = crate::ocr_classification::process(
+        py,
+        paragraph_doc,
+        config,
+        scan_executor,
+        flag.clone(),
+    )?;
+    if debug {
+        dump_at(&paragraph_doc, paths, "paragraph")?;
+    }
+    #[cfg(feature = "stage-capture")]
+    if !capture_paths.is_null() {
+        capture_ir(&paragraph_doc, capture_paths, "paragraph")?;
+    }
+
+    let styles_config = stages["styles"].clone();
+    let styles_mapper = crate::font_mapper::FontMapperHandle::from_shared(
+        std::sync::Arc::clone(&mapper.mapper),
+    );
+    let styles_monitor = monitor.clone_ref(py);
+    let styles_flag = flag.clone();
+    let sf_doc = py.detach(move || {
+        crate::production_stages::styles_and_formulas(
+            paragraph_doc,
+            &styles_config,
+            previous_page_body,
+            &styles_mapper,
+            styles_monitor,
+            &styles_flag,
+        )
+    })?;
+    if debug {
+        dump_at(&sf_doc, paths, "styles")?;
+    }
+    #[cfg(feature = "stage-capture")]
+    if !capture_paths.is_null() {
+        capture_ir(&sf_doc, capture_paths, "styles")?;
+    }
+
+    Ok(sf_doc)
+}
+
+fn store_indexed_part(path: &Path, document: &StylesAndFormulasIrDocument) -> PyResult<()> {
+    let mut writer = BufWriter::new(std::fs::File::create(path)?);
+    serde_json::to_writer(&mut writer, document)
+        .map_err(|error| PyOSError::new_err(format!("Cannot save indexed part {}: {error}", path.display())))?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn load_indexed_part(path: &Path) -> PyResult<StylesAndFormulasIrDocument> {
+    let reader = BufReader::new(std::fs::File::open(path)?);
+    serde_json::from_reader(reader)
+        .map_err(|error| PyOSError::new_err(format!("Cannot read indexed part {}: {error}", path.display())))
 }
 
 fn writer_keep_pages(document: &ParserIrDocument, config: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
@@ -1619,6 +1673,10 @@ impl TransferBuilder {
                         .extract::<Option<f64>>()?
                         .unwrap_or(0.0);
                     let id = formulas.push(Formula {
+                        expression: babeldoc_pipeline_stages::translation::formula_text::read_expression(
+                            &chars, &[], &[], &styles,
+                        ),
+                        continues_previous: false,
                         bounding_box: bbox,
                         characters: chars,
                         curves: Vec::new(),

@@ -1279,6 +1279,8 @@ fn decode_named_math_symbols_without_a_unicode_entry() {
         ("hatwide", "\u{302}"), ("hatwider", "\u{302}"), ("prime", "′"),
         ("summationdisplay", "∑"), ("summationtext", "∑"), ("P", "P"), ("vextenddouble", "∥"),
         ("bracketleftBigg", "["), ("bracketrightBigg", "]"), ("Delta1", "Δ"), ("Lambda1", "Λ"),
+        ("parenleftbig", "("), ("parenrightBigg", ")"), ("angbracketleftBig", "⟨"),
+        ("angbracketrightbigg", "⟩"), ("braceleftbigg", "{"), ("bracerightBig", "}"), ("defines", "≜"),
     ] {
         assert_eq!(glyph_name_unicode(name).as_deref(), Some(symbol), "{name}");
     }
@@ -1297,13 +1299,24 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
     if let Some(value) = GLYPH_LIST.get(name).and_then(|v| v.as_str()) {
         return Some(value.to_owned());
     }
+    for variant in ["big", "Big", "bigg", "Bigg"] {
+        if let Some(delimiter) = name.strip_suffix(variant) {
+            let symbol = match delimiter {
+                "parenleft" => "(", "parenright" => ")",
+                "bracketleft" => "[", "bracketright" => "]",
+                "braceleft" => "{", "braceright" => "}",
+                "angbracketleft" => "⟨", "angbracketright" => "⟩",
+                _ => continue,
+            };
+            return Some(symbol.to_owned());
+        }
+    }
     match name {
         "hatwide" | "hatwider" => return Some("\u{302}".to_owned()),
         "prime" => return Some("′".to_owned()),
         "summationtext" | "summationdisplay" => return Some("∑".to_owned()),
         "vextenddouble" => return Some("∥".to_owned()),
-        "bracketleftbig" | "bracketleftBig" | "bracketleftbigg" | "bracketleftBigg" => return Some("[".to_owned()),
-        "bracketrightbig" | "bracketrightBig" | "bracketrightbigg" | "bracketrightBigg" => return Some("]".to_owned()),
+        "defines" => return Some("≜".to_owned()),
         "Delta1" => return Some("Δ".to_owned()),
         "Lambda1" => return Some("Λ".to_owned()),
         _ => {}

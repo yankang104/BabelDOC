@@ -1,9 +1,11 @@
 //! Per-document state shared by all split parts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use babeldoc_ir::StylesAndFormulasIrDocument;
 use crate::translation::glossary::{Glossary, finalize_terms, normalize_source};
+use crate::translation::math_context::MathIndex;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TitleContextSnapshot {
@@ -24,6 +26,8 @@ pub struct OcrModeSnapshot {
 
 #[derive(Default)]
 struct State {
+    math_index: Option<Arc<MathIndex>>,
+    page_offset: usize,
     first_paragraph: Option<TitleContextSnapshot>,
     recent_title_paragraph: Option<TitleContextSnapshot>,
     user_glossaries: Vec<Glossary>,
@@ -44,6 +48,43 @@ struct State {
 pub struct SharedContextRoot(Arc<Mutex<State>>);
 
 impl SharedContextRoot {
+    pub fn start_math_index(&self, destinations: HashMap<i64, (Option<i64>, usize)>) {
+        let mut index = MathIndex::default();
+        index.set_destinations(destinations);
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.math_index = Some(Arc::new(index));
+        state.page_offset = 0;
+    }
+
+    pub fn index_part(&self, document: &StylesAndFormulasIrDocument, page_offset: usize) {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = state.math_index.get_or_insert_default();
+        Arc::make_mut(index).add_document(document, page_offset);
+    }
+
+    pub fn previous_page_body(&self, next_page: usize) -> Option<String> {
+        let state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.math_index.as_ref()?.previous_page_body(next_page).map(str::to_owned)
+    }
+
+    pub fn math_index(&self, document: &StylesAndFormulasIrDocument) -> Arc<MathIndex> {
+        let state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = &state.math_index {
+            return Arc::clone(index);
+        }
+        let mut index = MathIndex::default();
+        index.add_document(document, state.page_offset);
+        Arc::new(index)
+    }
+
+    pub fn set_page_offset(&self, page_offset: usize) {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).page_offset = page_offset;
+    }
+
+    pub fn page_offset(&self) -> usize {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).page_offset
+    }
+
     pub fn new(user_glossaries: Vec<Glossary>) -> Self {
         let root = Self::default();
         root.initialize_glossaries(user_glossaries);

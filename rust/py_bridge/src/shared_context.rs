@@ -3,6 +3,7 @@ use babeldoc_pipeline_stages::runtime::shared_context::{
 };
 use babeldoc_pipeline_stages::translation::glossary::{Glossary, GlossaryEntry};
 use pyo3::prelude::*;
+use std::collections::HashMap;
 
 #[pyclass(name = "SharedContextCrossSplitPart")]
 pub struct PySharedContextCrossSplitPart {
@@ -22,6 +23,10 @@ impl PySharedContextCrossSplitPart {
         Ok(Self {
             root: SharedContextRoot::new(glossaries),
         })
+    }
+
+    fn start_math_index(&self, destinations: HashMap<i64, (Option<i64>, usize)>) {
+        self.root.start_math_index(destinations);
     }
 
     fn initialize_glossaries(

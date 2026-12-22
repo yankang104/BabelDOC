@@ -1,4 +1,5 @@
 //! Resolve visible cross-references before translation, independently of PDF geometry.
+use babeldoc_ir::{ParagraphLayoutRole, ParagraphOrigin};
 use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
@@ -6,12 +7,90 @@ use std::{
     sync::LazyLock,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Label {
     Figure(u32),
     Table(u32),
-    Equation(u32),
+    Equation(String),
     Citation(u32),
+}
+
+struct EquationReference {
+    phrase: Range<usize>,
+    number: Range<usize>,
+    label: String,
+    is_target: bool,
+}
+
+static EQUATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\beq(?:n|uation)?s?\.?\s*|(?:公式|式)\s*)?([(（]\s*([0-9]{1,3}(?:\.[0-9]{1,3})*[a-z]?)\s*[)）])").unwrap()
+});
+
+pub(crate) fn parenthesized_labels(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    EQUATION.captures_iter(text).map(|captures| captures.get(2).unwrap().range())
+}
+
+fn equation_references(text: &str, preceding_line: Option<&str>) -> Vec<EquationReference> {
+    static CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\b(?:see|in|from|using|by|eq(?:n|uation)?s?\.?)|公式|式|见|由)\s*$").unwrap()
+    });
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:,|,?\s*(?:and|or)|to|[–—-]|、|和|至)\s*$").unwrap()
+    });
+    let mut references = Vec::new();
+    let mut last_mention = None;
+    for captures in EQUATION.captures_iter(text) {
+        let phrase = captures.get(0).unwrap();
+        let prefix = &text[..phrase.start()];
+        let mention = captures.get(1).is_some()
+            || CONTEXT.is_match(prefix)
+            || last_mention.is_some_and(|end| SEPARATOR.is_match(&prefix[end..]))
+            || (prefix.trim().is_empty() && preceding_line.is_some_and(|line| CONTEXT.is_match(line)));
+        if mention {
+            last_mention = Some(phrase.end());
+        } else if text.trim() != phrase.as_str() {
+            continue;
+        }
+        references.push(EquationReference {
+            phrase: phrase.range(),
+            number: captures.get(2).unwrap().range(),
+            label: captures[3].to_owned(),
+            is_target: !mention,
+        });
+    }
+    references
+}
+
+pub fn equation_mentions(text: &str, preceding_line: Option<&str>) -> Vec<Range<usize>> {
+    equation_references(text, preceding_line).into_iter()
+        .filter_map(|reference| (!reference.is_target).then_some(reference.number))
+        .collect()
+}
+
+pub(crate) fn reference_boundary(origin: &ParagraphOrigin) -> bool {
+    matches!(origin, ParagraphOrigin::DocumentText { layout_role, raw_layout_label, .. }
+        if *layout_role == ParagraphLayoutRole::Title
+            || crate::shared::layout_helper::is_list_item(Some(raw_layout_label)))
+}
+
+pub(crate) fn is_body(origin: &ParagraphOrigin) -> bool {
+    matches!(origin, ParagraphOrigin::DocumentText { layout_role, .. }
+        if super::llm_only::is_body_role(layout_role))
+}
+
+pub fn continues_equation_reference(left: &str, right: &str) -> bool {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\beq(?:n|uation)?s?\.?|公式|式)\s*$").unwrap()
+    });
+    let start = right.trim_start();
+    PREFIX.is_match(left) && start.starts_with(['(', '（'])
+        && equation_mentions(start, Some(left)).first().is_some_and(|number| {
+            number.start == 0 && !start[number.end..].trim().is_empty()
+        })
+}
+
+pub(super) fn is_equation_label(text: &str) -> bool {
+    equation_references(text, None).iter().any(|reference| reference.is_target)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,15 +220,6 @@ pub fn resolve_with_layout(
     static CONTINUED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^\s*[(:：.（]?\s*(?:cont\.?|continued\.?|续)\s*[)）.]?\s*$").unwrap()
     });
-    static EQUATION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(\beq(?:uation)?s?\.?\s*|(?:公式|式)\s*)?[(（]\s*([0-9]{1,3})\s*[)）]")
-            .unwrap()
-    });
-    static EQ_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\b(?:see|in|from|using|by|eq(?:uation)?s?\.?)|见|由)\s*$").unwrap()
-    });
-    static EQ_LIST: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^\s*(?:,|and|or|to|[–—-]|、|和|至)\s*$").unwrap());
     static CITATION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[\s*[0-9]{1,4}(?:\s*[,;–—-]\s*[0-9]{1,4})*\s*\]").unwrap());
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+").unwrap());
@@ -218,23 +288,13 @@ pub fn resolve_with_layout(
             }
             continue;
         }
-        let mut last_equation = None;
-        for caps in EQUATION.captures_iter(text) {
-            let m = caps.get(0).unwrap();
-            let label = Label::Equation(caps[2].parse().unwrap());
-            let prefix = &text[..m.start()];
-            if caps.get(1).is_none() && text.trim() == m.as_str() {
+        let preceding = (line > 0 && continuations.contains(&line)).then(|| lines[line - 1].as_str());
+        for reference in equation_references(text, preceding) {
+            let label = Label::Equation(reference.label);
+            if reference.is_target {
                 targets.record(label, location);
-            } else if caps.get(1).is_some()
-                || EQ_CONTEXT.is_match(prefix)
-                || last_equation.is_some_and(|end| EQ_LIST.is_match(&prefix[end..]))
-                || (prefix.trim().is_empty()
-                    && line > 0
-                    && continuations.contains(&line)
-                    && EQ_CONTEXT.is_match(&lines[line - 1]))
-            {
-                mentions.push((line, m.range(), label));
-                last_equation = Some(m.end());
+            } else {
+                mentions.push((line, reference.phrase, label));
             }
         }
         for group in CITATION.find_iter(text) {
@@ -271,6 +331,16 @@ pub fn resolve_with_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_page_numbers_need_an_explicit_equation_prefix() {
+        assert!(continues_equation_reference("We use Eqs.", " (3.2a) and (5)."));
+        assert!(continues_equation_reference("根据公式", "（7）求解。"));
+        assert!(!continues_equation_reference("We use", "(7) trials."));
+        assert!(!continues_equation_reference("We calculate using", "(7) trials."));
+        assert!(!continues_equation_reference("We use Equation", "(b) defines (7)."));
+        assert!(!continues_equation_reference("We use Eq.", "(7a)"));
+    }
 
     #[test]
     fn wrapped_number_and_tight_caption_require_layout_evidence() {

@@ -794,6 +794,7 @@ enum FormulaProtectionReason {
     CornerMark,
     ListMarker,
     SpacedDecimal,
+    LinkedCitation,
 }
 
 #[object(generated_at = StylesAndFormulas)]

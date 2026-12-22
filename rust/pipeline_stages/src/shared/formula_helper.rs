@@ -13,6 +13,11 @@ use super::layout_helper::{CharacterLike, formular_height_ignore_char};
 #[path = "formula_patterns.rs"]
 mod formula_patterns;
 
+pub(crate) const FUNCTION_OPERATOR: &str = r"(?:arc)?(?:sin|cos|tan)h?|exp|log|sqrt|ln";
+pub(crate) static FUNCTION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?:{FUNCTION_OPERATOR})$")).unwrap()
+});
+
 static FORMULA_CHARACTER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9\[\]•]").expect("literal formula character regex"));
 

@@ -38,7 +38,7 @@ fn prefix(s: &str) -> Option<&str> {
             return None;
         }
     }
-    if token.chars().all(|c| ".。,，、:：;；!?！？'\"".contains(c)) {
+    if token.chars().all(|c| ".。,，、:：;；!?！？'\"∥".contains(c)) {
         return None;
     }
     Some(token)
@@ -456,6 +456,23 @@ mod tests {
             "[1, 2] result",
         ] {
             assert_eq!(list_marker_range(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn multiline_norms_are_not_list_items() {
+        let rows = [
+            ("By the triangle inequality,", 10., 6.),
+            ("∥choosing∥ the minimum gives ∥u∥ ≤", 10., 4.8),
+            ("∥v∥ for every admissible value.", 10., 3.6),
+        ];
+        let paragraphs = split("plain text", &rows);
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(paragraphs[0].raw_layout_label, "plain text");
+        assert_eq!(paragraphs[0].lines.len(), rows.len());
+        for (text, expected) in [("∥∥q∥∥ is a norm", None), ("∥w∥ is a norm", None),
+            ("• Estimate ∥v∥", Some("•")), ("(a) Estimate ∥v∥", Some("(a)"))] {
+            assert_eq!(list_marker_range(text).map(|range| &text[range]), expected);
         }
     }
 

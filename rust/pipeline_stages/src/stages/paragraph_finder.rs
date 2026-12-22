@@ -309,9 +309,17 @@ fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_
         remaining = rest;
     }
     let peers = bands.iter().copied().filter(|band| band.2 >= 4).collect::<Vec<_>>();
-    bands.retain(|&(y, size, count)| count >= 4 || (count == 3 && peers.iter().any(|&(py, ps, _)| {
-        (size - ps).abs() <= 0.12 * ps && (0.9 * ps..=1.8 * ps).contains(&(y - py).abs())
-    })));
+    bands.retain(|&(baseline, size, count)| {
+        if count >= 4 { return true; }
+        let nearby = peers.iter().any(|&(other, peer_size, _)| {
+            (size - peer_size).abs() <= 0.12 * peer_size
+                && (0.9 * peer_size..=1.8 * peer_size).contains(&(baseline - other).abs())
+        });
+        if !nearby || count == 3 { return nearby; }
+        let row = cs.iter().filter(|glyph| (glyph.bounding_box().y - baseline).abs() <= 0.25)
+            .filter_map(|glyph| glyph.char_unicode_cow()).collect::<String>();
+        crate::translation::ordinary::starts_with_measurement(row.trim_start_matches([' ', '<', '>', '≈', '≤', '≥']))
+    });
     bands.sort_by_key(|band|std::cmp::Reverse(band.2));
     let mut baselines=Vec::<(f64,f64)>::new();
     for (y,size,_) in bands { if baselines.iter().all(|&(oy,os)| (y-oy).abs()>=0.8*size.max(os)) {baselines.push((y,size));} }
@@ -839,7 +847,7 @@ pub fn process_with(
     let mut coverage = CropCoverage::default();
     for page in raw_pages {
         context.check_cancelled()?;
-        let page = process_page(
+        let mut page = process_page(
             page,
             document.fonts(),
             &mut graphic_ops,
@@ -848,6 +856,9 @@ pub fn process_with(
             &mut palette,
             &mut coverage,
         )?;
+        if let Some(previous) = pf_pages.last() {
+            restore_page_continuation(previous, &mut page);
+        }
         pf_pages.push(page);
         context.report_progress(1, Some(total))?;
     }
@@ -884,7 +895,20 @@ pub fn process_with(
         }
     }
     if count == 0 {
-        if coverage.cropped && !coverage.visible {
+        let has_display_math = pf_pages.iter().any(|page| {
+            page.layouts().iter().any(|region| {
+                let bounds = region.bounding_box();
+                region.class_name() == "isolate_formula"
+                    && page.ungrouped_characters().iter().any(|glyph| {
+                        let area = glyph.bounding_box();
+                        area.x < bounds.x2 && area.x2 > bounds.x
+                            && area.y < bounds.y2 && area.y2 > bounds.y
+                            && !is_cid_character(glyph)
+                            && glyph.char_unicode_cow().is_some_and(|text| !text.trim().is_empty())
+                    })
+            })
+        });
+        if has_display_math || (coverage.cropped && !coverage.visible) {
             return Ok(document.into_paragraph_finder(pf_pages));
         }
         return Err(StageError::ExtractText(
@@ -897,6 +921,39 @@ pub fn process_with(
         ));
     }
     Ok(document.into_paragraph_finder(pf_pages))
+}
+
+fn restore_page_continuation(previous: &ParagraphFinderIrPage, page: &mut ParagraphFinderIrPage) {
+    let Some(first) = page.paragraphs().first() else { return; };
+    if !matches!(first.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. } if raw_layout_label == "abandon")
+        || *first.vertical() || page.page_number().0 != previous.page_number().0 + 1
+    {
+        return;
+    }
+    let (Some(text), Some(bounds)) = (first.unicode(), first.bounding_box()) else { return; };
+    let height = bounds.y2 - bounds.y;
+    if !text.trim_end().ends_with([',', ':', '，', '：']) || preserve_source_text(text)
+        || !page.layouts().iter().any(|region| {
+            let display = region.bounding_box();
+            region.class_name() == "isolate_formula" && display.x < bounds.x2 && display.x2 > bounds.x
+                && (0.0..=2.0 * height).contains(&(bounds.y - display.y2))
+        })
+    {
+        return;
+    }
+    let last = previous.paragraphs().iter().rev().find(|paragraph| {
+        matches!(paragraph.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. }
+            if !crate::translation::llm_only::preserve_source_layout(Some(raw_layout_label)))
+    });
+    if let Some(last) = last
+        && matches!(last.origin(), ParagraphOrigin::DocumentText { raw_layout_label, .. } if is_body_layout_label(raw_layout_label))
+        && let Some(ending) = last.unicode()
+        && sentence_continues(ending, text)
+        && let ParagraphOrigin::DocumentText { layout_role, raw_layout_label, .. } = page.paragraphs_mut()[0].origin_mut()
+    {
+        *layout_role = ParagraphLayoutRole::LlmBody;
+        *raw_layout_label = "plain text".into();
+    }
 }
 
 fn split_margin_role<'page>(line: &BoundingBox, layouts: &'page [ParagraphFinderLayoutRegion]) -> Option<&'page str> {
@@ -998,7 +1055,7 @@ fn separates_inline_indices(head: &WorkingParagraph, part: &WorkingParagraph, ta
     aligned(left, bounds.x - left.bounding_box().x2) && aligned(right, right.bounding_box().x - bounds.x2)
 }
 
-fn aligned_wrap(prev: &WorkingParagraph, part: &WorkingParagraph) -> bool {
+fn aligned_wrap(prev: &WorkingParagraph, part: &WorkingParagraph, indent: f64) -> bool {
     let (Some(end), Some(start)) = (prev.direct_chars.last(), part.direct_chars.first()) else {
         return false;
     };
@@ -1012,14 +1069,65 @@ fn aligned_wrap(prev: &WorkingParagraph, part: &WorkingParagraph) -> bool {
     let previous_start = prev.direct_chars.iter().rev()
         .take_while(|c| (c.bounding_box().y - previous_end.y).abs() <= 0.5 * em)
         .last();
-    previous_start.is_some_and(|c| (c.bounding_box().x - next_start.x).abs() <= 0.5 * em)
+    previous_start.is_some_and(|glyph| {
+        (-0.5 * em..=indent * em).contains(&(glyph.bounding_box().x - next_start.x))
+    })
 }
 
-// An overlapping region may take one letter, or a narrow body box can
-// owner before line splitting inserts spaces at the cuts.
-fn rejoin_word_ends(paras: &mut Vec<WorkingParagraph>) {
+fn clipped_line_length(
+    head: &WorkingParagraph,
+    fragments: &[WorkingParagraph],
+    layouts: &[ParagraphFinderLayoutRegion],
+) -> usize {
+    let line = &fragments[0];
+    if line.raw_layout_label != "fallback_line" || !is_body_layout_label(&head.raw_layout_label)
+        || head.scope != line.scope || !aligned_wrap(head, line, 2.5)
+    {
+        return 0;
+    }
+    let start = line.direct_chars[0].bounding_box();
+    let size = start.y2 - start.y;
+    let center = (start.y2 + start.y) / 2.;
+    let Some(owner) = layouts.iter().find(|region| *region.id() == head.layout_id) else { return 0; };
+    let bounds = owner.bounding_box();
+    if !(bounds.y..=bounds.y2).contains(&center) || line.direct_chars.last().unwrap().bounding_box().x2 > bounds.x
+        || !sentence_continues(&text_chars(&head.direct_chars), &text_chars(&line.direct_chars))
+    {
+        return 0;
+    }
+    let mut edge = start.x;
+    let mut count = 0;
+    for fragment in fragments {
+        if fragment.scope != head.scope || !(fragment.raw_layout_label == "fallback_line"
+            || is_body_layout_label(&fragment.raw_layout_label))
+        {
+            break;
+        }
+        let first = fragment.direct_chars[0].bounding_box();
+        if (first.x - edge).abs() > 0.5 * size || fragment.direct_chars.iter().any(|glyph| {
+            let area = glyph.bounding_box();
+            let on_line = (area.y - start.y).abs() <= 0.12 * size;
+            let script = area.y2 - area.y < 0.9 * size && area.y < start.y2 && area.y2 > start.y;
+            *glyph.vertical() || area.x2 > bounds.x2 || !(on_line || script)
+        }) {
+            break;
+        }
+        edge = fragment.direct_chars.last().unwrap().bounding_box().x2;
+        count += 1;
+    }
+    count
+}
+
+fn rejoin_clipped_text(paras: &mut Vec<WorkingParagraph>, layouts: &[ParagraphFinderLayoutRegion]) {
     let mut i = 1;
-    while i + 1 < paras.len() {
+    while i < paras.len() {
+        let count = clipped_line_length(&paras[i - 1], &paras[i..], layouts);
+        if count > 0 {
+            let mut line = paras.drain(i..i + count).flat_map(|fragment| fragment.direct_chars).collect::<Vec<_>>();
+            paras[i - 1].direct_chars.append(&mut line);
+            continue;
+        }
+        if i + 1 == paras.len() { break; }
         let (prev, part, next) = (&paras[i - 1], &paras[i], &paras[i + 1]);
         if prev.layout_id == next.layout_id && prev.scope == part.scope && prev.scope == next.scope {
             let body_cut = is_body_layout_label(&part.raw_layout_label) && cut_inside_word(prev, part);
@@ -1028,7 +1136,7 @@ fn rejoin_word_ends(paras: &mut Vec<WorkingParagraph>) {
             let clipped = body_cut && prev.raw_layout_label == "fallback_line" && next.raw_layout_label == "fallback_line"
                 && cut_inside_word(part, next);
             let wrapped = part.raw_layout_label == "fallback_line" && is_body_layout_label(&prev.raw_layout_label)
-                && cut_inside_word(part, next) && aligned_wrap(prev, part);
+                && cut_inside_word(part, next) && aligned_wrap(prev, part, 0.5);
             if letter || clipped || wrapped || separates_inline_indices(prev, part, next) {
                 let mut middle = paras.remove(i);
                 let mut tail = paras.remove(i);
@@ -1273,7 +1381,7 @@ fn process_page(
         paras[paragraph].direct_chars.push(ch);
     }
 
-    rejoin_word_ends(&mut paras);
+    rejoin_clipped_text(&mut paras, &pf_layouts);
     for p in &mut paras {
         p.update(false)?;
     }
@@ -1720,7 +1828,7 @@ mod masthead_tests {
             let mut rows = vec![run(1, "fallback_line", "Keywords: spec", 10., 50.),
                 run(2, "plain text", "trum, waveguide", 24., 50.),
                 run(id, "fallback_line", "s.", x, y)];
-            rejoin_word_ends(&mut rows);
+            rejoin_clipped_text(&mut rows, &[]);
             assert_eq!(rows.len(), expected);
             if expected == 1 {
                 assert_eq!(rows[0].raw_layout_label, "plain text");
@@ -1754,7 +1862,7 @@ mod masthead_tests {
                 run(2, "fallback_line", "scan", x, y),
                 run(id, "text", suffix, x + 2. + gap, y),
             ];
-            rejoin_word_ends(&mut rows);
+            rejoin_clipped_text(&mut rows, &[]);
             assert_eq!(rows.len(), expected);
             if expected == 1 {
                 assert_eq!(rows[0].layout_id, LayoutId(1));
@@ -1762,6 +1870,42 @@ mod masthead_tests {
                 assert_eq!(rows[0].lines.len(), 2);
                 assert_eq!(text_chars(rows[0].lines[0].characters()), "The instrument also");
                 assert_eq!(text_chars(rows[0].lines[1].characters()), format!("scan{suffix}"));
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_last_line_keeps_scripts_in_the_sentence_and_stops_at_the_next_row() {
+        let fragment = |owner, label: &str, text: &str, left, baseline| WorkingParagraph {
+            layout_id: LayoutId(owner), raw_layout_label: label.into(), debug_id: "ABCDE".into(),
+            direct_chars: row_at(text, "", baseline, left, 0.5).characters().clone(), lines: vec![],
+            bounding_box: None, scope: RenderScope::PageMainStream, unicode: None, vertical: false,
+            first_line_indent: false, render_order: None,
+        };
+        for (phrase, ending, index, shift, start, same_scope, joins) in [
+            ("The peak is near", "at z", "j", -0.2, 10., true, true),
+            ("The peak is near", "by r", "2", 0.4, 10., true, true),
+            ("The peak is here.", "at z", "j", -0.2, 10., true, false),
+            ("The peak is near", "at z", "j", -0.2, 31., true, false),
+            ("The peak is near", "at z", "j", -0.2, 10., false, false),
+        ] {
+            let mut tail = fragment(2, "fallback_line", ending, start, 48.9);
+            if !same_scope { tail.scope = RenderScope::FormXobject { xobj_id: babeldoc_ir::XobjId(7) }; }
+            let mut script = fragment(3, "plain text", index, start + 2., 48.9 + shift);
+            let glyph = &mut script.direct_chars[0];
+            glyph.set_bounding_box(BoundingBox { y2: 49.55 + shift, ..*glyph.bounding_box() });
+            let mut rows = vec![
+                fragment(1, "plain text", phrase, 11.3, 50.), tail, script,
+                fragment(4, "fallback_line", ".", start + 2.5, 48.9),
+                fragment(3, "plain text", "Next paragraph.", 11.3, 47.8),
+            ];
+            let layout = ParagraphFinderLayoutRegion::new(LayoutId(1),
+                BoundingBox { x: 12.7, x2: 20., y: 48.6, y2: 51. }, "plain text".into());
+            rejoin_clipped_text(&mut rows, &[layout]);
+            assert_eq!(rows.len(), if joins { 2 } else { 5 }, "{phrase} / {ending} / {start}");
+            if joins {
+                assert_eq!(text_chars(&rows[0].direct_chars), format!("{phrase}{ending}{index}."));
+                assert_eq!(text_chars(&rows[1].direct_chars), "Next paragraph.");
             }
         }
     }
@@ -1776,7 +1920,7 @@ mod masthead_tests {
         };
         for (x, y, count) in [(19.02, 50., 1), (19.8, 50., 3), (19., 49., 3)] {
             let mut p = vec![run(1, "structura", 10., 50.), run(2, "l ", x, y), run(1, "design", 0., 45.)];
-            rejoin_word_ends(&mut p);
+            rejoin_clipped_text(&mut p, &[]);
             assert_eq!(p.len(), count);
             if count == 1 { assert_eq!(text_chars(&p[0].direct_chars), "structural design"); }
         }
@@ -1810,7 +1954,7 @@ mod masthead_tests {
                 fragment(owner, "min in perfect accordance", start, 3., 104.775),
                 fragment(3, "The benchmark", 58.1, 4., 95.645),
             ];
-            rejoin_word_ends(&mut paragraphs);
+            rejoin_clipped_text(&mut paragraphs, &[]);
             assert_eq!(paragraphs.len(), expected + 1, "{mark} at {baseline}, {start}");
             if expected == 1 {
                 assert_eq!(text_chars(&paragraphs[0].direct_chars), "eff,min in perfect accordance");
@@ -1869,6 +2013,10 @@ mod masthead_tests {
             ("2201", 10., 0, true, false, 2),
             ("2025", 10., 0, false, true, 2),
             ("2025", 10., 0, false, false, 1),
+            (">7 nm.", 10., 0, false, false, 2),
+            ("25 kg", 10., 0, false, false, 2),
+            ("82 mm.", 4., 0, false, false, 1),
+            ("6 nm", 10., 1, false, false, 1),
             ("abc", 10., 1, false, false, 1),
             ("abc", 4., 0, false, false, 1),
             ("ab", 10., 0, false, false, 1),

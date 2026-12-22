@@ -425,6 +425,14 @@ class PdfLinks:
             _auto_cross_references(doc, state, next_id)
         return state
 
+    def internal_destinations(self):
+        return {
+            anchor: (self.destinations[link.action][0] if link.action in self.destinations else None, link.action.page)
+            for links in self.links.values()
+            for anchor, link in links.items()
+            if link.has_text and isinstance(link.action, Destination)
+        }
+
     def anchors(self, offset, count):
         rows = []
         for number in range(offset, offset + count):

@@ -10,12 +10,12 @@ use babeldoc_ir::{PassthroughReason, StylesAndFormulasIrDocument};
 use babeldoc_pipeline_stages::{
     font_mapper::FontMapper,
     translation::{
+        math_request::{MathRequest, ReadOnlyMath},
         pagination::PaginationError,
         passage::{
             AcceptedItem, MARKER_BUDGET, PassageItem, Reassembly, SourceRange, TextScope,
             foreign_marker, passage_text_issue, plan_passage, reassemble_fragment,
         },
-        token_count::count_tokens,
     },
 };
 use pyo3::PyResult;
@@ -24,10 +24,9 @@ use std::{
     ops::Range,
 };
 
-type RequestRow = (String, Option<String>, Option<String>);
-
 pub(super) struct PassageBatch {
     items: Vec<PassageItem>,
+    requests: Vec<MathRequest>,
     accepted: Vec<Option<AcceptedItem>>,
     whole_jobs: HashMap<usize, AppliedJob>,
     pending: Vec<usize>,
@@ -231,11 +230,16 @@ impl PassageBatch {
             }
             planned
         };
+        let requests = items.iter().map(|item| MathRequest::for_passage(item, |fragment| {
+            let job = &jobs[fragment];
+            (job.input.as_ref().unwrap(), job.math_context.as_ref())
+        })).collect();
         Some(Self {
             whole_jobs: HashMap::new(),
             accepted: (0..items.len()).map(|_| None).collect(),
             pending: (0..items.len()).collect(),
             items,
+            requests,
             original_prompt: None,
             remaining_singles: VecDeque::new(),
             hints,
@@ -243,7 +247,7 @@ impl PassageBatch {
         })
     }
 
-    pub(super) fn rows(&self, jobs: &[ordinary::Job]) -> Vec<RequestRow> {
+    pub(super) fn rows(&self, jobs: &[ordinary::Job]) -> Vec<stage::RequestRow> {
         self.pending
             .iter()
             .map(|&index| {
@@ -266,7 +270,10 @@ impl PassageBatch {
                     .hints
                     .then(|| ordinary::formula_hint(&item.input))
                     .flatten();
-                (item.input.text.clone(), label, hint)
+                let request = &self.requests[index];
+                stage::RequestRow {
+                    input: request.text.clone(), layout_label: label, hint, math_context: request.context.clone(),
+                }
             })
             .collect()
     }
@@ -278,7 +285,7 @@ impl PassageBatch {
     pub(super) fn pending_tokens(&self) -> usize {
         self.pending
             .iter()
-            .map(|&id| count_tokens(&self.items[id].input.text))
+            .map(|&id| self.requests[id].tokens())
             .sum()
     }
 
@@ -298,20 +305,10 @@ impl PassageBatch {
         &self,
         context: &PassageContext<'_>,
         id: usize,
-        text: Option<&str>,
-        rejected: bool,
+        output: Result<&str, BatchFailure>,
     ) -> Result<AcceptedItem, Rejection> {
         let item = &self.items[id];
-        let Some(text) = text else {
-            return Err(Rejection::new(
-                item,
-                if rejected {
-                    BatchFailure::RequestRejected
-                } else {
-                    BatchFailure::Reply(OutputError::Unassigned)
-                },
-            ));
-        };
+        let text = output.map_err(|cause| Rejection::new(item, cause))?;
         if let Some((owner, index)) = foreign_marker(&self.items, id, text) {
             return Err(Rejection::at_marker(
                 owner,
@@ -367,16 +364,11 @@ impl PassageBatch {
         context: &PassageContext<'_>,
         tracking: &mut stage::DocumentTracking,
         id: usize,
-        reply: Option<&str>,
-        rejected: bool,
+        output: Result<&str, BatchFailure>,
     ) -> PyResult<Option<Rejection>> {
         let item = &self.items[id];
         let fragment = item.sources[0].fragment;
-        let output = match reply {
-            Some(text) => Ok(text),
-            None if rejected => Err(BatchFailure::RequestRejected),
-            None => Err(BatchFailure::Reply(OutputError::Unassigned)),
-        };
+        let reply = output.as_ref().ok().copied();
         let mut result = AppliedJob::parse(
             &context.jobs[fragment],
             &item.input,
@@ -389,14 +381,14 @@ impl PassageBatch {
         if let Some(previous) = self.whole_jobs.remove(&fragment) {
             result.keep_accepted_parts(previous);
         }
-        self.whole_jobs.insert(fragment, result);
         if failure.is_none() {
             self.accepted[id] = Some(AcceptedItem {
-                text: reply.unwrap().to_owned(),
+                text: result.corrected.take().unwrap_or_else(|| reply.unwrap().to_owned()),
                 markers: Vec::new(),
                 pieces: Vec::new(),
             });
         }
+        self.whole_jobs.insert(fragment, result);
         Ok(failure)
     }
 
@@ -496,28 +488,39 @@ impl PassageBatch {
         response: &BodyResponse,
     ) -> PyResult<Vec<(usize, Rejection)>> {
         let replies = response.batch_outputs(self.pending.len());
+        let read_only = ReadOnlyMath::from_contexts(self.pending.iter().filter_map(|&id| self.requests[id].context.as_ref()));
         let mut failures = Vec::new();
         for (position, reply) in replies.iter().enumerate() {
             let id = self.pending[position];
-            let sources = &self.items[id].sources;
-            if let [source] = sources.as_slice()
+            let item = &self.items[id];
+            let restored = reply.as_deref().map(|text| {
+                read_only.restore_reply(&item.input, text, self.requests[id].context.as_ref())
+            }).transpose();
+            let output = match &restored {
+                Ok(Some(text)) => Ok(text.as_ref()),
+                Ok(None) if response.raw.is_none() => Err(BatchFailure::RequestRejected),
+                Ok(None) => Err(BatchFailure::Reply(OutputError::Unassigned)),
+                Err(issue) => Err(BatchFailure::Reply(*issue)),
+            };
+            let failure = if let [source] = item.sources.as_slice()
                 && source.covers_paragraph(context.input(source.fragment))
                 && !self.joined
             {
-                if let Some(failure) = self.parse_whole_job(
-                    context,
-                    tracking,
-                    id,
-                    reply.as_deref(),
-                    response.raw.is_none(),
-                )? {
-                    failures.push((id, failure));
+                self.parse_whole_job(context, tracking, id, output)?
+            } else {
+                match self.check_item(context, id, output) {
+                    Ok(accepted) => {
+                        self.accepted[id] = Some(accepted);
+                        None
+                    }
+                    Err(rejection) => Some(rejection),
                 }
-                continue;
-            }
-            match self.check_item(context, id, reply.as_deref(), response.raw.is_none()) {
-                Ok(accepted) => self.accepted[id] = Some(accepted),
-                Err(rejection) => failures.push((id, rejection)),
+            };
+            if let Some(failure) = failure {
+                if !self.repaired() && let Some(text) = reply {
+                    self.requests[id].shorten_copy_errors(&self.items[id].input, text);
+                }
+                failures.push((id, failure));
             }
         }
         Ok(failures)
@@ -680,7 +683,7 @@ impl PassageBatch {
                             })
                             .collect(),
                         error: None,
-                        restored: false,
+                        corrected: None,
                     });
                     continue;
                 }

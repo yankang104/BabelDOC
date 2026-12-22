@@ -12,7 +12,7 @@ use super::paragraph_helpers::{
     is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
 };
 use super::python_semantics::{
-    PythonJsonValue as V, clean_json_output, json_dumps, json_loads_pairs,
+    PythonJsonValue as V, clean_json_output, json_loads_pairs,
 };
 use super::token_count::count_tokens;
 
@@ -178,6 +178,7 @@ pub struct ParagraphFacts {
     pub title: bool,
     pub font_size: Option<f64>,
     pub has_superscript: bool,
+    pub math_tokens: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -347,6 +348,11 @@ pub fn plan_body_batches(
     min_text_length: usize,
     byline: Option<&super::author_names::Byline>,
 ) -> Vec<BatchPlan> {
+    const TOKEN_BUDGET: usize = 200;
+    let paragraph_tokens = |id: &ParagraphId| {
+        let paragraph = &pages[id.page][id.index];
+        count_tokens(paragraph.unicode.as_deref().unwrap_or_default()) + paragraph.math_tokens
+    };
     let mut translated = std::collections::HashSet::<ParagraphId>::new();
     let author =
         |page, index| page == 0 && byline.is_some_and(|b| b.rows.iter().any(|(i, _)| *i == index));
@@ -404,6 +410,11 @@ pub fn plan_body_batches(
         }
     }
     for pair in independent {
+        if pair.iter().any(|id| pages[id.page][id.index].math_tokens > 0)
+            && pair.iter().map(paragraph_tokens).sum::<usize>() > TOKEN_BUDGET
+        {
+            continue;
+        }
         if pair.iter().all(|id| !translated.contains(id)) {
             translated.extend(&pair);
             groups.push(pair);
@@ -416,15 +427,14 @@ pub fn plan_body_batches(
         } else {
             GroupKind::CrossPage
         };
-        let token_count = paragraphs.iter().map(|id| {
-            count_tokens(pages[id.page][id.index].unicode.as_deref().unwrap_or_default())
-        }).sum();
+        let token_count = paragraphs.iter().map(paragraph_tokens).sum();
         batches.push(BatchPlan { kind, id: next_id, paragraphs, token_count });
         next_id += 1;
     }
     for (page, values) in pages.iter().enumerate() {
         let mut group = Vec::new();
         let mut tokens = 0usize;
+        let mut has_math = false;
         for (index, paragraph) in values.iter().enumerate() {
             let id = ParagraphId { page, index };
             if translated.contains(&id) {
@@ -449,12 +459,10 @@ pub fn plan_body_batches(
             {
                 continue;
             }
-            tokens += count_tokens(text);
-            group.push(id);
-            if paragraph.title {
-                // Recent-title selection is maintained by the bridge while scanning.
-            }
-            if tokens > 200 || group.len() > 5 {
+            let next_tokens = paragraph_tokens(&id);
+            if !group.is_empty() && (tokens > TOKEN_BUDGET || group.len() > 5
+                || (has_math || paragraph.math_tokens > 0) && tokens + next_tokens > TOKEN_BUDGET)
+            {
                 batches.push(BatchPlan {
                     kind: GroupKind::Page,
                     id: next_id,
@@ -463,7 +471,11 @@ pub fn plan_body_batches(
                 });
                 next_id += 1;
                 tokens = 0;
+                has_math = false;
             }
+            tokens += next_tokens;
+            has_math |= paragraph.math_tokens > 0;
+            group.push(id);
         }
         if !group.is_empty() {
             batches.push(BatchPlan {
@@ -478,26 +490,31 @@ pub fn plan_body_batches(
     batches
 }
 
-pub fn batch_json(values: &[(String, Option<String>, Option<String>)]) -> String {
+pub struct RequestRow {
+    pub input: String,
+    pub layout_label: Option<String>,
+    pub hint: Option<String>,
+    pub math_context: Option<serde_json::Value>,
+}
+
+pub fn batch_json(values: &[RequestRow]) -> String {
     let items = values
         .iter()
         .enumerate()
-        .map(|(id, (input, label, hint))| {
-            let mut fields = vec![
-                ("id".into(), V::Integer(id.to_string())),
-                ("input".into(), V::String(input.clone())),
-                (
-                    "layout_label".into(),
-                    label.clone().map_or(V::Null, V::String),
-                ),
-            ];
-            if let Some(hint) = hint {
-                fields.push(("formula_placeholders_hint".into(), V::String(hint.clone())));
+        .map(|(id, row)| {
+            let mut fields = serde_json::json!({
+                "id": id, "input": row.input, "layout_label": row.layout_label,
+            });
+            if let Some(hint) = &row.hint {
+                fields["formula_placeholders_hint"] = hint.clone().into();
             }
-            V::Object(fields)
+            if let Some(context) = &row.math_context {
+                fields["math_context"] = context.clone();
+            }
+            fields
         })
-        .collect();
-    json_dumps(&V::Array(items))
+        .collect::<Vec<_>>();
+    serde_json::to_string_pretty(&items).unwrap()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -647,6 +664,9 @@ pub fn interpret_response(response: &str, input_count: usize) -> Vec<Option<Stri
             }
         }
         let Some(id) = index else { continue };
+        if fields.iter().any(|(key, _)| key == "math_context") {
+            continue;
+        }
         let mut values = fields.into_iter().filter(|(key, _)| key == "output");
         if id_count == 1
             && let (Some((_, V::String(text))), None) = (values.next(), values.next())
@@ -767,7 +787,10 @@ mod cross_column_tests {
 
     #[test]
     fn asks_for_independent_items_without_physical_breaks() {
-        let rows = batch_json(&[("One sentence.".into(), Some("cross_column_sentence".into()), None)]);
+        let rows = batch_json(&[RequestRow {
+            input: "One sentence.".into(), layout_label: Some("cross_column_sentence".into()),
+            hint: None, math_context: None,
+        }]);
         let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
         assert!(prompt.contains("each item exactly once"));
         assert!(!prompt.contains("<column-break"));

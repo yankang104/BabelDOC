@@ -220,6 +220,36 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(result.quality["outcome"], "no_content")
                 self.assertEqual(translator.requests, [])
 
+    def test_equation_intro_at_page_turn_requires_unfinished_prose_and_a_nearby_display(self):
+        class EquationLayout:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for position, page in enumerate(pages):
+                    if position == 0:
+                        yield page, YoloResult({0: "plain text"}, boxes=[
+                            YoloBox(xyxy=np.array([20., 25., 305., 45.]), conf=np.float64(1), cls=0)
+                        ])
+                        continue
+                    yield page, YoloResult({0: role, 1: "isolate_formula"}, boxes=[
+                        YoloBox(xyxy=np.array([20., 25., 170., 45.]), conf=np.float64(1), cls=0),
+                        YoloBox(xyxy=np.array([45., top, 270., 101.]), conf=np.float64(1), cls=1),
+                    ])
+
+        for previous, role, top, joins in [
+            ("The result follows", "abandon", 54., True),
+            ("The result follows.", "abandon", 54., False),
+            ("The result follows", "header", 54., False),
+            ("The result follows", "abandon", 78., False),
+        ]:
+            with self.subTest(previous=previous, role=role, top=top):
+                translator = PassageTranslator(lambda row, attempt: "由边界条件可得以下结果。")
+                sheets = [(previous,), ("from the boundary conditions,", "x = y")]
+                result, text = self.run_pdf(translator, sheets, layout=EquationLayout())
+                item, = translator.requests[0]
+                self.assertEqual(item["layout_label"] == "cross_page_sentence", joins)
+                self.assertEqual("from the boundary conditions" in item["input"], joins)
+                self.assertEqual("from the boundary conditions" in text, not joins)
+                self.assertEqual(result.quality["translated"], 2 if joins else 1)
+
     def test_byline_and_bibliography_stay_local_by_default(self):
         class ArticleLayout:
             def handle_document(self, pages, pdf, config, save_debug_image):
@@ -1782,6 +1812,112 @@ class BodyQualityTest(unittest.TestCase):
             self.assertNotIn("Formula placeholder hint", prompt)
         self.assertEqual(self.run_pdf(translator, sheets, **options)[1], text)
         self.assertEqual(len(translator.conditions), 2)
+
+    def test_complex_copy_repair_uses_read_only_inline_expression_and_original_cache_key(self):
+        expression = "h = f(g(x, y), z + 1)"
+        sheets = [(f"Evaluate {expression} first.", "Oceans are blue.")]
+
+        class DamagedExpression(LocalTranslator):
+            def __init__(self, repeated):
+                self.prompts = []
+                self.repeated = repeated
+
+            def llm_translate(self, prompt, **options):
+                self.prompts.append(prompt)
+                return super().llm_translate(prompt, **options)
+
+            def translate(self, text, **options):
+                if "Oceans" in text:
+                    return "海洋是蓝色的。"
+                reply = text.replace("Evaluate", "首先计算").replace("first.", "。")
+                if expression in text:
+                    return reply.replace("z + 1", "z - 1")
+                return reply + expression if self.repeated else reply
+
+        for batch in (True, False):
+            for repeated in (False, True):
+                with self.subTest(batch=batch, repeated=repeated), patch(
+                    "babeldoc.format.pdf.high_level.translator_supports_llm", return_value=batch
+                ):
+                    translator, cache = DamagedExpression(repeated), BodyCache()
+                    result, text = self.run_pdf(translator, sheets, body_cache=cache)
+                    requests = [prompt for prompt in translator.prompts if "Evaluate" in prompt]
+                    self.assertEqual(len(requests), 2, requests)
+                    first, retry = requests
+                    identifier = re.search(r"\{(\d+):h = f", first)[1]
+                    self.assertIn("{" + identifier + ":" + expression + "}", first)
+                    self.assertNotIn("Oceans", retry)
+                    context = json.loads(retry.split("math_context = ")[1].splitlines()[0])
+                    self.assertEqual(context["inline"], {"v" + identifier: expression})
+                    self.assertEqual(retry.count(expression), 1)
+                    self.assertIn("{v" + identifier + "}", retry.split("Now translate the following text:")[1])
+                    self.assertEqual(result.quality["unresolved"], int(repeated))
+                    self.assertIn("海洋是蓝色的。", "".join(text.split()))
+                    self.assertNotIn("z-1", "".join(text.split()))
+                    self.assertEqual("".join(text.split()).count("h=f(g(x,y),z+1)"), 1)
+                    written = {prompt: output for (_, prompt), output in cache.values.items() if "Evaluate" in prompt}
+                    if repeated:
+                        self.assertEqual(written, {})
+                    else:
+                        self.assertIn(expression, written[first])
+                        self.assertNotIn("z - 1", written[first])
+                        before = len(translator.prompts)
+                        self.assertEqual(self.run_pdf(translator, sheets, body_cache=cache)[1], text)
+                        self.assertEqual(len(translator.prompts), before)
+
+    def test_corrected_quantity_echo_is_not_kept_in_successful_cache_entries(self):
+        class EchoQuantity(LocalTranslator):
+            def __init__(self, need_retry):
+                self.need_retry = need_retry
+                self.calls = 0
+
+            def translate(self, text, **options):
+                self.calls += 1
+                if self.need_retry and self.calls == 1:
+                    return "间距有误。"
+                marker = re.search(r"\{\d+:3 nm\}", text)[0]
+                return f"间距为{marker} 3 nm。"
+
+        sheets = [("The spacing is 3 nm.",)]
+        for batch in (True, False):
+            for need_retry in (False, True):
+                with self.subTest(batch=batch, need_retry=need_retry), patch(
+                    "babeldoc.format.pdf.high_level.translator_supports_llm", return_value=batch
+                ):
+                    translator, cache = EchoQuantity(need_retry), BodyCache()
+                    result, text = self.run_pdf(translator, sheets, body_cache=cache)
+                    self.assertEqual(result.quality["unresolved"], 0)
+                    self.assertEqual("".join(text.split()), "间距为3nm。")
+                    self.assertEqual(translator.calls, 1 + need_retry)
+                    self.assertTrue(cache.values)
+                    for accepted in cache.values.values():
+                        self.assertEqual(accepted.count("3 nm"), 1, accepted)
+
+    def test_cross_page_copy_repair_keeps_expression_with_its_sentence_only(self):
+        expression = "h = f(g(x, y), z + 1)"
+
+        def translate_item(row, attempt):
+            source = row["input"]
+            if row["layout_label"] == "passage_context":
+                return "背景信息。"
+            output = source.replace("We evaluate", "我们计算").replace("under pressure.", "在压力下。")
+            return output.replace("g(x, y)", "g(y, x)") if attempt == 1 else output
+
+        translator, cache = PassageTranslator(translate_item), BodyCache()
+        sheets = [(f"Some background. We evaluate {expression}",), ("under pressure. Another sentence.",)]
+        result, text = self.run_pdf(translator, sheets, body_cache=cache)
+        first, retry = translator.requests
+        self.assertEqual([row["layout_label"] for row in retry], ["cross_page_sentence"])
+        self.assertEqual(first[1]["input"].count(expression), 1)
+        self.assertNotIn("math_context", first[0])
+        self.assertNotIn("math_context", first[-1])
+        key = re.search(r"\{(v\d+)\}", retry[0]["input"])[1]
+        self.assertEqual(retry[0]["math_context"]["inline"], {key: expression})
+        self.assertEqual(result.quality["unresolved"], 0)
+        self.assertIn("h=f(g(x,y),z+1)", "".join(text.split()))
+        self.assertEqual(cache.writes, ["batch"])
+        self.assertEqual(self.run_pdf(translator, sheets, body_cache=cache)[1], text)
+        self.assertEqual(len(translator.requests), 2)
 
     def test_missing_measurement_after_one_repair_preserves_source(self):
         class WrongValue(BodyTranslator):

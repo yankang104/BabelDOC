@@ -194,6 +194,8 @@ fn period_ends_sentence(before: &str, after: &str) -> bool {
             | "figs"
             | "eq"
             | "eqs"
+            | "eqn"
+            | "eqns"
             | "ref"
             | "refs"
             | "sec"

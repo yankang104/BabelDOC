@@ -166,6 +166,7 @@ pub fn paragraph_finder(
 pub fn styles_and_formulas(
     document: ParagraphFinderIrDocument,
     config: &Value,
+    previous_page_body: Option<String>,
     mapper: &FontMapperHandle,
     monitor: Py<PyAny>,
     cancellation: &CancelFlag,
@@ -195,6 +196,7 @@ pub fn styles_and_formulas(
         .transpose()?;
     let matcher = crate::formula_patterns::PythonFormulaMatcher::from_config(config_fields);
     let cfg = StylesAndFormulasConfig {
+        previous_page_body,
         link_uris: field(config, "link_uris")
             .map(serde::Deserialize::deserialize)
             .transpose()

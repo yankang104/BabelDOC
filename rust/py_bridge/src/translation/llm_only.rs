@@ -27,6 +27,7 @@ use babeldoc_pipeline_stages::{
         author_names::{self, Byline},
         glossary::{Glossary, GlossaryEntry, missing_term, normalize_source},
         llm_only as stage,
+        math_request::{MathRequest, ReadOnlyMath, context_tokens},
         ordinary::{
             self as ordinary_stage, OutputError, build_passthrough_outcome, build_skipped_translation_outcome,
         },
@@ -88,6 +89,7 @@ struct Repair {
     batch: usize,
     pos: usize,
     previous: AppliedJob,
+    request: MathRequest,
 }
 
 // Retain the original cache key. Never commit an invalid reply, even when a
@@ -224,7 +226,7 @@ impl TermCheck<'_> {
 struct AppliedJob {
     parts: Vec<((usize, usize), AppliedParagraph)>,
     error: Option<BatchFailure>,
-    restored: bool,
+    corrected: Option<String>,
 }
 
 impl AppliedJob {
@@ -249,7 +251,7 @@ impl AppliedJob {
             Ok(text) => (Some(text), None),
             Err(failure) => (None, Some(failure)),
         };
-        let mut restored = false;
+        let mut corrected = None;
         for (page, paragraph, input, text) in ordinary::expanded_job_output(job, input, output) {
             if output.is_none() {
                 parts.push(((page, paragraph), AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText)));
@@ -258,7 +260,9 @@ impl AppliedJob {
             let src = &document.pages()[page].paragraphs()[paragraph];
             let (mut applied, failure) = apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?;
             if let AppliedParagraph::Translated { text: accepted, .. } = &applied {
-                restored |= text.as_deref() != Some(accepted);
+                if !job.is_reference() && text.as_deref() != Some(accepted) {
+                    corrected = Some(accepted.clone());
+                }
                 if let Some(entry) = terms.and_then(|terms| terms.missing(job, input, accepted)) {
                     error = Some(BatchFailure::MissingGlossaryTerm(entry.clone()));
                     applied = AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText);
@@ -286,7 +290,7 @@ impl AppliedJob {
             last.error_message = issue.code().to_owned();
             last.placeholder_full_match = matches!(issue, BatchFailure::MissingGlossaryTerm(_) | BatchFailure::Reply(OutputError::Unchanged { .. } | OutputError::NoTranslatedText));
         }
-        Ok(Self { parts, error, restored })
+        Ok(Self { parts, error, corrected })
     }
 
     fn publish(
@@ -387,6 +391,7 @@ fn pages_and_jobs(
             title: job.title_paragraph,
             font_size,
             has_superscript,
+            math_tokens: context_tokens(job.math_context.as_ref()),
         });
     }
     let facts = pages
@@ -633,7 +638,7 @@ pub fn process(
     let mut works = Vec::new();
     let mut tracking = stage::DocumentTracking::new(&page_lengths);
     let mut kind_offsets = HashMap::<stage::GroupKind, usize>::new();
-    for batch in plans {
+    for mut batch in plans {
         let work_jobs = batch
             .paragraphs
             .iter()
@@ -656,7 +661,9 @@ pub fn process(
                 .then(|| ordinary::formula_hint(input))
                 .flatten();
             glossary_sources.push(job.glossary_text(input));
-            json_items.push((input.text.clone(), label, hint));
+            json_items.push(stage::RequestRow {
+                input: input.text.clone(), layout_label: label, hint, math_context: job.math_context.clone(),
+            });
         }
         let joined = json_items.len() >= 2 && json_items.len() == work_jobs.len()
             && can_join_passage(&document, &facts, &batch, &work_jobs);
@@ -664,11 +671,12 @@ pub fn process(
         let flow = match passage::PassageBatch::plan(&work_jobs, joined, min_length, formula_hints) {
             Some(plan) => {
                 json_items = plan.rows(&work_jobs);
+                batch.token_count = plan.pending_tokens();
                 PassageFlow::Planned(plan)
             }
             None => PassageFlow::Separate,
         };
-        let has_list_items = json_items.iter().any(|(_, label, _)| is_list_item(label.as_deref()));
+        let has_list_items = json_items.iter().any(|item| is_list_item(item.layout_label.as_deref()));
         let serialized = stage::batch_json(&json_items);
         let first = work_jobs.first();
         let last = work_jobs.last();
@@ -882,13 +890,19 @@ pub fn process(
                                 .map_err(|e| e.into_python())?;
                             continue;
                         }
-                        Completed::Done(repair, response) => {
-                            let Repair { job, input, tracker, batch, pos, previous } = repair;
+                        Completed::Done(repair, mut response) => {
+                            let Repair { job, input, tracker, batch, pos, previous, request } = repair;
                             let slot = tracker.slot(&mut result_tracking);
                             if write_tracking {
                                 slot.llm_translate_trackers.push(response.tracking());
                             }
-                            let reply = response.raw.as_deref().ok_or(BatchFailure::RequestRejected);
+                            let restored = response.raw.as_deref().map(|reply| {
+                                ReadOnlyMath::restore_single(&input, reply, request.context.as_ref())
+                            }).transpose();
+                            let reply = match &restored {
+                                Ok(output) => output.as_deref().ok_or(BatchFailure::RequestRejected),
+                                Err(issue) => Err(BatchFailure::Reply(*issue)),
+                            };
                             let mut result = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                             let accepted = result.error.is_none();
                             log::warn!(target: "babeldoc.translation",
@@ -901,10 +915,18 @@ pub fn process(
                                 // A failed retry must not lose an already valid fragment.
                                 result.keep_accepted_parts(previous);
                             }
+                            let corrected = result.corrected.take();
                             result.publish(source_doc, &mut applied, drafts.as_ref())?;
                             if accepted {
+                                let accepted_output = match corrected {
+                                    Some(output) => {
+                                        response.raw = Some(request.encode_reply(&output));
+                                        Some(output)
+                                    }
+                                    None => restored.unwrap().map(|output| output.into_owned()),
+                                };
                                 if let Some(batch_cache) = repairing.get_mut(&batch) {
-                                    batch_cache.outputs[pos] = response.raw.clone();
+                                    batch_cache.outputs[pos] = accepted_output;
                                     if batch_cache.outputs.iter().all(Option::is_some) {
                                         let ready = repairing.remove(&batch).expect("pending batch");
                                         if !ready.response.hit {
@@ -959,6 +981,7 @@ pub fn process(
                         continue;
                     }
                     let mut outputs = response.batch_outputs(work.input_count);
+                    let read_only = ReadOnlyMath::from_contexts(work.jobs.iter().filter_map(|job| job.math_context.as_ref()));
                     let mut submitted = outputs.iter_mut().enumerate();
                     let mut cacheable = true;
                     let batch = work.batch.id;
@@ -990,10 +1013,14 @@ pub fn process(
                         let reply = match &response.raw {
                             None => Err(BatchFailure::RequestRejected),
                             Some(_) => text.as_deref().ok_or(BatchFailure::Reply(OutputError::Unassigned)),
-                        };
-                        let previous = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
+                        }.and_then(|output| {
+                            read_only.check(&input, output).map_err(BatchFailure::Reply)?;
+                            Ok(output)
+                        });
+                        let mut previous = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                         let Some(issue) = &previous.error else {
-                            if previous.restored {
+                            if let Some(corrected) = previous.corrected.take() {
+                                *text = Some(corrected);
                                 log::info!(target: "babeldoc.translation",
                                     "page={} paragraph={} batch={batch} id={pos} stage=batch cache_hit={} repair=local_markers",
                                     page_number(job.page), job.paragraph + 1, response.hit);
@@ -1024,6 +1051,10 @@ pub fn process(
                             progress.report(1, None).map_err(|e| e.into_python())?;
                             continue;
                         };
+                        let mut request = MathRequest::new(&input, job.math_context.clone());
+                        if let Some(reply) = text.as_deref() {
+                            request.shorten_copy_errors(&input, reply);
+                        }
                         *text = None;
                         if let Some(last) = slot.llm_translate_trackers.last_mut() {
                             last.fallback_to_translate = true;
@@ -1043,6 +1074,7 @@ pub fn process(
                                 .then(|| ordinary::formula_hint(&input))
                                 .flatten()
                                 .as_deref(),
+                            request.context.as_ref(),
                         );
                         if !matches!(issue, BatchFailure::Reply(OutputError::Unassigned)) {
                             context.push_str("\nPreserve every marker exactly once, including tags around spaces or punctuation and all bibliography fields. Keep quantities and units intact. Translate written-out counts as words.\n");
@@ -1058,20 +1090,21 @@ pub fn process(
                                 &lang,
                                 &ordinary_stage::glossary_block(job.glossary_text(&input), &glossaries),
                                 &context,
-                                &input.text,
+                                &request.text,
                             ),
                         };
                         let pool = Arc::clone(&pool_b);
                         let requests = requests.clone();
                         let flag = flag.clone();
                         let fallback_calls = Arc::clone(&counters_out.1);
+                        let token_count = request.tokens();
                         tasks.spawn(async move {
                             let value = match requests
                                 .request(
                                     &pool,
                                     format!("fallback:{}:{}", job.page, job.paragraph),
-                                    single.args(job.token_count)?,
-                                    1_048_576 - job.token_count as i64,
+                                    single.args(token_count)?,
+                                    1_048_576 - token_count as i64,
                                     || !flag.is_cancelled(),
                                     false,
                                 )
@@ -1088,7 +1121,7 @@ pub fn process(
                             if !response.hit {
                                 fallback_calls.fetch_add(1, Ordering::Relaxed);
                             }
-                            Ok(Completed::Done(Repair { job, input, tracker, batch, pos, previous }, response))
+                            Ok(Completed::Done(Repair { job, input, tracker, batch, pos, previous, request }, response))
                         });
                     }
                     if cacheable {
@@ -1096,7 +1129,7 @@ pub fn process(
                             repairing.insert(batch, PendingBatch { response, outputs });
                         } else if !response.hit {
                             counters_out.0.fetch_add(1, Ordering::Relaxed);
-                            Python::attach(|py| response.commit(translator_service.bind(py)))?;
+                            PendingBatch { response, outputs }.finish(&translator_service)?;
                         }
                     }
                 }

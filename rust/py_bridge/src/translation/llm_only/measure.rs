@@ -233,15 +233,14 @@ impl<'doc> PassageMeasure<'doc> {
         let source = &self.fragments[fragment];
         let content = source.paragraph.content();
         match placeholder {
-            InputPlaceholder::Formula(marker) => match &content[marker.composition_index] {
-                StylesAndFormulasParagraphContent::Formula { id } => {
-                    let formula = source.page.formulas().get(*id);
-                    formula.bounding_box.x2 - formula.bounding_box.x + formula.x_offset.max(0.)
-                }
-                StylesAndFormulasParagraphContent::StyledSourceText { value } => {
-                    source_width(value)
-                }
-            },
+            InputPlaceholder::Formula(marker) => content[marker.composition_range.clone()].iter()
+                .map(|part| match part {
+                    StylesAndFormulasParagraphContent::Formula { id } => {
+                        let formula = source.page.formulas().get(*id);
+                        formula.bounding_box.x2 - formula.bounding_box.x + formula.x_offset.max(0.)
+                    }
+                    StylesAndFormulasParagraphContent::StyledSourceText { value } => source_width(value),
+                }).sum(),
             InputPlaceholder::Rich(marker) => {
                 let StylesAndFormulasParagraphContent::StyledSourceText { value } =
                     &content[marker.composition_index]
