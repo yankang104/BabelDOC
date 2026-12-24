@@ -983,6 +983,7 @@ impl Parser {
         clip_id: Option<ir::ClipId>,
         text_clip: Option<ir::TextClip>,
         target_xobj_id: Option<ir::XobjId>,
+        image_mask: bool,
     ) -> Result<()> {
         let combined = mul(matrix, ctm);
         let b = bounds(
@@ -1003,9 +1004,10 @@ impl Parser {
             clip_id,
             text_clip,
             to_pdf_matrix(ctm),
-            ir::FormPayload::XobjRef {
-                name: name.into(),
-                target_xobj_id,
+            if image_mask {
+                ir::FormPayload::StencilRef { name: name.into() }
+            } else {
+                ir::FormPayload::XobjRef { name: name.into(), target_xobj_id }
             },
             to_render_scope(xid),
             ir::RenderOrder::Original { order, sub: 0 },

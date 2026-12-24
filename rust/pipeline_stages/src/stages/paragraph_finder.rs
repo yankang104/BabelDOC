@@ -1311,17 +1311,19 @@ fn process_page(
         // Measure before clipping. A zero-width missing-font run has no usable
         // visual bounds until its replay advances have been reconstructed.
         let b = char_visual(&ch)?;
+        let clipped_by_path = matches!(ch.payload(),
+            ParagraphFinderCharacterPayload::SourceGlyph { visibility, .. } if visibility.clipped);
         let clipped_by_form = matches!(char_scope(&ch), Some(RenderScope::FormXobject { xobj_id })
             if clips.get(xobj_id).is_some_and(|&r| r[0] >= r[2] || r[1] >= r[3]
                 || outside_crop(&b, ch.bounding_box(), r)));
-        if clipped_by_form {
+        if clipped_by_path || clipped_by_form {
             // The parser matches annotations by position. A hidden copy can
             // share the visible glyph's anchor, but annotations themselves
             // are drawn on the page and would escape the Form's clipping.
             ch.set_link_anchor_id(None);
         }
         if !pre_skipped.contains(&idx) {
-            if clipped_by_form || crop.is_some_and(|&crop| outside_crop(&b, ch.bounding_box(), crop)) {
+            if clipped_by_path || clipped_by_form || crop.is_some_and(|&crop| outside_crop(&b, ch.bounding_box(), crop)) {
                 coverage.cropped = true;
                 pre_skipped.insert(idx);
             } else {
@@ -1346,12 +1348,14 @@ fn process_page(
     let mut reference_fragments=HashMap::<(u64,u64),usize>::new();
     let mut skipped = Vec::new();
     for (idx, mut ch) in characters.into_iter().enumerate() {
+        if pre_skipped.contains(&idx) {
+            skipped.push(ch);
+            continue;
+        }
         let layout = lh::get_character_layout(&ch, &index, &map)?;
         let fid = lh::is_character_in_formula_layout(&ch, &index, &map)?;
         ch.set_formula_layout_id(fid);
-        if pre_skipped.contains(&idx)
-            || !lh::is_text_layout(layout.as_ref())
-            || is_skipped_cid_122_125(&ch)
+        if !lh::is_text_layout(layout.as_ref()) || is_skipped_cid_122_125(&ch)
         {
             skipped.push(ch);
             continue;

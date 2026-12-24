@@ -417,7 +417,8 @@ pub fn extract_document_facts(
         let unselected_page_after = !selected_page(selection_page_number + 1);
         llm_only::mark_selection_edges(facts, unselected_page_before, unselected_page_after);
         for (index, (row, paragraph)) in facts.iter_mut().zip(page.paragraphs()).enumerate() {
-            if row.invisible_metadata || llm_only::preserve_source_layout(row.layout_label.as_deref())
+            if paragraph.source_artwork().is_some() || row.invisible_metadata
+                || llm_only::preserve_source_layout(row.layout_label.as_deref())
                 || row.unicode.as_deref().is_none_or(preserve_source_text)
                 || preserve_symbol_paragraph(paragraph) || math.is_display_part(number, index) {
                 row.unicode = None;

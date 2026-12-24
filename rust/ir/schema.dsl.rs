@@ -648,6 +648,7 @@ enum FormPayload {
         name: String,
         target_xobj_id: Option<XobjId>,
     },
+    StencilRef { name: String },
     InlineImage {
         params: Vec<(String, InlineImageValue)>,
         data: Vec<u8>,
@@ -900,9 +901,15 @@ enum PassthroughReason {
     InvisibleMetadata,
     AuthorLine,
     ProtectedSource,
+    AmbiguousInlineArtwork,
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },
+}
+
+#[value(copy)]
+enum ParagraphSourceArtwork {
+    AmbiguousInline,
 }
 
 #[object(generated_at = Translation)]
@@ -998,6 +1005,9 @@ struct Paragraph {
 
     #[stage(read = [FromStylesAndFormulas], write = [ParagraphFinder])]
     bg_rgb: Option<[u8; 3]>,
+
+    #[stage(read = [StylesAndFormulas], write = [StylesAndFormulas])]
+    source_artwork: Option<ParagraphSourceArtwork>,
 
     #[contains]
     #[stage(read = [AddDebugInformation, Typesetting, Writer], write = [Translation])]

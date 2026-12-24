@@ -131,6 +131,7 @@ enum CharacterPayloadRef<'a> {
         is_newline: bool,
         scope: RenderScope,
         render_mode: SourceRenderMode,
+        clipped: bool,
     },
     SyntheticSpace,
     RenderedGlyph {
@@ -147,12 +148,14 @@ impl CharacterPayloadRef<'_> {
         decode: &UnicodeDecodeStatus,
         scope: &RenderScope,
         render_mode: SourceRenderMode,
+        clipped: bool,
     ) -> Self {
         Self::SourceGlyph {
             cid,
             is_newline: matches!(decode, UnicodeDecodeStatus::Decoded { text } if text == "\n"),
             scope: scope.clone(),
             render_mode,
+            clipped,
         }
     }
 
@@ -163,8 +166,9 @@ impl CharacterPayloadRef<'_> {
                 decode,
                 scope,
                 render_mode,
+                visibility,
                 ..
-            } => Self::from_source_glyph(*cid, decode, scope, *render_mode),
+            } => Self::from_source_glyph(*cid, decode, scope, *render_mode, visibility.clipped),
             WriterCharacterPayload::SyntheticSpace { .. } => Self::SyntheticSpace,
             WriterCharacterPayload::RenderedGlyph {
                 gid,
@@ -185,8 +189,9 @@ impl CharacterPayloadRef<'_> {
                 decode,
                 scope,
                 render_mode,
+                visibility,
                 ..
-            } => Self::from_source_glyph(*cid, decode, scope, *render_mode),
+            } => Self::from_source_glyph(*cid, decode, scope, *render_mode, visibility.clipped),
         }
     }
 
@@ -197,8 +202,9 @@ impl CharacterPayloadRef<'_> {
                 decode,
                 scope,
                 render_mode,
+                visibility,
                 ..
-            } => Self::from_source_glyph(*cid, decode, scope, *render_mode),
+            } => Self::from_source_glyph(*cid, decode, scope, *render_mode, visibility.clipped),
         }
     }
 
@@ -209,8 +215,9 @@ impl CharacterPayloadRef<'_> {
                 decode,
                 scope,
                 render_mode,
+                visibility,
                 ..
-            } => Self::from_source_glyph(*cid, decode, scope, *render_mode),
+            } => Self::from_source_glyph(*cid, decode, scope, *render_mode, visibility.clipped),
             ParagraphFinderCharacterPayload::SyntheticSpace { .. } => Self::SyntheticSpace,
         }
     }
@@ -222,8 +229,9 @@ impl CharacterPayloadRef<'_> {
                 decode,
                 scope,
                 render_mode,
+                visibility,
                 ..
-            } => Self::from_source_glyph(*cid, decode, scope, *render_mode),
+            } => Self::from_source_glyph(*cid, decode, scope, *render_mode, visibility.clipped),
             StylesAndFormulasCharacterPayload::SyntheticSpace { .. } => Self::SyntheticSpace,
         }
     }
@@ -2405,17 +2413,18 @@ fn build_page_output_inner<'a>(
                 }
             }
             Unit::Form(f) => {
-                if let FormPayload::XobjRef {
-                    name,
-                    target_xobj_id,
-                } = f.payload
-                {
+                let reference = match f.payload {
+                    FormPayload::XobjRef { name, target_xobj_id } => Some((name, *target_xobj_id)),
+                    FormPayload::StencilRef { name } => Some((name, None)),
+                    FormPayload::InlineImage { .. } => None,
+                };
+                if let Some((name, target_xobj_id)) = reference {
                     let call_name = (*name).to_owned();
                     scope_used_names
                         .entry(caller_xobj_id)
                         .or_default()
                         .insert(call_name.clone());
-                    if let Some(txid) = *target_xobj_id {
+                    if let Some(txid) = target_xobj_id {
                         xobj_callers.insert(txid, (caller_xobj_id, call_name));
                     }
                 }
@@ -2482,7 +2491,8 @@ fn render_character(
     debug: bool,
 ) -> Result<bool> {
     let (id, is_newline, source_render_mode) = match c.payload {
-        CharacterPayloadRef::SyntheticSpace | CharacterPayloadRef::_Marker(_) => {
+        CharacterPayloadRef::SyntheticSpace | CharacterPayloadRef::_Marker(_)
+        | CharacterPayloadRef::SourceGlyph { clipped: true, .. } => {
             emitter.flush_pending_tj();
             return Ok(false);
         }
@@ -3067,19 +3077,16 @@ fn render_form(
     }
     let mut inline = false;
     match f.payload {
-        FormPayload::XobjRef {
-            name,
-            target_xobj_id,
-        } => {
+        FormPayload::XobjRef { name, .. } | FormPayload::StencilRef { name } => {
             push_space_if_needed(&mut emitter.stream);
             emitter.stream.push(b'/');
             let name_start = emitter.stream.len();
             append_pdf_name_body(&mut emitter.stream, name);
             let name_end = emitter.stream.len();
             emitter.stream.extend_from_slice(b" Do");
-            if let Some(txid) = *target_xobj_id {
+            if let FormPayload::XobjRef { target_xobj_id: Some(txid), .. } = f.payload {
                 emitter.do_sites.push(DoCallSite {
-                    target_xobj_id: txid,
+                    target_xobj_id: *txid,
                     name_start,
                     name_end,
                 });

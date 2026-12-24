@@ -225,7 +225,7 @@ pub fn process(
                 }
                 for form in page.forms() {
                     let label = match form.payload() {
-                        FormPayload::XobjRef { name, .. } => {
+                        FormPayload::XobjRef { name, .. } | FormPayload::StencilRef { name } => {
                             format!("Form[{name}]")
                         }
                         FormPayload::InlineImage { .. } => "Form[inline]".into(),

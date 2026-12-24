@@ -1787,6 +1787,7 @@ impl Parser {
                                 clip_id,
                                 state.text_clip.as_deref().cloned(),
                                 None,
+                                is_mask,
                             )?;
                             self.ocr_tracker.record_image(
                                 state.ctm,
@@ -1850,6 +1851,7 @@ impl Parser {
                                     clip_id,
                                     None,
                                     Some(ir::XobjId(child_id as u32)),
+                                    false,
                                 )?;
                                 let combined = mul(matrix, state.ctm);
                                 let b = bounds(

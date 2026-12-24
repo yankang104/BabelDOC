@@ -73,7 +73,7 @@ fn preserve_formula_fragments_without_hiding_prose() {
         }, Some(bounds), Some(StyleId(0)),
         vec![Formula { id: FormulaId(0) }, text(s, false), text("MHz", true), Formula { id: FormulaId(1) }],
         RenderScope::PageMainStream, Some(format!("α {s} MHz β")), false, false, None,
-        ParagraphOcrState::VisibleVector, None,
+        ParagraphOcrState::VisibleVector, None, None,
     ));
     for fragment in ["Y ", "F ", "–,/", "(/m)", "T", "Δ"] {
         assert!(keep(fragment), "{fragment}");

@@ -3,7 +3,7 @@ use super::styles_and_formulas_config::StylesAndFormulasConfig;
 use super::tree_metrics::*;
 use crate::shared::formula_helper::{self as fh, FUNCTION_OPERATOR, FUNCTION_SUFFIX};
 use crate::shared::layout_helper::{
-    self as lh, CharacterLike, LEFT_BRACKET, LayoutIndex, RIGHT_BRACKET, calculate_iou_for_boxes,
+    self as lh, CharacterLike, LEFT_BRACKET, LayoutIndex, RIGHT_BRACKET,
     flat_curve_overlaps_box, is_bullet_point, is_same_style,
 };
 use crate::translation::cross_references::{
@@ -26,6 +26,8 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.styles_and_formulas";
+
+mod inline_graphics;
 static TRANSLATABLE_FORMULA_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[, .]+$").expect("literal translatable punctuation regex")
 });
@@ -910,39 +912,6 @@ fn classify_characters_in_composition(
     ))
 }
 
-fn expanded_box(formula_box: &BoundingBox, tolerance: f64) -> BoundingBox {
-    BoundingBox {
-        x: formula_box.x - tolerance,
-        y: formula_box.y - tolerance,
-        x2: formula_box.x2 + tolerance,
-        y2: formula_box.y2 + tolerance,
-    }
-}
-
-fn calculate_element_formula_iou(
-    element_box: &BoundingBox,
-    formula_box: &BoundingBox,
-    tolerance: f64,
-) -> Result<f64, StageError> {
-    let expanded = expanded_box(formula_box, tolerance);
-    calculate_iou_for_boxes(element_box, &expanded).map_err(failed)
-}
-
-fn is_element_contained_exact(
-    element_box: &BoundingBox,
-    formula_box: &BoundingBox,
-    threshold: f64,
-) -> Result<bool, StageError> {
-    Ok(calculate_iou_for_boxes(element_box, formula_box).map_err(failed)? >= threshold)
-}
-
-fn is_element_contained_in_formula(
-    element_box: &BoundingBox,
-    formula_box: &BoundingBox,
-) -> Result<bool, StageError> {
-    Ok(calculate_element_formula_iou(element_box, formula_box, 2.0)? >= 0.95)
-}
-
 /// Flat horizontal rules (fraction bars, radical vinculums) can have a zero
 /// or near-zero height bounding box, causing area-based IoU to return 0.0.
 /// Claim them by horizontal overlap, formula width guard, and vertical proximity.
@@ -977,24 +946,6 @@ fn flat_curve_formula_score(curve_box: &BoundingBox, formula_box: &BoundingBox) 
     };
     let coverage = overlap / formula_width;
     Some(ratio + 0.1 * coverage - 0.02 * distance)
-}
-
-fn calculate_element_formula_distance(element_box: &BoundingBox, formula_box: &BoundingBox) -> f64 {
-    let dx = if element_box.x2 < formula_box.x {
-        formula_box.x - element_box.x2
-    } else if element_box.x > formula_box.x2 {
-        element_box.x - formula_box.x2
-    } else {
-        0.0
-    };
-    let dy = if element_box.y2 < formula_box.y {
-        formula_box.y - element_box.y2
-    } else if element_box.y > formula_box.y2 {
-        element_box.y - formula_box.y2
-    } else {
-        0.0
-    };
-    (dx * dx + dy * dy).sqrt()
 }
 
 fn is_x_axis_contained(first: &BoundingBox, second: &BoundingBox) -> bool {
@@ -1032,6 +983,7 @@ struct LocalFormula {
     y_offset: f64,
     x_advance: f64,
     line_id: Option<i64>,
+    continues_graphic: bool,
     is_corner_mark: bool,
     protection_reasons: Vec<FormulaProtectionReason>,
 }
@@ -1069,6 +1021,7 @@ fn make_local_comp(
             y_offset: 0.0,
             x_advance: 0.0,
             line_id,
+            continues_graphic: false,
             is_corner_mark,
             protection_reasons,
         }))
@@ -1086,6 +1039,9 @@ fn make_local_comp(
 }
 
 fn update_local_formula(f: &mut LocalFormula) -> Result<(), StageError> {
+    if f.characters.is_empty() && (!f.forms.is_empty() || !f.curves.is_empty()) {
+        return Ok(());
+    }
     f.bounding_box = fh::compute_formula_bounding_box(&f.characters).map_err(failed)?;
     Ok(())
 }
@@ -1136,7 +1092,8 @@ fn wrapped_arguments(upper: &LocalFormula, characters: &[ParagraphFinderCharacte
 }
 
 fn continues_inline_formula(upper: &LocalFormula, lower: &LocalFormula) -> Result<bool, StageError> {
-    if !matches!((upper.line_id, lower.line_id), (Some(first), Some(second)) if second == first + 1)
+    if upper.characters.is_empty() || lower.characters.is_empty()
+        || !matches!((upper.line_id, lower.line_id), (Some(first), Some(second)) if second == first + 1)
         || separate_token(&upper.protection_reasons).is_some()
         || separate_token(&lower.protection_reasons).is_some()
         || linked_numeric_reference(&lower.characters)
@@ -1473,7 +1430,8 @@ fn classify(
             };
             let bars = page.curves().iter()
                 .filter(|curve| curve.scope() == p.source.scope()).map(|curve| *curve.bounding_box())
-                .chain(page.forms().iter().filter(|form| form.scope() == p.source.scope()).map(|form| *form.bounding_box()))
+                .chain(page.forms().iter().filter(|form| form.scope() == p.source.scope()
+                    && lh::is_stencil_image(form.payload())).map(|form| *form.bounding_box()))
                 .filter(|bar| flat_curve_overlaps_box(bar, &bounding_box));
             let mut regions = planar_units(&characters, bars);
             if !bibliography && let Some(LocalComposition::Formula(upper)) = out.last()
@@ -1656,7 +1614,7 @@ fn merge_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                     continue;
                 };
                 let (aa, bb) = (&a.bounding_box, &b.bounding_box);
-                if a.line_id != b.line_id
+                if a.characters.is_empty() || b.characters.is_empty() || a.line_id != b.line_id
                     || separate_token(&a.protection_reasons).is_some()
                     || separate_token(&b.protection_reasons).is_some()
                 {
@@ -1874,104 +1832,51 @@ fn flat_curve_overlaps_composition(curve_box: &BoundingBox, composition: &Boundi
     flat_curve_overlaps_box(curve_box, composition)
 }
 
-fn assign_elements(
+fn attach_math_rules(
     paragraphs: &mut [LocalParagraph],
     curves: &mut Vec<ParagraphFinderCurve>,
-    forms: &mut Vec<ParagraphFinderFormInstance>,
-) -> Result<(), StageError> {
-    let mut formula_locs: Vec<(usize, usize, BoundingBox, RenderScope)> = Vec::new();
+    layouts: &[babeldoc_ir::ParagraphFinderLayoutRegion],
+) {
+    let fixed = layouts.iter().filter(|region| {
+        lh::is_fixed_artwork_layout(region.class_name())
+    }).map(|region| region.bounding_box()).collect::<Vec<_>>();
+    let mut owners = Vec::new();
     for (p_idx, p) in paragraphs.iter().enumerate() {
         if *p.source.ocr_state() != babeldoc_ir::ParagraphOcrState::VisibleVector {
             continue;
         }
         for (c_idx, comp) in p.compositions.iter().enumerate() {
-            if let LocalComposition::Formula(f) = comp {
-                formula_locs.push((p_idx, c_idx, f.bounding_box, p.source.scope().clone()));
+            if let LocalComposition::Formula(f) = comp && !f.characters.is_empty() {
+                owners.push((p_idx, c_idx, f.bounding_box, p.source.scope().clone()));
             }
         }
     }
-    let curve_len = curves.len();
-    let form_len = forms.len();
-    let mut remove_curve = BTreeSet::new();
-    let mut remove_form = BTreeSet::new();
-    let mut assignments: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-    let mut assignment_order = Vec::new();
-
-    for (is_curve, n) in [(true, curve_len), (false, form_len)] {
-        for i in 0..n {
-            let (b, scope) = if is_curve {
-                (*curves[i].bounding_box(), curves[i].scope().clone())
-            } else {
-                (*forms[i].bounding_box(), forms[i].scope().clone())
-            };
-            let mut candidates = Vec::new();
-            for (j, (_, _, fb, owner_scope)) in formula_locs.iter().enumerate() {
-                if scope != *owner_scope {
-                    continue;
-                }
-                if is_element_contained_exact(&b, fb, 0.95)? {
-                    candidates.push((j, 0, lh::calculate_iou_for_boxes(&b, fb)?));
-                } else if is_element_contained_in_formula(&b, fb)? {
-                    let distance = calculate_element_formula_distance(&b, fb);
-                    candidates.push((j, 1, 0.5 + 0.4 * (1. - distance / 100.).max(0.)));
-                } else if is_curve && let Some(score) = flat_curve_formula_score(&b, fb) {
-                    candidates.push((j, 2, score));
-                }
-            }
-            candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
-            if let Some((j, _, _)) = candidates.first() {
-                let entry = assignments.entry(*j).or_insert_with(|| {
-                    assignment_order.push(*j);
-                    (Vec::new(), Vec::new())
-                });
-                if is_curve {
-                    entry.0.push(i);
-                } else {
-                    entry.1.push(i);
-                }
-            }
+    let mut page_curves = Vec::with_capacity(curves.len());
+    for curve in std::mem::take(curves) {
+        let bounds = curve.bounding_box();
+        let (x, y) = ((bounds.x + bounds.x2) / 2., (bounds.y + bounds.y2) / 2.);
+        let mut candidates = owners.iter().filter(|(_, _, formula, scope)| {
+            curve.scope() == scope && flat_curve_formula_score(bounds, formula).is_some()
+        });
+        if curve.clip().is_none()
+            && matches!(curve.kind(), babeldoc_ir::CurveKind::Path { .. })
+            && !fixed.iter().any(|r| (r.x..=r.x2).contains(&x) && (r.y..=r.y2).contains(&y))
+            && let Some((paragraph, composition, ..)) = candidates.next()
+            && candidates.next().is_none()
+            && let LocalComposition::Formula(formula) = &mut paragraphs[*paragraph].compositions[*composition]
+        {
+            formula.curves.push(curve);
+        } else {
+            page_curves.push(curve);
         }
     }
-
-    for j in assignment_order {
-        let (cis, fis) = assignments
-            .remove(&j)
-            .ok_or_else(|| StageError::failed("formula assignment"))?;
-        let (p_idx, c_idx, _, _) = formula_locs[j];
-        let LocalComposition::Formula(f) = &mut paragraphs[p_idx].compositions[c_idx] else {
-            unreachable!();
-        };
-        for i in cis {
-            f.curves.push(curves[i].clone());
-            remove_curve.insert(i);
-        }
-        for i in fis {
-            f.forms.push(forms[i].clone());
-            remove_form.insert(i);
-        }
-    }
-
-    let mut remaining_curves = Vec::with_capacity(curve_len - remove_curve.len());
-    for (i, c) in std::mem::take(curves).into_iter().enumerate() {
-        if !remove_curve.contains(&i) {
-            remaining_curves.push(c);
-        }
-    }
-    *curves = remaining_curves;
-
-    let mut remaining_forms = Vec::with_capacity(form_len - remove_form.len());
-    for (i, f) in std::mem::take(forms).into_iter().enumerate() {
-        if !remove_form.contains(&i) {
-            remaining_forms.push(f);
-        }
-    }
-    *forms = remaining_forms;
-    Ok(())
+    *curves = page_curves;
 }
 
 fn remove_lines(
     layouts: &[babeldoc_ir::ParagraphFinderLayoutRegion],
     paragraphs: &[LocalParagraph],
+    source_artwork: &[Option<babeldoc_ir::ParagraphSourceArtwork>],
     curves: &mut Vec<ParagraphFinderCurve>,
     config: &StylesAndFormulasConfig,
 ) -> Result<(), StageError> {
@@ -1994,10 +1899,16 @@ fn remove_lines(
     }
     let mut out = Vec::new();
     let mut removed = 0;
+    let replay_regions = paragraphs.iter().zip(source_artwork).filter_map(|(p, artwork)| {
+        artwork.and_then(|_| p.source.bounding_box().as_ref().map(|b| (p.source.scope(), b)))
+    }).collect::<Vec<_>>();
     for curve in std::mem::take(curves) {
         let b = *curve.bounding_box();
         let protected =
-            lh::is_curve_in_figure_table_layout_with_threshold(Some(&b), &index, &map, protection)?;
+            lh::is_curve_in_figure_table_layout_with_threshold(Some(&b), &index, &map, protection)?
+            || replay_regions.iter().any(|(scope, r)| {
+                *scope == curve.scope() && b.x2 >= r.x && b.x <= r.x2 && b.y2 >= r.y && b.y <= r.y2
+            });
         let overlaps = boxes.iter().any(|pb| {
             lh::calculate_iou_for_boxes(&b, pb).unwrap_or(0.0) > threshold
                 || flat_curve_overlaps_composition(&b, pb)
@@ -2206,6 +2117,8 @@ pub fn process(
         let mut curves = pf_page.curves().clone();
         let mut forms = pf_page.forms().clone();
 
+        let source_rows = inline_graphics::source_rows(&local_paras);
+        inline_graphics::assign(&pf_page, &mut local_paras, &mut forms, &mut curves)?;
         classify(&pf_page, document.fonts(), config, &mut local_paras, sf_pages.last())?;
         comma_formulas(&mut local_paras)?;
         merge_formulas(&mut local_paras)?;
@@ -2214,9 +2127,10 @@ pub fn process(
         }
         translatable(&mut local_paras)?;
         update_all(&mut local_paras)?;
-        assign_elements(&mut local_paras, &mut curves, &mut forms)?;
+        attach_math_rules(&mut local_paras, &mut curves, pf_page.layouts());
+        let source_artwork = inline_graphics::unowned_inline_artwork(&pf_page, &source_rows, &forms, &curves);
         if config.remove_non_formula_lines {
-            remove_lines(pf_page.layouts(), &local_paras, &mut curves, config)?;
+            remove_lines(pf_page.layouts(), &local_paras, &source_artwork, &mut curves, config)?;
         }
         if !config.skip_formula_offset_calculation {
             offsets(&mut local_paras)?;
@@ -2226,7 +2140,7 @@ pub fn process(
         // Freeze finalized formulas into page-local FormulaPool (`F1`, line_id kept stage-local).
         let mut formula_pool = FormulaPool::new();
         let mut sf_paragraphs = Vec::with_capacity(local_paras.len());
-        for p in local_paras {
+        for (p, artwork) in local_paras.into_iter().zip(source_artwork) {
             let mut content = Vec::with_capacity(p.compositions.len());
             let mut compositions = p.compositions.into_iter().peekable();
             let mut continues_previous = false;
@@ -2234,7 +2148,9 @@ pub fn process(
                 match comp {
                     LocalComposition::Formula(f) => {
                         let continues_next = match compositions.peek() {
-                            Some(LocalComposition::Formula(next)) => continues_inline_formula(&f, next)?,
+                            Some(LocalComposition::Formula(next)) => {
+                                next.continues_graphic || continues_inline_formula(&f, next)?
+                            }
                             _ => false,
                         };
                         let characters = f.characters.into_iter().map(to_sf_character).collect::<Vec<_>>();
@@ -2294,7 +2210,7 @@ pub fn process(
                     }
                 }
             }
-            sf_paragraphs.push(p.source.into_styles_and_formulas(content));
+            sf_paragraphs.push(p.source.into_styles_and_formulas(content, artwork));
         }
 
         let xobjects = pf_page
@@ -3164,7 +3080,7 @@ mod layout_regression_tests {
         classify(&page, &FontPool::default(), &config, &mut paragraphs, None).unwrap();
         comma_formulas(&mut paragraphs).unwrap();
         merge_formulas(&mut paragraphs).unwrap();
-        assign_elements(&mut paragraphs, &mut curves, &mut Vec::new()).unwrap();
+        attach_math_rules(&mut paragraphs, &mut curves, &[]);
         paragraphs
     }
 

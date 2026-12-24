@@ -491,7 +491,9 @@ pub fn paragraph_parts<'source>(
                     } else {
                         character_text(&formula.characters)
                     };
-                    values.push(super::formula_text::inline_value(formula, &original));
+                    if !formula.continues_previous || !formula.characters.is_empty() {
+                        values.push(super::formula_text::inline_value(formula, &original));
+                    }
                     source.push_str(&original);
                 }
                 let mut marker = inline_placeholder(text, next_id, index, &source, &values.join(" "));

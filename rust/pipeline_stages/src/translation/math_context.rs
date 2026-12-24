@@ -123,6 +123,11 @@ impl MathIndex {
             let mut headings = Vec::new();
             let initial_section = self.section;
             for (index, paragraph) in page.paragraphs().iter().enumerate() {
+                if paragraph.source_artwork().is_some() {
+                    last_body = None;
+                    prior_page = None;
+                    continue;
+                }
                 let Some(bounds) = *paragraph.bounding_box() else {
                     continue;
                 };

@@ -177,6 +177,7 @@ impl PipelineSession {
                     },
                     Translation::Passthrough { reason, .. } => match reason {
                         Reason::ReturnedUnchanged | Reason::NoTranslatedText | Reason::Failed { .. }
+                        | Reason::AmbiguousInlineArtwork
                         | Reason::Skipped { reason: SkipTranslationReason::MissingFontStyle { .. } } => unresolved += 1,
                         Reason::InvisibleMetadata | Reason::AuthorLine | Reason::ProtectedSource
                         | Reason::Skipped { .. } => {}
@@ -667,6 +668,9 @@ fn log_unrendered(doc: &WriterIrDocument, page_offset: u64) {
                 Translation::Passthrough { reason: Reason::Skipped {
                     reason: SkipTranslationReason::MissingFontStyle { .. },
                 }, .. } => ("not_submitted", "missing_font_style"),
+                Translation::Passthrough { reason: Reason::AmbiguousInlineArtwork, .. } => {
+                    ("not_submitted", "ambiguous_inline_artwork")
+                }
                 _ => continue,
             };
             log::warn!(target: "babeldoc.translation", "page={} paragraph={} stage={stage} reason={reason}",
@@ -1738,6 +1742,7 @@ impl TransferBuilder {
                 first_line_indent,
                 render_order,
                 babeldoc_ir::ParagraphOcrState::VisibleVector,
+                None,
                 None,
             ));
         }

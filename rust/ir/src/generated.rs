@@ -314,6 +314,10 @@ pub enum DebugRectangleGeometry {
     Fixed { bounding_box: BoundingBox },
     TrackParagraphY { paragraph_id: ParagraphId },
 }
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ParagraphSourceArtwork {
+    AmbiguousInline,
+}
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RenderScope {
     PageMainStream,
@@ -361,6 +365,7 @@ pub enum CurveKind {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FormPayload {
     XobjRef { name: String, target_xobj_id: Option<XobjId> },
+    StencilRef { name: String },
     InlineImage { params: Vec<(String, InlineImageValue)>, data: Vec<u8> },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -427,6 +432,7 @@ pub enum PassthroughReason {
     InvisibleMetadata,
     AuthorLine,
     ProtectedSource,
+    AmbiguousInlineArtwork,
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },
@@ -8189,6 +8195,7 @@ impl ParagraphFinderParagraph {
     // [INVISIBLE in ParagraphFinder] no source_bounding_box / set_source_bounding_box / source_bounding_box_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.source_bounding_box)
     // [INVISIBLE in ParagraphFinder] no source_content / set_source_content / source_content_mut — read: allowed in Translation, AddDebugInformation; write: allowed in Translation (dsl: Paragraph.source_content)
     // [INVISIBLE in ParagraphFinder] no optimal_scale / set_optimal_scale / optimal_scale_mut — read: allowed in Typesetting; write: allowed in Typesetting (dsl: Paragraph.optimal_scale)
+    // [INVISIBLE in ParagraphFinder] no source_artwork / set_source_artwork / source_artwork_mut — read: allowed in StylesAndFormulas; write: allowed in StylesAndFormulas (dsl: Paragraph.source_artwork)
     // [INVISIBLE in ParagraphFinder] no translation_outcome / set_translation_outcome / translation_outcome_mut — read: allowed in Translation, AddDebugInformation, Typesetting, Writer; write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [INVISIBLE in ParagraphFinder] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
@@ -8342,6 +8349,7 @@ impl ParagraphFinderParagraph {
     pub fn into_styles_and_formulas(
         self,
         content: Vec<StylesAndFormulasParagraphContent>,
+        source_artwork: Option<ParagraphSourceArtwork>,
     ) -> StylesAndFormulasParagraph {
         StylesAndFormulasParagraph {
             link_destination_ids: self.link_destination_ids,
@@ -8357,6 +8365,7 @@ impl ParagraphFinderParagraph {
             render_order: self.render_order,
             ocr_state: self.ocr_state,
             bg_rgb: self.bg_rgb,
+            source_artwork,
         }
     }
 }
@@ -8375,6 +8384,7 @@ pub struct StylesAndFormulasParagraph {
     render_order: Option<i64>,
     ocr_state: ParagraphOcrState,
     bg_rgb: Option<[u8; 3]>,
+    source_artwork: Option<ParagraphSourceArtwork>,
 }
 impl StylesAndFormulasParagraph {
     // [READ-ONLY in StylesAndFormulas] no set_link_destination_ids / link_destination_ids_mut — write: allowed in ParagraphFinder, Translation, Typesetting (dsl: Paragraph.link_destination_ids)
@@ -8407,6 +8417,7 @@ impl StylesAndFormulasParagraph {
         render_order: Option<i64>,
         ocr_state: ParagraphOcrState,
         bg_rgb: Option<[u8; 3]>,
+        source_artwork: Option<ParagraphSourceArtwork>,
     ) -> Self {
         Self {
             link_destination_ids,
@@ -8422,6 +8433,7 @@ impl StylesAndFormulasParagraph {
             render_order,
             ocr_state,
             bg_rgb,
+            source_artwork,
         }
     }
     pub fn link_destination_ids(&self) -> &Vec<i64> {
@@ -8474,6 +8486,15 @@ impl StylesAndFormulasParagraph {
     }
     pub fn bg_rgb(&self) -> &Option<[u8; 3]> {
         &self.bg_rgb
+    }
+    pub fn source_artwork(&self) -> &Option<ParagraphSourceArtwork> {
+        &self.source_artwork
+    }
+    pub fn source_artwork_mut(&mut self) -> &mut Option<ParagraphSourceArtwork> {
+        &mut self.source_artwork
+    }
+    pub fn set_source_artwork(&mut self, value: Option<ParagraphSourceArtwork>) {
+        self.source_artwork = value;
     }
     pub fn into_translation(
         self,
@@ -8583,6 +8604,7 @@ impl TranslationParagraph {
     // [READ-ONLY in Translation] no set_render_order / render_order_mut — write: allowed in ParagraphFinder (dsl: Paragraph.render_order)
     // [READ-ONLY in Translation] no set_ocr_state / ocr_state_mut — write: allowed in ParagraphFinder (dsl: Paragraph.ocr_state)
     // [READ-ONLY in Translation] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
+    // [INVISIBLE in Translation] no source_artwork / set_source_artwork / source_artwork_mut — read: allowed in StylesAndFormulas; write: allowed in StylesAndFormulas (dsl: Paragraph.source_artwork)
     // [INVISIBLE in Translation] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
         link_destination_ids: Vec<i64>,
@@ -8780,6 +8802,7 @@ impl AddDebugInformationParagraph {
     // [READ-ONLY in AddDebugInformation] no set_render_order / render_order_mut — write: allowed in ParagraphFinder (dsl: Paragraph.render_order)
     // [READ-ONLY in AddDebugInformation] no set_ocr_state / ocr_state_mut — write: allowed in ParagraphFinder (dsl: Paragraph.ocr_state)
     // [READ-ONLY in AddDebugInformation] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
+    // [INVISIBLE in AddDebugInformation] no source_artwork / set_source_artwork / source_artwork_mut — read: allowed in StylesAndFormulas; write: allowed in StylesAndFormulas (dsl: Paragraph.source_artwork)
     // [READ-ONLY in AddDebugInformation] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [INVISIBLE in AddDebugInformation] no typesetting_outcome / set_typesetting_outcome / typesetting_outcome_mut — read: allowed in Typesetting, Writer; write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(
@@ -8922,6 +8945,7 @@ impl TypesettingParagraph {
     // [READ-ONLY in Typesetting] no set_render_order / render_order_mut — write: allowed in ParagraphFinder (dsl: Paragraph.render_order)
     // [READ-ONLY in Typesetting] no set_ocr_state / ocr_state_mut — write: allowed in ParagraphFinder (dsl: Paragraph.ocr_state)
     // [READ-ONLY in Typesetting] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
+    // [INVISIBLE in Typesetting] no source_artwork / set_source_artwork / source_artwork_mut — read: allowed in StylesAndFormulas; write: allowed in StylesAndFormulas (dsl: Paragraph.source_artwork)
     // [READ-ONLY in Typesetting] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     pub fn new(
         link_destination_ids: Vec<i64>,
@@ -9102,6 +9126,7 @@ impl WriterParagraph {
     // [READ-ONLY in Writer] no set_render_order / render_order_mut — write: allowed in ParagraphFinder (dsl: Paragraph.render_order)
     // [READ-ONLY in Writer] no set_ocr_state / ocr_state_mut — write: allowed in ParagraphFinder (dsl: Paragraph.ocr_state)
     // [READ-ONLY in Writer] no set_bg_rgb / bg_rgb_mut — write: allowed in ParagraphFinder (dsl: Paragraph.bg_rgb)
+    // [INVISIBLE in Writer] no source_artwork / set_source_artwork / source_artwork_mut — read: allowed in StylesAndFormulas; write: allowed in StylesAndFormulas (dsl: Paragraph.source_artwork)
     // [READ-ONLY in Writer] no set_translation_outcome / translation_outcome_mut — write: allowed in Translation (dsl: Paragraph.translation_outcome)
     // [READ-ONLY in Writer] no set_typesetting_outcome / typesetting_outcome_mut — write: allowed in Typesetting (dsl: Paragraph.typesetting_outcome)
     pub fn new(

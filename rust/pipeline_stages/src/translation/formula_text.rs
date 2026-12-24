@@ -784,6 +784,9 @@ pub(super) fn read_display_lines(
     Some(lines)
 }
 pub fn inline_value(formula: &Formula, source: &str) -> String {
+    if formula.characters.is_empty() && (!formula.forms.is_empty() || !formula.curves.is_empty()) {
+        return "formula image".into();
+    }
     if formula.protection_reasons.iter().any(|reason| matches!(reason,
         FormulaProtectionReason::SpacedDecimal | FormulaProtectionReason::LinkedCitation
             | FormulaProtectionReason::ListMarker)) {

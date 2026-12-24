@@ -1,6 +1,26 @@
 name: Build wheel matrix
 
 on:
+  workflow_dispatch:
+    inputs:
+      platform_group:
+        description: all, linux, desktop, or windows (Windows only)
+        required: false
+        type: string
+        default: all
+      package_version:
+        description: Optional version override for a dev distribution
+        required: false
+        type: string
+        default: ""
+      linux_x86_64_runner:
+        required: false
+        type: string
+        default: ubuntu-24.04
+      linux_arm64_runner:
+        required: false
+        type: string
+        default: ubuntu-24.04-arm
   workflow_call:
     inputs:
       platform_group:

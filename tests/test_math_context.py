@@ -103,6 +103,127 @@ def test_linked_duplicate_label_keeps_both_displays_local():
     assert 'Q=kR(7)' in ''.join(output[1].split())
 
 
+def test_clipped_copy_and_stencil_formulas_follow_their_pdf_layout(tmp_path):
+    source = tmp_path / 'stencils.pdf'
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=340, height=180)
+        mask = pdf.get_new_xref()
+        pdf.update_object(mask, '<< /Type /XObject /Subtype /Image /Width 8 /Height 8 '
+                                '/BitsPerComponent 1 /ImageMask true >>')
+        pdf.update_stream(mask, b'\x0f' * 8)
+        resources = int(pdf.xref_get_key(page.xref, 'Resources')[1].split()[0])
+        pdf.xref_set_key(resources, 'XObject', f'<< /TestMask {mask} 0 R >>')
+
+        def draw_mask(x, y):
+            page.insert_text((x, y), 'x')
+            pdf.update_stream(page.get_contents()[-1],
+                              f'q 9 0 0 7 {x} {180 - y} cm /TestMask Do Q'.encode())
+
+        page.insert_text((25, 40), 'Compare', fontsize=10)
+        draw_mask(70, 40)
+        page.draw_line((70, 32), (91, 32), width=0.4)
+        draw_mask(82, 40)
+        page.insert_text((96, 40), 'with the measured power.', fontsize=10)
+        page.insert_text((115, 40), 'HIDDEN_EQUATION', fontsize=10)
+        hidden = page.get_contents()[-1]
+        pdf.update_stream(hidden, b'q 0 0 20 20 re W n\n' + pdf.xref_stream(hidden) + b'\nQ')
+        draw_mask(135, 90)
+        page.insert_text((280, 90), '(8)', fontsize=10)
+        pdf.save(source)
+
+    def reply(row, _):
+        marker = re.search(r'\{\d+:formula image\}', row['input'])[0]
+        return '比较测得的功率与' + marker.replace('formula image', 'rewritten') + '。'
+
+    translator = PassageTranslator(reply)
+    result = translate(TranslationConfig(
+        translator, source, 'en', 'zh-CN', EquationLayout(), no_dual=True,
+        output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+    ))
+    rows = [row['input'] for request in translator.requests for row in request]
+    assert len(rows) == 1
+    assert rows[0].count('formula image') == 1
+    assert 'HIDDEN_EQUATION' not in rows[0] and '(8)' not in rows[0]
+    assert result.quality['unresolved'] == 0
+    with pymupdf.open(result.mono_pdf_path) as pdf:
+        page = pdf[0]
+        text = page.get_text()
+        assert '比较测得的功率与' in text and '(8)' in text
+        assert 'HIDDEN_EQUATION' not in text and 'rewritten' not in text
+        inline, second, display = sorted(
+            (pymupdf.Rect(i['bbox']) for i in page.get_image_info()), key=lambda r: (r.y0, r.x0),
+        )
+        assert inline.x0 > 70
+        assert second.x0 - inline.x0 == pytest.approx(12, abs=0.01)
+        assert any(line['rect'].x0 == pytest.approx(inline.x0, abs=0.01) for line in page.get_drawings())
+        assert display == pymupdf.Rect(135, 83, 144, 90)
+
+
+@pytest.mark.parametrize('artwork', ['stencil', 'vector'])
+def test_ambiguous_inline_artwork_preserves_only_its_paragraph(tmp_path, caplog, artwork):
+    class BodyLayout:
+        def handle_document(self, pages, pdf, config, save_debug_image):
+            for page in pages:
+                yield page, YoloResult({0: 'plain text'}, boxes=[
+                    YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=0)
+                    for area in ([20., 25., 300., 45.], [20., 75., 300., 100.])
+                ])
+
+    source = tmp_path / 'unbound-artwork.pdf'
+    left, right = 'Compare the', 'with a reference signal.'
+    control = 'The sample is stable.'
+    mask_x = 25 + pymupdf.get_text_length(left, fontsize=10) + 4
+    vector = pymupdf.Rect(mask_x + 2.5, 34, mask_x + 6.5, 38)
+    picture = pymupdf.Rect(302, 115, 322, 135)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=340, height=180)
+        page.insert_text((25, 40), left, fontsize=10)
+        page.insert_text((mask_x + 13, 40), right, fontsize=10)
+        page.insert_text((25, 90), control, fontsize=10)
+        # The paint order cannot tie this artwork to either side of the gap.
+        if artwork == 'stencil':
+            mask = pdf.get_new_xref()
+            pdf.update_object(mask, '<< /Type /XObject /Subtype /Image /Width 8 /Height 8 '
+                                    '/BitsPerComponent 1 /ImageMask true >>')
+            pdf.update_stream(mask, b'\x0f' * 8)
+            resources = int(pdf.xref_get_key(page.xref, 'Resources')[1].split()[0])
+            pdf.xref_set_key(resources, 'XObject', f'<< /TestMask {mask} 0 R >>')
+            page.insert_text((mask_x, 40), 'x')
+            pdf.update_stream(page.get_contents()[-1],
+                              f'q 9 0 0 7 {mask_x} 140 cm /TestMask Do Q'.encode())
+        else:
+            page.draw_rect(vector, color=None, fill=(0, 0, 0))
+        pixmap = pymupdf.Pixmap(pymupdf.csRGB, 1, 1, b'\x20\x90\x50', False)
+        page.insert_image(picture, pixmap=pixmap)
+        pdf.save(source)
+
+    translator = PassageTranslator(lambda row, attempt: '样品保持稳定。')
+    result = translate(TranslationConfig(
+        translator, source, 'en', 'zh-CN', BodyLayout(), no_dual=True,
+        output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+    ))
+    assert [row['input'] for request in translator.requests for row in request] == [control]
+    assert result.quality['translated'] == 1 and result.quality['unresolved'] == 1
+    assert result.quality['pages'] == [1]
+    assert 'ambiguous_inline_artwork' in caplog.text
+    with pymupdf.open(source) as original, pymupdf.open(result.mono_pdf_path) as output:
+        assert '样品保持稳定。' in output[0].get_text()
+        for words in (left, right):
+            assert tuple(output[0].search_for(words)[0]) == pytest.approx(
+                tuple(original[0].search_for(words)[0]), abs=0.1,
+            )
+        actual = sorted(image['bbox'] for image in output[0].get_image_info())
+        expected = sorted(image['bbox'] for image in original[0].get_image_info())
+        assert len(actual) == len(expected) == (2 if artwork == 'stencil' else 1)
+        for image, source_image in zip(actual, expected, strict=True):
+            assert image == pytest.approx(source_image, abs=0.01)
+        if artwork == 'vector':
+            assert any(tuple(drawing['rect']) == pytest.approx(tuple(vector), abs=0.01)
+                       for drawing in output[0].get_drawings())
+
+
 def test_terms_and_body_share_inline_values_but_never_send_display_prose():
     from test_translation_layout import BodyQualityTest, LocalTranslator
 

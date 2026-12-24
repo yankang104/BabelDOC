@@ -902,9 +902,17 @@ pub(crate) fn collect(
                     || text.trim().eq_ignore_ascii_case("references")
                     || text.trim().eq_ignore_ascii_case("bibliography")
                 );
-                let protected_source = math_index.is_display_part(absolute_page, paragraph_index)
+                let preserved = if paragraph.source_artwork().is_some() {
+                    Some(PassthroughReason::AmbiguousInlineArtwork)
+                } else if math_index.is_display_part(absolute_page, paragraph_index)
                     || (!translatable_reference
-                        && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text)));
+                        && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text)))
+                {
+                    Some(PassthroughReason::ProtectedSource)
+                } else {
+                    None
+                };
+                let protected_source = preserved.is_some();
                 let mut input = if protected_source {
                     None
                 } else if vertical {
@@ -982,7 +990,7 @@ pub(crate) fn collect(
                     input,
                     missing_font_style: deferred_missing_font_style,
                     ineligible_reason,
-                    preserved: protected_source.then_some(PassthroughReason::ProtectedSource),
+                    preserved,
                     reference: None,
                 });
             } else {
@@ -1024,8 +1032,8 @@ pub(crate) fn collect(
         .collect::<HashSet<_>>();
     for job in &mut jobs {
         let source = &document.pages()[job.page].paragraphs()[job.paragraph];
-        if preserve_symbol_paragraph(source)
-            || (job.eligible && protected.contains(&normalize_source(&job.text)))
+        if job.preserved.is_none() && (preserve_symbol_paragraph(source)
+            || (job.eligible && protected.contains(&normalize_source(&job.text))))
         {
             job.preserved = Some(PassthroughReason::ProtectedSource);
             job.eligible = false;

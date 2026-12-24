@@ -683,6 +683,28 @@ pub fn is_text_layout(layout: Option<&Layout>) -> bool {
     layout.is_some_and(|layout| TEXT.contains(&layout.name.as_str()) || reference_entry_label(Some(&layout.name)).is_some())
 }
 
+pub fn is_stencil_image(payload: &babeldoc_ir::FormPayload) -> bool {
+    use babeldoc_ir::{FormPayload, InlineImageValue};
+    match payload {
+        FormPayload::StencilRef { .. } => true,
+        FormPayload::XobjRef { .. } => false,
+        FormPayload::InlineImage { params, .. } => params.iter().any(|(key, value)| {
+            matches!(key.as_str(), "IM" | "ImageMask")
+                && matches!(value, InlineImageValue::Keyword(keyword) if keyword == "true")
+        }),
+    }
+}
+
+pub fn is_image(payload: &babeldoc_ir::FormPayload) -> bool {
+    use babeldoc_ir::FormPayload;
+    matches!(payload, FormPayload::StencilRef { .. } | FormPayload::InlineImage { .. }
+        | FormPayload::XobjRef { target_xobj_id: None, .. })
+}
+
+pub fn is_fixed_artwork_layout(label: &str) -> bool {
+    matches!(label, "isolate_formula" | "formula_caption" | "figure" | "image" | "table")
+}
+
 pub fn is_character_in_formula_layout(
     character: &impl CharacterLike,
     index: &LayoutIndex,

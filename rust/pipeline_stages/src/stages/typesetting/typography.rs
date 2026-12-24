@@ -10,6 +10,13 @@ pub(super) enum Alignment {
     Left,
     Center,
     Right,
+    Justify,
+}
+
+impl Alignment {
+    pub(super) fn starts_at_left(self) -> bool {
+        matches!(self, Self::Left | Self::Justify)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -306,6 +313,8 @@ pub(super) fn page_plans(
             preferred_scale,
             alignment: if label == "journal_masthead_title" {
                 Alignment::Center
+            } else if !vertical && role == Some(Role::Body) && body_label(label) && !is_list_item(Some(label)) {
+                Alignment::Justify
             } else {
                 Alignment::Left
             },
