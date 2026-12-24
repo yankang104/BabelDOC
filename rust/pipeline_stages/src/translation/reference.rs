@@ -46,33 +46,46 @@ pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|\d+[.)])\s*").unwrap());
     static AUTHOR_FIRST: LazyLock<Regex> = LazyLock::new(|| {
-        let surname = r"\p{L}[\p{L}’'–-]*(?:[- ]\p{L}[\p{L}’'–-]*){0,4}";
+        let surname = r"\p{L}[\p{L}’'–-]*(?:[- ]+\p{L}[\p{L}’'–-]*){0,4}";
         let initials = r"(?:\p{Lu}\.\s*){1,5}";
-        let author = format!(r"{surname},\s*{initials}");
+        let author = format!(r"{surname}\s*,\s*{initials}");
         Regex::new(&format!(
             r"^\s*(?:{author})(?:(?:,\s*|\s*(?:&|and)\s*){author})*(?:\s*et\s+al\.)?"
         ))
         .unwrap()
     });
     static QUOTED_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[,.]\s*[“"]"#).unwrap());
+    static INITIALS_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+        let initials = r"(?:\p{Lu}\.(?:-\p{Lu}\.)?\s*){1,5}";
+        let surname = r"(?:\p{Ll}+\s+){0,3}\p{Lu}[\p{L}\p{M}’'–-]+";
+        let author = format!(r"{initials}{surname}");
+        Regex::new(&format!(
+            r"^\s*{author}(?:(?:,\s*(?:and\s+)?|\s+(?:and|&)\s+){author})*(?:\s+et\s+al)?\."
+        )).unwrap()
+    });
     static METADATA: LazyLock<Regex> = LazyLock::new(|| {
         let unit = super::ordinary::measurement_unit_pattern();
         let quantity = format!(r"\b\d+(?:[.,]\d+)?(?:\s*[-–—±]\s*\d+(?:[.,]\d+)?)?\s*-?{unit}");
         let link = r"(?i:(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{4,9}/[^\s<>]+))";
         let label = r"(?i:\b(?:art\.?\s+no|vol|no|pp?|article)(?:\.\s*|\s+))";
-        let date = r"(?i:\b(?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)\.\s*\d{4}[a-z]?\b)";
+        let month = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+        let day = r"(?:0?[1-9]|[12][0-9]|3[01])";
+        let days = format!(r"{day}(?:\s*[–—-]\s*{day})?");
+        let date = format!(r"(?i:\b(?:{days}\s+{month}\.?\s+|{month}\.?\s+{days},?\s+|{month}(?:\.\s*|\s+))\d{{4}}[a-z]?\b)");
         let code = r"(?:[A-Z]\d+[-–—][A-Z]|[A-Za-z]\d{4,}|\d{4,}[A-Za-z])";
         let field = format!(
             r"(?:{label}(?:{code}|[A-Za-z]?\d+[A-Za-z]?)|\b{code})(?:\s*[–—-]\s*(?:{code}|\d+))*\b"
         );
         Regex::new(&format!(
-            r"{link}|{quantity}|{date}|{field}|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
+            r"{link}|{quantity}|{date}|{field}|(?:\.\d+)+\b|\b\d+(?:\s*[.,–—-]\s*\d+)*\b",
         ))
         .unwrap()
     });
     let start = NUMBER.find(text).map_or(0, |m| m.end());
     let after_number = &text[start..];
-    let authors_end = if let Some(authors) = AUTHOR_FIRST.find(after_number) {
+    let authors_end = if let Some(authors) = AUTHOR_FIRST.find(after_number)
+        .or_else(|| INITIALS_FIRST.find(after_number))
+    {
         start + authors.as_str().trim_end().len()
     } else if let Some(title) = QUOTED_TITLE.find(after_number) {
         start + title.start()

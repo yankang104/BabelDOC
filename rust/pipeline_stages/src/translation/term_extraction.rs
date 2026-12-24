@@ -1,6 +1,10 @@
-use babeldoc_ir::{StylesAndFormulasIrDocument, StylesAndFormulasParagraphContent};
+use babeldoc_ir::StylesAndFormulasIrDocument;
 use super::{author_names, llm_only, paragraph_helpers::{preserve_source_text, preserve_symbol_paragraph}};
-use crate::shared::layout_helper::{UnicodePart, get_char_unicode_string};
+use super::{
+    math_context::MathIndex,
+    ordinary::{InputPlaceholder, InputTextPart, ParagraphPart, TranslateInput, character_fragments, compose_input_text, paragraph_parts},
+    passage::{append_source, submitted_selected_text},
+};
 use crate::translation::{
     glossary::Glossary,
     python_semantics::{
@@ -19,6 +23,7 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 3. Use minimal noun phrases (≤5 words unless a named entity). No generic academic nouns (e.g., model, case, property) unless part of a standard term.
 4. No mathematical items: variables (X1, a, ε), symbols (=, +, →, ⊥⊥, ∈), subscripts/superscripts, formula fragments, mappings (T: H1→H2), etc. Keep only natural-language concepts.
 5. Extract each term once. Keep order of first appearance.
+6. Ignore protected markers such as {{1:original value}} and <eq/>. Never return them as terms.
 
 ### Translation Rules
 1. Use exact reference glossary translations when available.
@@ -396,31 +401,59 @@ pub fn frequency_json(raw_terms: &[(String, String)]) -> String {
 }
 
 /// Strictly read-only TermExtraction input extraction from `&StylesAndFormulasIrDocument` (`J1`).
-pub fn extract_document_facts(doc: &StylesAndFormulasIrDocument) -> Vec<Vec<TermParagraphFacts>> {
+pub fn extract_document_facts(
+    doc: &StylesAndFormulasIrDocument,
+    math: &MathIndex,
+    page_offset: usize,
+    selected_page: impl Fn(usize) -> bool,
+) -> Vec<Vec<TermParagraphFacts>> {
     let mut pages = llm_only::extract_paragraph_facts(doc);
     for (facts, page) in pages.iter_mut().zip(doc.pages()) {
-        for (f, p) in facts.iter_mut().zip(page.paragraphs()) {
-            if f.invisible_metadata || llm_only::preserve_source_layout(f.layout_label.as_deref())
-                || f.unicode.as_deref().is_none_or(preserve_source_text)
-                || preserve_symbol_paragraph(p) {
-                f.unicode = None;
+        let number = page_offset
+            + page.page_number().0 as usize;
+        let selection_page_number = number + 1;
+        let unselected_page_before =
+            selection_page_number > 1 && !selected_page(selection_page_number - 1);
+        let unselected_page_after = !selected_page(selection_page_number + 1);
+        llm_only::mark_selection_edges(facts, unselected_page_before, unselected_page_after);
+        for (index, (row, paragraph)) in facts.iter_mut().zip(page.paragraphs()).enumerate() {
+            if row.invisible_metadata || llm_only::preserve_source_layout(row.layout_label.as_deref())
+                || row.unicode.as_deref().is_none_or(preserve_source_text)
+                || preserve_symbol_paragraph(paragraph) || math.is_display_part(number, index) {
+                row.unicode = None;
                 continue;
             }
-            // Leave a gap where each protected run was, so nearby words cannot fuse.
-            let mut parts = Vec::new();
-            for part in p.content() {
+            row.source_page = Some(number);
+            (row.display_above, row.display_below) = math.adjacent_displays(number, index);
+            let (parts, _) = paragraph_parts(paragraph, page.formulas(), number);
+            let mut fragments = Vec::new();
+            let mut placeholders = Vec::new();
+            for part in parts {
                 match part {
-                    StylesAndFormulasParagraphContent::StyledSourceText { value } if !*value.literal_reference() =>
-                        parts.extend(value.characters().iter().map(UnicodePart::Character)),
-                    _ => parts.push(UnicodePart::Text(" ")),
+                    ParagraphPart::Space => fragments.push(InputTextPart::Text(" ".into())),
+                    ParagraphPart::Prose(_, prose) => fragments.extend(character_fragments(prose.characters())),
+                    ParagraphPart::Protected(marker) => {
+                        fragments.push(InputTextPart::Text(marker.token.clone()));
+                        placeholders.push(InputPlaceholder::Formula(marker));
+                    }
                 }
             }
-            if parts.iter().any(|v| matches!(v, UnicodePart::Text(_))) {
-                f.unicode = get_char_unicode_string(&parts).ok().filter(|s| s.chars().any(char::is_alphabetic));
+            let mut input = TranslateInput {
+                text: compose_input_text(&fragments),
+                placeholders,
+                original_tokens: Vec::new(),
+            };
+            if row.display_below.is_some() {
+                input.append_display();
             }
+            row.unicode = submitted_selected_text(
+                &input,
+                row.unselected_page_before,
+                row.unselected_page_after,
+            );
         }
     }
-    if let Some(first) = pages.first_mut().filter(|_| doc.pages()[0].page_number().0 == 0) {
+    if let Some(first) = pages.first_mut().filter(|_| page_offset == 0 && doc.pages()[0].page_number().0 == 0) {
         let page = &doc.pages()[0];
         for (facts, p) in first.iter_mut().zip(page.paragraphs()) {
             (facts.font_size, facts.has_superscript) = llm_only::byline_typography(p.content(), page.styles());
@@ -429,10 +462,19 @@ pub fn extract_document_facts(doc: &StylesAndFormulasIrDocument) -> Vec<Vec<Term
         for (facts, p) in context.iter_mut().zip(page.paragraphs()) {
             facts.unicode = p.unicode().clone();
         }
-        if let Some(byline) = author_names::detect(&context, |_| None)
-            .or_else(|| author_names::detect(first, |_| None)) {
+        if let Some(byline) = author_names::reading_byline(&context, |_| None) {
             for (index, _) in byline.rows { first[index].unicode = None; }
         }
+    }
+    let (passages, _) = llm_only::body_passages(&pages, |_, _| false);
+    for chain in passages {
+        let mut sentence = String::new();
+        for part in &chain {
+            let fragment = pages[part.page][part.index].unicode.take().unwrap();
+            append_source(&mut sentence, &fragment);
+        }
+        let first = chain[0];
+        pages[first.page][first.index].unicode = Some(sentence);
     }
     pages
 }

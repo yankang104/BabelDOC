@@ -3,10 +3,11 @@ use super::{
     PendingBatch, TermCheck, Tracker, TranslationPath,
     measure::PassageMeasure,
     ordinary,
-    ordinary_stage::{self, OutputError, OutputFailure, TranslateInput},
+    ordinary_stage::{self, InputPlaceholder, OutputError, OutputFailure, TranslateInput},
     stage,
 };
-use babeldoc_ir::{PassthroughReason, StylesAndFormulasIrDocument};
+use babeldoc_ir::{FormulaId, PassthroughReason, RenderScope, StylesAndFormulasCharacter,
+    StylesAndFormulasIrDocument, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent};
 use babeldoc_pipeline_stages::{
     font_mapper::FontMapper,
     translation::{
@@ -14,7 +15,8 @@ use babeldoc_pipeline_stages::{
         pagination::PaginationError,
         passage::{
             AcceptedItem, MARKER_BUDGET, PassageItem, Reassembly, SourceRange, TextScope,
-            foreign_marker, passage_text_issue, plan_passage, reassemble_fragment,
+            foreign_marker, passage_text_issue, plan_passage_at_selection_edges,
+            reassemble_fragment,
         },
     },
 };
@@ -25,6 +27,7 @@ use std::{
 };
 
 pub(super) struct PassageBatch {
+    portable: HashMap<(usize, usize, usize), FormulaId>,
     items: Vec<PassageItem>,
     requests: Vec<MathRequest>,
     accepted: Vec<Option<AcceptedItem>>,
@@ -32,8 +35,65 @@ pub(super) struct PassageBatch {
     pending: Vec<usize>,
     original_prompt: Option<String>,
     remaining_singles: VecDeque<usize>,
-    hints: bool,
     joined: bool,
+}
+
+fn relocate_marker(input: &mut TranslateInput, marker: InputPlaceholder, incoming: bool) {
+    if incoming {
+        input.text.push_str(marker.opening());
+        input.placeholders.push(marker);
+    } else {
+        input.text = input.text.replacen(marker.opening(), "", 1);
+        input.placeholders.retain(|existing| existing.marker_id() != marker.marker_id());
+    }
+}
+
+fn transfer_formula(
+    document: &mut StylesAndFormulasIrDocument,
+    from: &ordinary::Job,
+    to: &ordinary::Job,
+    marker: &InputPlaceholder,
+) -> Option<FormulaId> {
+    let InputPlaceholder::Formula(marker) = marker else { return None };
+    if marker.is_list_marker { return None; }
+    let source = &document.pages()[from.page];
+    let target = &document.pages()[to.page];
+    let paragraph = &source.paragraphs()[from.paragraph];
+    let [StylesAndFormulasParagraphContent::Formula { id }] =
+        &paragraph.content()[marker.composition_range.clone()] else { return None };
+    let formula = source.formulas().get(*id);
+    if paragraph.scope() != &RenderScope::PageMainStream
+        || target.paragraphs()[to.paragraph].scope() != &RenderScope::PageMainStream
+        || formula.characters.iter().any(|character| character.link_anchor_id().is_some())
+        || !formula.curves.is_empty() || !formula.forms.is_empty() || formula.continues_previous
+    {
+        return None;
+    }
+    if from.page == to.page { return Some(*id); }
+    let mut styles = Vec::new();
+    for character in &formula.characters {
+        let mut style = source.styles().get(*character.style()).clone();
+        let key = style.font_key.as_deref()?;
+        let fonts = document.fonts();
+        let xref = source.fonts().iter().map(|id| fonts.get(*id))
+            .find(|font| font.source_key == key)?.xref_id?;
+        let target_font = target.fonts().iter().map(|id| fonts.get(*id))
+            .find(|font| font.xref_id == Some(xref))?;
+        style.font_key = Some(target_font.source_key.clone());
+        styles.push(style);
+    }
+    let mut formula = formula.clone();
+    let target = &mut document.pages_mut()[to.page];
+    for (character, style) in formula.characters.iter_mut().zip(styles) {
+        *character = StylesAndFormulasCharacter::new(
+            *character.link_anchor_id(), *character.horizontal_aspect(),
+            target.styles_mut().push(style), *character.bounding_box(),
+            character.render_order().clone(), *character.advance(), *character.vertical(),
+            *character.scale(), *character.is_debug_overlay(), *character.formula_layout_id(),
+            character.payload().clone(),
+        );
+    }
+    Some(target.formulas_mut().push(formula))
 }
 
 pub(super) struct PassageContext<'work> {
@@ -174,11 +234,59 @@ impl PassageContext<'_> {
 }
 
 impl PassageBatch {
+    fn relocated_paragraph(
+        &self,
+        context: &PassageContext<'_>,
+        fragment: usize,
+    ) -> Option<(StylesAndFormulasParagraph, TranslateInput)> {
+        let moves = self.moves().filter(|(id, _, _, _)| {
+            self.items[*id].sources.iter().any(|source| source.fragment == fragment)
+        }).collect::<Vec<_>>();
+        if moves.is_empty() { return None; }
+        let job = &context.jobs[fragment];
+        let mut paragraph = context.document.pages()[job.page].paragraphs()[job.paragraph].clone();
+        let mut input = context.input(fragment).clone();
+        let mut removed = Vec::new();
+        for (id, index, _, target) in moves {
+            let item = &self.items[id];
+            let incoming = item.sources[target].fragment == fragment;
+            let mut marker = item.input.placeholders[index].clone();
+            let InputPlaceholder::Formula(formula) = &mut marker else { unreachable!() };
+            if incoming {
+                let position = paragraph.content().len();
+                formula.composition_range = position..position + 1;
+                paragraph.content_mut().push(StylesAndFormulasParagraphContent::Formula {
+                    id: self.portable[&(id, index, target)],
+                });
+            } else {
+                removed.push(formula.composition_range.start);
+            }
+            relocate_marker(&mut input, marker, incoming);
+        }
+        removed.sort_unstable();
+        for position in removed.into_iter().rev() {
+            paragraph.content_mut().remove(position);
+            for marker in &mut input.placeholders {
+                match marker {
+                    InputPlaceholder::Formula(formula) if formula.composition_range.start > position => {
+                        formula.composition_range.start -= 1;
+                        formula.composition_range.end -= 1;
+                    }
+                    InputPlaceholder::Rich(style) if style.composition_index > position => {
+                        style.composition_index -= 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some((paragraph, input))
+    }
+
     pub(super) fn plan(
         jobs: &[ordinary::Job],
+        selection_edges: &[(bool, bool)],
         joined: bool,
         min_length: usize,
-        hints: bool,
     ) -> Option<Self> {
         let over_budget = |job: &ordinary::Job| {
             stage::is_body(job.layout_label.as_deref())
@@ -195,9 +303,15 @@ impl PassageBatch {
                 .iter()
                 .map(|job| job.input.as_ref().unwrap())
                 .collect::<Vec<_>>();
-            plan_passage(&inputs)
+            plan_passage_at_selection_edges(
+                &inputs,
+                selection_edges[0].0,
+                selection_edges.last().unwrap().1,
+            )
         } else {
-            if !jobs.iter().any(over_budget) {
+            if !jobs.iter().enumerate().any(|(index, job)| {
+                over_budget(job) || selection_edges[index] != (false, false)
+            }) {
                 return None;
             }
             let mut planned = Vec::new();
@@ -207,9 +321,11 @@ impl PassageBatch {
                 if input.text.chars().count() < min_length {
                     continue;
                 }
-                if over_budget(job) {
-                    let mut groups = plan_passage(&[input]);
-                    split |= groups.len() > 1;
+                let (before, after) = selection_edges[fragment];
+                if over_budget(job) || before || after {
+                    let mut groups =
+                        plan_passage_at_selection_edges(&[input], before, after);
+                    split |= groups.len() > 1 || groups.iter().any(|group| !group.submitted);
                     for group in &mut groups {
                         group.sources[0].fragment = fragment;
                     }
@@ -222,6 +338,7 @@ impl PassageBatch {
                             range: 0..input.text.len(),
                             markers: 0..input.placeholders.len(),
                         }],
+                        submitted: true,
                     });
                 }
             }
@@ -235,16 +352,52 @@ impl PassageBatch {
             (job.input.as_ref().unwrap(), job.math_context.as_ref())
         })).collect();
         Some(Self {
+            portable: HashMap::new(),
             whole_jobs: HashMap::new(),
             accepted: (0..items.len()).map(|_| None).collect(),
-            pending: (0..items.len()).collect(),
+            pending: items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| item.submitted.then_some(index))
+                .collect(),
             items,
             requests,
             original_prompt: None,
             remaining_singles: VecDeque::new(),
-            hints,
             joined,
         })
+    }
+
+    pub(super) fn prepare_formulas(&mut self, document: &mut StylesAndFormulasIrDocument, jobs: &[ordinary::Job]) {
+        for (id, item) in self.items.iter().enumerate() {
+            if !item.submitted || item.sources.len() != 2 { continue; }
+            for (index, marker) in item.input.placeholders.iter().enumerate() {
+                let owner = item.owner(index);
+                let target = 1 - owner;
+                let from = &jobs[item.sources[owner].fragment];
+                let to = &jobs[item.sources[target].fragment];
+                if let Some(formula) = transfer_formula(document, from, to, marker) {
+                    self.portable.insert((id, index, target), formula);
+                }
+            }
+        }
+    }
+
+    fn moves(&self) -> impl Iterator<Item = (usize, usize, usize, usize)> + '_ {
+        self.accepted.iter().enumerate().filter_map(|(id, reply)| {
+            let reply = reply.as_ref()?;
+            (reply.pieces.len() == 2).then_some((id, reply))
+        }).flat_map(move |(id, reply)| {
+            reply.markers.iter().filter_map(move |(range, index)| {
+                let owner = self.items[id].owner(*index);
+                let target = usize::from(!reply.pieces[0].contains(&range.start));
+                (owner != target).then_some((id, *index, owner, target))
+            })
+        })
+    }
+
+    pub(super) fn moved_formulas(&self) -> bool {
+        self.moves().next().is_some()
     }
 
     pub(super) fn rows(&self, jobs: &[ordinary::Job]) -> Vec<stage::RequestRow> {
@@ -266,13 +419,9 @@ impl PassageBatch {
                 } else {
                     Some("cross_column_sentence".into())
                 };
-                let hint = self
-                    .hints
-                    .then(|| ordinary::formula_hint(&item.input))
-                    .flatten();
                 let request = &self.requests[index];
                 stage::RequestRow {
-                    input: request.text.clone(), layout_label: label, hint, math_context: request.context.clone(),
+                    input: request.text.clone(), layout_label: label, math_context: request.context.clone(),
                 }
             })
             .collect()
@@ -410,11 +559,16 @@ impl PassageBatch {
     ) -> String {
         self.pending = failures.iter().map(|(id, _)| *id).collect();
         let mut correction = String::from(
-            "\nTranslate only the supplied items. Keep tags in order. Copy each placeholder exactly once with its clause in the same item. Do not output page or column separators.",
+            "\nTranslate only the supplied items. Keep each style tag paired around its text. Copy each placeholder exactly once with its clause in the same item. Do not output page or column separators.",
         );
         for (index, (_, rejection)) in failures.iter().enumerate() {
             if let Some(instruction) = rejection.cause.repair_instruction() {
                 correction.push_str(&format!("\nFor id {index}: {instruction}"));
+            }
+            if let Some(marker) = rejection.marker_id
+                && matches!(rejection.cause, BatchFailure::Reply(OutputError::MissingFormula))
+            {
+                correction.push_str(&format!(" Restore the source marker with ID {marker}."));
             }
         }
         let rows = stage::batch_json(&self.rows(context.jobs));
@@ -493,14 +647,10 @@ impl PassageBatch {
         for (position, reply) in replies.iter().enumerate() {
             let id = self.pending[position];
             let item = &self.items[id];
-            let restored = reply.as_deref().map(|text| {
-                read_only.restore_reply(&item.input, text, self.requests[id].context.as_ref())
-            }).transpose();
-            let output = match &restored {
-                Ok(Some(text)) => Ok(text.as_ref()),
-                Ok(None) if response.raw.is_none() => Err(BatchFailure::RequestRejected),
-                Ok(None) => Err(BatchFailure::Reply(OutputError::Unassigned)),
-                Err(issue) => Err(BatchFailure::Reply(*issue)),
+            let output = match reply.as_deref() {
+                Some(text) => read_only.check(&item.input, text).map(|()| text).map_err(BatchFailure::Reply),
+                None if response.raw.is_none() => Err(BatchFailure::RequestRejected),
+                None => Err(BatchFailure::Reply(OutputError::Unassigned)),
             };
             let failure = if let [source] = item.sources.as_slice()
                 && source.covers_paragraph(context.input(source.fragment))
@@ -517,9 +667,6 @@ impl PassageBatch {
                 }
             };
             if let Some(failure) = failure {
-                if !self.repaired() && let Some(text) = reply {
-                    self.requests[id].shorten_copy_errors(&self.items[id].input, text);
-                }
                 failures.push((id, failure));
             }
         }
@@ -558,6 +705,7 @@ impl PassageBatch {
         for (id, rejection) in failures {
             let item = &self.items[id];
             let retry = can_retry
+                && !matches!(rejection.cause, BatchFailure::Pagination(_))
                 && rejection.cause.allow_repair(
                     &context.jobs[rejection.fragment],
                     &item.input,
@@ -591,7 +739,9 @@ impl PassageBatch {
         let reply = self.accepted[id].as_ref().unwrap();
         let pieces =
             measure
-                .paginate(&self.items, &self.accepted, id)
+                .paginate(&self.items, &self.accepted, id, |index, target| {
+                    self.portable.contains_key(&(id, index, target))
+                })
                 .map_err(|issue| match issue {
                     PaginationError::NoLegalBreak => {
                         Rejection::new(item, BatchFailure::Pagination(issue))
@@ -603,8 +753,18 @@ impl PassageBatch {
                     ),
                 })?;
         for (owner, range) in pieces.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
             let fragment = item.sources[owner].fragment;
-            let input = item.source_input(owner, context.input(fragment));
+            let mut input = item.source_input(owner, context.input(fragment));
+            for (span, index) in &reply.markers {
+                let belongs = item.owner(*index) == owner;
+                let placed = range.contains(&span.start);
+                if belongs != placed {
+                    relocate_marker(&mut input, item.input.placeholders[*index].clone(), placed);
+                }
+            }
             let (text, markers) = ordinary_stage::checked_output(
                 &input,
                 &reply.text[range.clone()],
@@ -616,7 +776,9 @@ impl PassageBatch {
                     OutputFailure::Marker { issue, index } => {
                         return Rejection::at_marker(
                             item,
-                            item.sources[owner].markers.start + index,
+                            item.input.placeholders.iter().position(|marker| {
+                                marker.marker_id() == input.placeholders[index].marker_id()
+                            }).expect("passage marker"),
                             BatchFailure::Reply(issue),
                         );
                     }
@@ -646,6 +808,14 @@ impl PassageBatch {
             }
         }
         Ok(pieces)
+    }
+
+    pub(super) fn preserve_unsubmitted(
+        &mut self,
+        context: &PassageContext<'_>,
+        tracking: &mut stage::DocumentTracking,
+    ) -> PyResult<Vec<AppliedJob>> {
+        self.reassemble(context, tracking)
     }
 
     fn reassemble(
@@ -689,14 +859,23 @@ impl PassageBatch {
                 }
             };
             let slot = context.tracker(fragment).slot(tracking);
-            let mut result = AppliedJob::parse(
-                job,
-                context.input(fragment),
-                Ok(&assembled),
-                context.document,
-                slot,
-                None,
-            )?;
+            let mut result = if let Some((paragraph, input)) = self.relocated_paragraph(context, fragment) {
+                let (applied, failure) = super::apply_output(
+                    &paragraph, &input, Some(&assembled), TranslationPath::LlmOnly, slot,
+                )?;
+                AppliedJob {
+                    parts: vec![((job.page, job.paragraph), applied)],
+                    error: failure.map(|(issue, difference)| match difference {
+                        Some(difference) => BatchFailure::Measurement {
+                            page: job.page, paragraph: job.paragraph, fragment: fragment + 1, difference,
+                        },
+                        None => BatchFailure::Reply(issue),
+                    }),
+                    corrected: None,
+                }
+            } else {
+                AppliedJob::parse(job, context.input(fragment), Ok(&assembled), context.document, slot, None)?
+            };
             if let Some(error) = &result.error {
                 let page_number = context.page_offset
                     + u64::from(context.document.pages()[job.page].page_number().0)

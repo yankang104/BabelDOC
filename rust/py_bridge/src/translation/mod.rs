@@ -57,6 +57,19 @@ impl BodyResponse {
     }
 }
 
+#[pyfunction]
+fn split_interrupts_sentence(left: &str, right: &str) -> bool {
+    use babeldoc_pipeline_stages::translation::{math_context, paragraph_helpers};
+    paragraph_helpers::sentence_continues(left, right) || math_context::introduces_equation(left)
+        || math_context::explains_equation(right) && !left.ends_with(['.', '!', '?', '。', '！', '？'])
+}
+
+#[pyfunction]
+fn is_translation_boundary_prose(text: &str) -> bool {
+    use babeldoc_pipeline_stages::translation::paragraph_helpers;
+    !paragraph_helpers::caption_heading(text) && !paragraph_helpers::preserve_source_text(text)
+}
+
 #[pyfunction(signature = (lines, label_ends=None, continuations=None))]
 fn resolve_cross_references(
     lines: Vec<String>,
@@ -138,6 +151,8 @@ fn as_tuple(glossary: Glossary) -> (String, Vec<(String, String, Option<String>)
 }
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(split_interrupts_sentence, module)?)?;
+    module.add_function(wrap_pyfunction!(is_translation_boundary_prose, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_cross_references, module)?)?;
     module.add_function(wrap_pyfunction!(translation_count_tokens, module)?)?;
     module.add_function(wrap_pyfunction!(translation_glossary_entries, module)?)?;

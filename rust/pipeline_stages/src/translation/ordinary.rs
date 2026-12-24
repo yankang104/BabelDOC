@@ -8,6 +8,7 @@ use std::{borrow::Cow, num::NonZeroUsize};
 
 use babeldoc_ir::{
     AddDebugInformationIrDocument, AddDebugInformationParagraphContent, FormulaDisposition,
+    FormulaPool, FormulaProtectionReason, StylesAndFormulasCharacter, StylesAndFormulasParagraph,
     FormulaId, FormulaReport, ParagraphId, ParagraphOcrState, ParagraphOrigin,
     ParagraphTranslationOutcome, ParagraphTypesettingOutcome, PassthroughReason, RenderScope,
     SkipTranslationReason, StyleId, StylesAndFormulasIrDocument, StylesAndFormulasParagraphContent,
@@ -18,6 +19,7 @@ use babeldoc_ir::{
 
 use super::python_semantics::{PythonJsonValue, json_dumps};
 use super::token_count::count_tokens;
+use crate::shared::layout_helper::CharacterLike;
 
 pub const CONTENT_FILTER_HINT: &str =
     "翻译服务检测到内容可能包含不安全或敏感内容，请您避免翻译敏感内容，感谢您的配合。";
@@ -53,8 +55,13 @@ pub struct FormulaInput {
     pub token: String,
     pub pattern: String,
     pub source_chars: String,
-    pub hint_source: bool,
     pub is_list_marker: bool,
+}
+
+impl FormulaInput {
+    pub(super) fn inline_value(&self) -> Option<&str> {
+        self.token.split_once(':')?.1.strip_suffix('}')
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +128,6 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
     composition_index: usize,
     mut make: impl FnMut(i64) -> Result<(String, String), R::Error>,
     source_chars: String,
-    hint_source: bool,
     is_list_marker: bool,
 ) -> Result<FormulaInput, R::Error> {
     loop {
@@ -134,7 +140,6 @@ pub fn formula_placeholder<R: PlaceholderRegex>(
                 token,
                 pattern,
                 source_chars,
-                hint_source,
                 is_list_marker,
             });
         }
@@ -305,6 +310,208 @@ pub fn measurement_placeholder(
     Some(inline_placeholder(paragraph, id, composition_index, source_chars, value))
 }
 
+pub fn sf_char_text(character: &StylesAndFormulasCharacter) -> Cow<'_, str> {
+    character.char_unicode_cow().unwrap()
+}
+
+fn character_text(values: &[StylesAndFormulasCharacter]) -> String {
+    let parts = character_fragments(values);
+    compose_input_text(&parts)
+}
+
+pub fn raw_character_text(characters: &[StylesAndFormulasCharacter]) -> String {
+    characters.iter().map(sf_char_text).collect()
+}
+
+#[derive(Clone)]
+pub enum InputTextPart {
+    Character {
+        text: String,
+        coords: Option<(f64, f64, f64, f64)>,
+    },
+    Text(String),
+}
+
+pub fn character_fragments(characters: &[StylesAndFormulasCharacter]) -> Vec<InputTextPart> {
+    characters
+        .iter()
+        .map(|character| {
+            let bounds = character.bounding_box();
+            InputTextPart::Character {
+                text: sf_char_text(character).into_owned(),
+                coords: Some((bounds.x, bounds.y, bounds.x2, bounds.y2)),
+            }
+        })
+        .collect()
+}
+
+fn python_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+fn append_character_text(output: &mut String, text: &str) {
+    let normalized = crate::shared::layout_helper::normalize_unicode_nfkc(text);
+    for glyph in normalized.chars() {
+        if python_whitespace(glyph) {
+            if !output.ends_with(' ') {
+                output.push(' ');
+            }
+        } else {
+            output.push(glyph);
+        }
+    }
+}
+
+pub fn compose_input_text(parts: &[InputTextPart]) -> String {
+    let mut distances = parts
+        .windows(2)
+        .filter_map(|pair| match (&pair[0], &pair[1]) {
+            (
+                InputTextPart::Character {
+                    coords: Some((_, _, first_x2, _)),
+                    ..
+                },
+                InputTextPart::Character {
+                    coords: Some((second_x, _, _, _)),
+                    ..
+                },
+            ) => {
+                let distance = second_x - first_x2;
+                (distance > 1.0).then_some(distance)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    distances.sort_by(f64::total_cmp);
+    distances.dedup_by(|left, right| left == right);
+    let median = match distances.as_slice() {
+        [] => 1.0,
+        [only] => *only,
+        many => many[1],
+    };
+    let mut output = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        match part {
+            InputTextPart::Text(text) if text == " " && output.ends_with(' ') => continue,
+            InputTextPart::Text(text) => output.push_str(text),
+            InputTextPart::Character { text, coords } => {
+                append_character_text(&mut output, text);
+                if text == " " {
+                    continue;
+                }
+                if let (
+                    Some((x, y, x2, _)),
+                    Some(InputTextPart::Character {
+                        coords: Some((next_x, _, next_x2, next_y2)),
+                        text: next_text,
+                    }),
+                ) = (coords, parts.get(index + 1))
+                {
+                    let distance = next_x - x2;
+                    let char_width = (x2 - x).max(next_x2 - next_x);
+                    let newline = *next_y2 < *y || *next_x2 < *x - char_width * 10.0;
+                    if newline && output.strip_suffix(text).is_some_and(|left| {
+                        crate::shared::layout_helper::split_word_at_line_end(left, text, next_text)
+                    }) {
+                        output.pop();
+                    } else if (distance >= median || newline) && !output.ends_with(' ') {
+                        output.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    crate::translation::python_semantics::python_strip(&output).to_owned()
+}
+
+pub enum ParagraphPart<'source> {
+    Space,
+    Protected(FormulaInput),
+    Prose(usize, &'source babeldoc_ir::StylesAndFormulasStyledSourceText),
+}
+
+pub fn first_marker_id(paragraph: &StylesAndFormulasParagraph, absolute_page: usize) -> i64 {
+    (paragraph.id().0 as i64) * 1000 + (absolute_page as i64) * 1_000_000 + 1
+}
+
+pub fn paragraph_parts<'source>(
+    paragraph: &'source StylesAndFormulasParagraph,
+    formulas: &FormulaPool,
+    absolute_page: usize,
+) -> (Vec<ParagraphPart<'source>>, i64) {
+    use StylesAndFormulasParagraphContent::{Formula, StyledSourceText};
+    let content = paragraph.content();
+    let text = paragraph.unicode().as_deref().unwrap();
+    let mut next_id = first_marker_id(paragraph, absolute_page);
+    let glyphs = |index: usize| match &content[index] {
+        Formula { id } => formulas.get(*id).characters.as_slice(),
+        StyledSourceText { value } => value.characters().as_slice(),
+    };
+    let mut parts = Vec::with_capacity(content.len());
+    let mut next_index = 0;
+    for group in content.chunk_by(|_, current| matches!(current,
+        Formula { id } if formulas.get(*id).continues_previous)) {
+        let index = next_index;
+        next_index += group.len();
+        if index > 0
+            && let Some(previous) = glyphs(index - 1).last()
+            && let Some(current) = glyphs(index).first()
+            && current.bounding_box().x < previous.bounding_box().x
+            && current.bounding_box().y2 < previous.bounding_box().y
+            && !sf_char_text(previous).ends_with(['-', '‐', '‑'])
+            && !sf_char_text(current).starts_with([',', '.', ';', ')', ']'])
+        {
+            parts.push(ParagraphPart::Space);
+        }
+        let mut marker = match &group[0] {
+            StyledSourceText { value } if !*value.literal_reference() => {
+                parts.push(ParagraphPart::Prose(index, value));
+                continue;
+            }
+            StyledSourceText { value } => {
+                let literal = raw_character_text(value.characters());
+                if literal.trim().is_empty() {
+                    parts.push(ParagraphPart::Space);
+                    continue;
+                }
+                inline_placeholder(text, next_id, index, &literal, literal.trim())
+            }
+            Formula { id } => {
+                let first = formulas.get(*id);
+                let list_marker = first.protection_reasons.contains(&FormulaProtectionReason::ListMarker);
+                let mut source = String::new();
+                let mut values = Vec::with_capacity(group.len());
+                for part in group {
+                    let Formula { id } = part else { unreachable!() };
+                    let formula = formulas.get(*id);
+                    let original = if formula.protection_reasons.contains(&FormulaProtectionReason::SpacedDecimal) {
+                        raw_character_text(&formula.characters).replacen(". ", ".", 1)
+                    } else if list_marker || formula.expression.is_none() {
+                        raw_character_text(&formula.characters)
+                    } else {
+                        character_text(&formula.characters)
+                    };
+                    values.push(super::formula_text::inline_value(formula, &original));
+                    source.push_str(&original);
+                }
+                let mut marker = inline_placeholder(text, next_id, index, &source, &values.join(" "));
+                marker.is_list_marker = list_marker;
+                marker
+            }
+        };
+        marker.composition_range.end = next_index;
+        next_id = marker.id + 1;
+        if glyphs(index).first().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
+            parts.push(ParagraphPart::Space);
+        }
+        parts.push(ParagraphPart::Protected(marker));
+        if glyphs(next_index - 1).last().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
+            parts.push(ParagraphPart::Space);
+        }
+    }
+    (parts, next_id)
+}
+
 pub fn inline_placeholder(
     paragraph: &str,
     mut id: i64,
@@ -322,7 +529,6 @@ pub fn inline_placeholder(
         pattern: regex::escape(&token),
         token,
         source_chars: source_chars.to_owned(),
-        hint_source: false,
         is_list_marker: false,
     }
 }
@@ -382,6 +588,18 @@ impl std::fmt::Display for MeasurementDifference {
 }
 
 impl TranslateInput {
+    pub fn append_display(&mut self) {
+        self.text.push_str(" <eq/>");
+        self.placeholders.push(InputPlaceholder::Formula(FormulaInput {
+            id: self.placeholders.last().map_or(1, |marker| marker.marker_id() + 1),
+            composition_range: 0..0,
+            token: "<eq/>".into(),
+            pattern: "<eq/>".into(),
+            source_chars: String::new(),
+            is_list_marker: false,
+        }));
+    }
+
     pub fn has_measurements(&self) -> bool {
         measurements(self).next().is_some()
     }
@@ -442,6 +660,22 @@ impl TranslateInput {
     }
 }
 
+fn unity_comparisons(source: &str) -> usize {
+    static COMPARISON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:approximately|nearly|almost|close to|equal to|approach(?:es|ed|ing)?|less than|greater than)\s+unity\b").unwrap()
+    });
+    COMPARISON.find_iter(source).count()
+}
+
+fn is_unity_translation(before: &str, after: &str) -> bool {
+    let before = before.trim_end();
+    ["约为", "約為", "近似为", "近似為", "接近", "等于", "等於", "趋于", "趨於", "小于", "小於", "大于", "大於", "约", "約", "≈"]
+        .iter().any(|phrase| before.ends_with(phrase))
+        && !after.trim_start().starts_with(|symbol: char| {
+            symbol.is_ascii_alphanumeric() || "+−-±×*/^·%％‰°μµΩ".contains(symbol)
+        })
+}
+
 fn resolve_measurements(input: &TranslateInput, output: &str) -> Result<Option<std::ops::Range<usize>>, MeasurementDifference> {
     // parse_output binds each marker to its immutable source glyphs. Compare
     // only literal numbers outside those markers on both sides. Re-parsing
@@ -453,11 +687,15 @@ fn resolve_measurements(input: &TranslateInput, output: &str) -> Result<Option<s
         static VOLUME_PAGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(\p{Latin}{2,}\.)(\d+(?:\(\d+\))?[,，:]\s*\d+)").unwrap()
         });
+        static VENUE_YEAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(\p{Latin}{2,}),(\d{4})\b").unwrap()
+        });
         let prose = input.unmarked_text(&ABBREVIATION.replace_all(text, "$1 $2"));
         static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").expect("tag and citation pattern is valid")
         });
         let prose = TAGS.replace_all(&prose, " ");
+        let prose = VENUE_YEAR.replace_all(&prose, "$1, $2");
         VOLUME_PAGES.replace_all(&prose, "$1 $2").into_owned()
     };
     let source = literal_prose(&input.text);
@@ -473,12 +711,17 @@ fn resolve_measurements(input: &TranslateInput, output: &str) -> Result<Option<s
     let mut extra = Vec::new();
     // Match mandatory literals first, then allow one extra count per source word.
     let mut counts = Vec::new();
+    let mut remaining_unity = unity_comparisons(&source);
     for found in quantity_pattern().find_iter(&target) {
         let value = normalize_measurement(found.as_str());
         if target[found.end()..].trim_start().starts_with(['个', '個', '种', '種', '组', '組', '项', '項', '类', '類', '条', '條', '次', '对', '對']) {
             counts.push(value);
         } else if let Some(n) = expected.get_mut(&value).filter(|n| **n > 0) {
             *n -= 1;
+        } else if value == "1" && is_unity_translation(&target[..found.start()], &target[found.end()..])
+            && remaining_unity > 0
+        {
+            remaining_unity -= 1;
         } else {
             extra.push(value);
         }
@@ -518,6 +761,7 @@ pub enum OutputError {
     InvalidStyle,
     DuplicateMarker,
     DuplicateInlineValue,
+    DuplicateChineseParticle,
     CopiedMathContext,
     UnknownMarker,
     InvalidBreak,
@@ -536,6 +780,7 @@ impl OutputError {
             Self::InvalidStyle => "invalid_style",
             Self::DuplicateMarker => "duplicate_marker",
             Self::DuplicateInlineValue => "duplicate_inline_value",
+            Self::DuplicateChineseParticle => "duplicate_chinese_particle",
             Self::CopiedMathContext => "copied_math_context",
             Self::UnknownMarker => "unknown_marker",
             Self::InvalidBreak => "invalid_passage_break",
@@ -683,6 +928,30 @@ pub enum OutputFailure {
     Measurement(MeasurementDifference),
 }
 
+pub(super) fn normalize_formula_markers<'text>(
+    input: &TranslateInput,
+    text: &'text str,
+) -> Cow<'text, str> {
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{(?P<id>\d+):[^{}\r\n]*\}").unwrap()
+    });
+    let formulas = input
+        .placeholders
+        .iter()
+        .filter_map(|placeholder| match placeholder {
+            InputPlaceholder::Formula(formula) if formula.inline_value().is_some() => {
+                Some((formula.id.to_string(), formula.token.as_str()))
+            }
+            InputPlaceholder::Formula(_) | InputPlaceholder::Rich(_) => None,
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    MARKER.replace_all(text, |marker: &regex::Captures<'_>| {
+        formulas
+            .get(marker.name("id").unwrap().as_str())
+            .map_or_else(|| marker[0].to_owned(), |token| (*token).to_owned())
+    })
+}
+
 pub fn checked_output<'a>(
     input: &TranslateInput,
     output: &'a str,
@@ -691,23 +960,45 @@ pub fn checked_output<'a>(
     if output.trim().is_empty() {
         return Err(OutputFailure::Reply(OutputError::Empty));
     }
-    let mut output = restore_output_markers(input, output);
+    let normalized = normalize_formula_markers(input, output);
+    let restored = restore_output_markers(input, &normalized);
+    let mut output: Cow<'a, str> =
+        Cow::Owned(restored.into_owned());
+    if output.contains("<r>") && !input.text.contains("<r>") {
+        static TERM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"<r>(\p{Han}+)</r>").unwrap()
+        });
+        output = Cow::Owned(TERM.replace_all(&output, "$1").into_owned());
+    }
     let resolution = if check_measurements { resolve_measurements(input, &output) } else { Ok(None) };
     if let Ok(Some(range)) = &resolution {
         output.to_mut().replace_range(range.clone(), "");
     }
     let markers = marker_ranges(input, &output)?;
     resolution.map_err(OutputFailure::Measurement)?;
+    if !has_repeated_chinese_particle(&input.unmarked_text(&input.text))
+        && has_repeated_chinese_particle(&input.unmarked_text(&output))
+    {
+        return Err(OutputFailure::Reply(OutputError::DuplicateChineseParticle));
+    }
     for (range, index) in &markers {
         let InputPlaceholder::Formula(formula) = &input.placeholders[*index] else { continue };
-        if let Some((_, marked)) = formula.token.split_once(':')
-            && let Some(value) = marked.strip_suffix('}')
+        if let Some(value) = formula.inline_value()
             && repeated_inline_value(&input.text, &output, range, value)
         {
             return Err(OutputFailure::Marker { issue: OutputError::DuplicateInlineValue, index: *index });
         }
     }
     Ok((output, markers))
+}
+
+fn has_repeated_chinese_particle(text: &str) -> bool {
+    text.chars().collect::<Vec<_>>().windows(4).any(|window| {
+        matches!(window[0], '\u{3400}'..='\u{9fff}')
+            && matches!(window[1], '的' | '地' | '得')
+            && window[1] == window[2]
+            && matches!(window[3], '\u{3400}'..='\u{9fff}')
+    })
 }
 
 fn repeated_inline_value(source: &str, output: &str, marker: &std::ops::Range<usize>, value: &str) -> bool {
@@ -752,7 +1043,7 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
         return Err(OutputFailure::Marker { issue: OutputError::DuplicateMarker, index });
     }
     static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)").unwrap()
+        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:eq/|style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)").unwrap()
     });
     let mut literal_counts = std::collections::HashMap::<&str, usize>::new();
     for token in MARKER.find_iter(&input.text).map(|matched| matched.as_str()) {
@@ -851,7 +1142,7 @@ pub fn glossary_block(text: &str, glossaries: &[super::glossary::Glossary]) -> S
     }
     let mut lines = vec![
         "## Glossary".to_owned(), String::new(),
-        "Always use the glossary's **Target Term** for any occurrence of its **Source Term** (including variants, inside tags, or broken across lines).".to_owned(),
+        "Use the glossary's **Target Term** for the **Source Term**. Protected markers take priority. When a term contains a marker, copy it unchanged and translate only the remaining words. Do not repeat its meaning in words.".to_owned(),
         String::new(), "Unlisted terms are translated naturally.".to_owned(), String::new(),
     ];
     for (name, entries) in active {
@@ -886,7 +1177,6 @@ pub fn role_block(custom: Option<&str>, language: &str) -> String {
 pub fn context_block(
     first: Option<(&str, &str)>,
     recent: Option<(&str, &str)>,
-    formula_hint: Option<&str>,
     math_context: Option<&serde_json::Value>,
 ) -> String {
     let mut lines = Vec::new();
@@ -904,13 +1194,7 @@ pub fn context_block(
             ));
         }
     }
-    if let Some(hint) = formula_hint {
-        lines.push(format!(
-            "{}. Formula placeholder hint:\n{hint}",
-            lines.len() + 1
-        ));
-    }
-    if let Some(context) = math_context {
+    if let Some(context) = super::math_request::model_context(math_context) {
         lines.push(format!("math_context = {context}"));
     }
     if lines.is_empty() {
@@ -921,15 +1205,29 @@ pub fn context_block(
 }
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
-pub(super) fn translation_rules(text: &str) -> Cow<'static, str> {
-    const MARKERS: &str = "Translate every clause. Read each {id:original value} as a formula, variable or quantity. Use its meaning, including signs, subscripts _(...) and superscripts ^(...). Copy each placeholder exactly once with its clause, even when reordering clauses. Keep {id:original value} intact. Do not repeat the value outside the braces. Keep each marker in its own item and style span. Preserve precision, signs, units and operators. Use math_context only to understand equations, variables and {v1} references. Never copy math_context into the output. Do not calculate, simplify, derive or rewrite formulas.";
-    if super::glossary::abbreviations(text).next().is_some() {
-        return format!("{MARKERS} Keep each parenthesized abbreviation unchanged immediately after its translated full name, even when reordering clauses. If glossary entries overlap, use only the longest matching source term at each occurrence.").into();
+pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> String {
+    static VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{\d+:").unwrap()
+    });
+    let mut rules = vec!["Translate each complete sentence in context."];
+    if VALUE.is_match(input) {
+        rules.push("Each {id:original value} is a fixed protected object. Use its meaning, but do not repeat its value outside the marker.");
+        rules.push("Copy every complete marker exactly once. Keep its id, colon, and value unchanged. Never translate, modify or exchange marker ids. Move complete markers with their meaning when changing word order.");
+        rules.push("Keep each marker with its clause in the same item and style span.");
     }
-    MARKERS.into()
+    if input.contains("<eq/>") {
+        rules.push("Each <eq/> stands for a displayed equation. Keep it once between the same clauses.");
+    }
+    if has_context {
+        rules.push("Use math_context for meaning only. Do not copy its contents.");
+    }
+    if super::glossary::abbreviations(text).next().is_some() {
+        rules.push("Keep each parenthesized abbreviation unchanged immediately after its translated full name, even when reordering clauses. If glossary entries overlap, use only the longest matching source term at each occurrence.");
+    }
+    rules.join(" ")
 }
 
-pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. $marker_rule\n2. Keep all tags unchanged and in order. Translate text inside tags except <code>…</code>.\n3. Preserve formulas, citations and placeholders such as {v1}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
+pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. $marker_rule\n2. Use each style pair exactly once around its translated text. Do not split, nest or repeat style spans. Keep bibliography boundaries in order. Translate text inside tags except <code>…</code>.\n3. Preserve formulas, citations and placeholders such as {1:original value}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceholderRecord {
@@ -1181,10 +1479,10 @@ pub fn render_prompt(
     context_block: &str,
     text: &str,
 ) -> String {
-    let rules = translation_rules(text);
+    let rules = translation_rules(text, text, context_block.contains("math_context = "));
     let values = [
         ("role_block", role_block),
-        ("marker_rule", rules.as_ref()),
+        ("marker_rule", rules.as_str()),
         ("lang_out", lang_out),
         ("glossary_block", glossary_block),
         ("context_block", context_block),
@@ -1745,6 +2043,53 @@ pub fn skip_translation_to_typesetting(
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_a_repeated_chinese_particle_and_accepts_a_corrected_reply() {
+        let input = TranslateInput {
+            text: "ci is the angle of the center of bin {7:i}".into(),
+            placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "i", "i"))],
+            original_tokens: Vec::new(),
+        };
+        let rejected = "分箱{7:i}中心的的角度";
+        let accepted = "分箱{7:i}中心的角度";
+        assert_eq!(try_parse_output(&input, rejected), Err(OutputError::DuplicateChineseParticle));
+        assert!(try_parse_output(&input, accepted).is_ok());
+    }
+
+    #[test]
+    fn venue_separator_is_not_a_decimal_sign_and_year_changes_still_fail() {
+        let input = TranslateInput {
+            text: "In Conference,2023. Precision was 0,125.".into(),
+            placeholders: Vec::new(),
+            original_tokens: Vec::new(),
+        };
+        assert!(resolve_measurements(&input, "会议，2023。精度为0,125。").is_ok());
+        assert!(resolve_measurements(&input, "会议，2024。精度为0,125。").is_err());
+        assert!(resolve_measurements(&input, "会议，2023。精度为125。").is_err());
+    }
+
+    #[test]
+    fn prompt_keeps_formula_marker_identity_and_value_unchanged() {
+        let prompt = render_prompt("", "zh", "", "", "Use {7:2D}.");
+        assert!(prompt.contains("fixed protected object"));
+        assert!(prompt.contains("Keep its id, colon, and value unchanged"));
+        assert!(prompt.contains("Move complete markers with their meaning when changing word order"));
+    }
+
+    #[test]
+    fn prose_spacing_keeps_the_original_font_code_and_spaces_inside_one_marker() {
+        let original = "φ(x, y): \u{f052}2  → \u{f052}";
+        let formula = inline_placeholder("", 7, 0, original, original);
+        let text = compose_input_text(&[
+            InputTextPart::Character { text: "Use  ".into(), coords: None },
+            InputTextPart::Text(" ".into()),
+            InputTextPart::Text(formula.token.clone()),
+        ]);
+        assert_eq!(text, format!("Use {{7:{original}}}"));
+        let input = prepare_translated_text(&[text], vec![InputPlaceholder::Formula(formula)], Vec::new());
+        assert!(parse_output(&input, &format!("采用 {{7:{original}}}")).is_some());
+    }
+
     fn styled_input(source: &str) -> TranslateInput {
         TranslateInput {
             text: format!("<style id='7'>{source}</style>"),
@@ -1762,6 +2107,35 @@ mod tests {
     }
 
     #[test]
+    fn strip_invented_term_wrappers_without_removing_source_markup() {
+        let mut input = styled_input("Optical fiber");
+        let reply = "<style id='7'><r>光纤</r><r>传感段</r></style>";
+        assert_eq!(try_parse_output(&input, reply).unwrap().0, "<style id='7'>光纤传感段</style>");
+        assert!(parse_output(&input, "<r>光纤</r>").is_none());
+        input.text = "<style id='7'><r>Fiber</r><r>Sensor</r></style>".into();
+        assert_eq!(try_parse_output(&input, reply).unwrap().0, reply);
+    }
+
+    #[test]
+    fn numeric_unity_is_local_to_a_quantitative_comparison() {
+        let mut input = TranslateInput {
+            text: "The correlation is approximately unity {7:C ≈ 1} at 20 nm.".into(),
+            placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "C ≈ 1", "C ≈ 1"))],
+            original_tokens: vec![],
+        };
+        for valid in ["约为1", "接近 1", "近似等于１", "约为一"] {
+            assert!(parse_output(&input, &format!("20 nm 时，相关系数{valid}（{{7:C ≈ 1}}）。")).is_some(), "{valid}");
+        }
+        for changed in ["约为2", "约为1%", "约为1 nm", "约为-1", "约为1.0", "约为1，约为1", "见图1", "约为1/2"] {
+            assert!(parse_output(&input, &format!("20 nm 时，相关系数{changed} {{7:C ≈ 1}}。")).is_none(), "{changed}");
+        }
+        assert!(parse_output(&input, "相关系数约为1 {7:C ≈ 1}。").is_none());
+        assert!(parse_output(&input, "20 nm 时，相关系数约为1。").is_none());
+        input.text = "The unity of the groups {7:C ≈ 1}.".into();
+        assert!(parse_output(&input, "组数约为1 {7:C ≈ 1}。").is_none());
+    }
+
+    #[test]
     fn identify_the_damaged_source_marker_even_after_reordering() {
         let mut input = styled_input("Result");
         let value = measurement_placeholder("", 43, 1, "3 nm").unwrap();
@@ -1776,6 +2150,46 @@ mod tests {
             let failure = checked_output(&input, reply, true).unwrap_err();
             assert!(matches!(failure, OutputFailure::Marker { issue, index } if (issue, index) == (expected, position)));
         }
+    }
+
+    #[test]
+    fn restore_changed_formula_values_before_recovering_list_position() {
+        let input = TranslateInput {
+            text: "{1:(iv)} Inspect the sample".into(),
+            placeholders: vec![InputPlaceholder::Formula(FormulaInput {
+                id: 1,
+                composition_range: 0..1,
+                token: "{1:(iv)}".into(),
+                pattern: String::new(),
+                source_chars: "(iv)".into(),
+                is_list_marker: true,
+            })],
+            original_tokens: vec![],
+        };
+        let (output, _) = checked_output(&input, "检查{1:（四）}样品", false).unwrap();
+        assert_eq!(output, "{1:(iv)} 检查样品");
+    }
+
+    #[test]
+    fn independent_formula_position_is_not_an_inline_formula_value() {
+        let input = TranslateInput {
+            text: "Use {1:x} <eq/>".into(),
+            placeholders: vec![
+                InputPlaceholder::Formula(inline_placeholder("", 1, 0, "x", "x")),
+                InputPlaceholder::Formula(FormulaInput {
+                    id: 2,
+                    composition_range: 0..0,
+                    token: "<eq/>".into(),
+                    pattern: "<eq/>".into(),
+                    source_chars: String::new(),
+                    is_list_marker: false,
+                }),
+            ],
+            original_tokens: vec![],
+        };
+        let (output, _) = checked_output(&input, "用{1:变量}<eq/>", false).unwrap();
+        assert_eq!(output, "用{1:x}<eq/>");
+        assert!(checked_output(&input, "用{1:变量}{2:文字}", false).is_err());
     }
 
     #[test]

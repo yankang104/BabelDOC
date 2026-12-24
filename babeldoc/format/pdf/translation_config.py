@@ -262,7 +262,6 @@ class TranslationConfig:
         skip_scanned_detection: bool = False,
         ocr_workaround: bool = False,
         custom_system_prompt: str | None = None,
-        add_formula_placehold_hint: bool = False,
         glossaries: list[Glossary] | None = None,
         pool_max_workers: int | None = None,
         auto_extract_glossary: bool = True,
@@ -327,6 +326,7 @@ class TranslationConfig:
 
         self.pages = pages
         self.page_ranges = self.parse_pages(pages) if pages else None
+        self.source_page_ranges = self.page_ranges
         self.debug = debug
         self.capture_stages = capture_stages
         self.capture_dir = Path(capture_dir) if capture_dir is not None else None
@@ -446,7 +446,6 @@ class TranslationConfig:
         self.translate_table_text = translate_table_text
         self.show_char_box = show_char_box
         self.custom_system_prompt = custom_system_prompt
-        self.add_formula_placehold_hint = add_formula_placehold_hint
         self.auto_extract_glossary = auto_extract_glossary
         self.skip_translation = skip_translation
         self.only_parse_generate_pdf = only_parse_generate_pdf
@@ -600,12 +599,18 @@ class TranslationConfig:
         Returns:
             是否需要翻译该页
         """
-        if isinstance(self.page_ranges, list) and len(self.page_ranges) == 0:
-            return False
-        if not self.page_ranges:
-            return True
+        return self._matches_page_range(page_number, self.page_ranges)
 
-        for start, end in self.page_ranges:
+    def should_translate_source_page(self, page_number: int) -> bool:
+        return self._matches_page_range(page_number, self.source_page_ranges)
+
+    @staticmethod
+    def _matches_page_range(page_number: int, page_ranges: list[tuple[int, int]] | None) -> bool:
+        if page_ranges is None:
+            return True
+        if not page_ranges:
+            return False
+        for start, end in page_ranges:
             if start <= page_number and (end == -1 or page_number <= end):
                 return True
         return False

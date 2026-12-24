@@ -1,3 +1,4 @@
+use super::paragraph_helpers::period_ends_sentence;
 use super::ordinary::{
     InputPlaceholder, MarkerRanges, OutputError, TranslateInput, unchanged_output,
 };
@@ -22,6 +23,7 @@ impl SourceRange {
 pub struct PassageItem {
     pub input: TranslateInput,
     pub sources: Vec<SourceRange>,
+    pub submitted: bool,
 }
 
 pub struct AcceptedItem {
@@ -82,6 +84,9 @@ pub fn reassemble_fragment<'source>(
         };
         first_id.get_or_insert(id);
         let piece = if let Some(reply) = &accepted[id] {
+            if reply.pieces[owner].is_empty() {
+                continue;
+            }
             translated = true;
             &reply.text[reply.pieces[owner].clone()]
         } else {
@@ -169,55 +174,9 @@ impl PassageItem {
     }
 }
 
-fn period_ends_sentence(before: &str, after: &str) -> bool {
-    if after
-        .trim_start_matches('.')
-        .starts_with([',', ';', '，', '；'])
-    {
-        return false;
-    }
-    if after
-        .starts_with(|character: char| character.is_ascii_lowercase() || character.is_ascii_digit())
-    {
-        return false;
-    }
-    let word = before
-        .rsplit(|character: char| !character.is_alphabetic() && character != '.')
-        .next()
-        .unwrap();
-    if word.len() == 1 && word.starts_with(|character: char| character.is_ascii_uppercase()) {
-        return false;
-    }
-    !matches!(
-        word.to_ascii_lowercase().as_str(),
-        "fig"
-            | "figs"
-            | "eq"
-            | "eqs"
-            | "eqn"
-            | "eqns"
-            | "ref"
-            | "refs"
-            | "sec"
-            | "secs"
-            | "vol"
-            | "no"
-            | "pp"
-            | "dr"
-            | "prof"
-            | "mr"
-            | "mrs"
-            | "ms"
-            | "al"
-            | "e.g"
-            | "i.e"
-            | "vs"
-            | "cf"
-    )
-}
-
 fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
     let text = &input.text;
+    let mut visible = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut start = 0;
     let mut ranges = Vec::new();
@@ -231,11 +190,13 @@ fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
             }
             None => text.len(),
         };
+        let visible_start = visible.len();
+        visible.push_str(&text[cursor..end]);
         for (offset, stop) in text[cursor..end].match_indices(['.', '!', '?', '。', '！', '？'])
         {
             let position = cursor + offset;
             let tail = &text[position + stop.len()..];
-            if position < start || (stop == "." && !period_ends_sentence(&text[..position], tail)) {
+            if position < start || (stop == "." && !period_ends_sentence(&visible[..visible_start + offset], tail)) {
                 continue;
             }
             let next = tail
@@ -251,12 +212,13 @@ fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
         }
         if let Some(marker) = marker {
             cursor = end + marker.opening().len();
-            if let InputPlaceholder::Rich(style) = marker {
-                cursor += style
-                    .content_after_opening(&text[cursor..])
-                    .expect("paired input style")
-                    .len()
-                    + style.right.len();
+            match marker {
+                InputPlaceholder::Rich(style) => {
+                    let content = style.content_after_opening(&text[cursor..]).expect("paired input style");
+                    visible.push_str(content);
+                    cursor += content.len() + style.right.len();
+                }
+                InputPlaceholder::Formula(_) => visible.push('\u{fffc}'),
             }
         }
     }
@@ -264,7 +226,58 @@ fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
     ranges
 }
 
-fn append_source(text: &mut String, source: &str) {
+fn visible_text(input: &TranslateInput) -> String {
+    let mut visible = String::with_capacity(input.text.len());
+    let mut cursor = 0;
+    for marker in input.placeholders.iter().map(Some).chain([None]) {
+        let end = match marker {
+            Some(marker) => {
+                cursor
+                    + input.text[cursor..]
+                        .find(marker.opening())
+                        .expect("input marker in source order")
+            }
+            None => input.text.len(),
+        };
+        visible.push_str(&input.text[cursor..end]);
+        if let Some(marker) = marker {
+            cursor = end + marker.opening().len();
+            match marker {
+                InputPlaceholder::Rich(style) => {
+                    let content = style
+                        .content_after_opening(&input.text[cursor..])
+                        .expect("paired input style");
+                    visible.push_str(content);
+                    cursor += content.len() + style.right.len();
+                }
+                InputPlaceholder::Formula(_) => visible.push('\u{fffc}'),
+            }
+        }
+    }
+    visible
+}
+
+fn complete_end(input: &TranslateInput) -> bool {
+    let text = visible_text(input);
+    let trimmed = text.trim_end();
+    if trimmed.ends_with('\u{fffc}')
+        && input
+            .placeholders
+            .last()
+            .is_some_and(|marker| matches!(marker, InputPlaceholder::Formula(_)))
+    {
+        return trimmed
+            .trim_end_matches('\u{fffc}')
+            .trim_end()
+            .ends_with([':', '：']);
+    }
+    trimmed
+        .trim_end_matches(['”', '’', '"', '\'', ')', '）', '」', '』'])
+        .trim_end()
+        .ends_with(['.', '!', '?', '。', '！', '？'])
+}
+
+pub(super) fn append_source(text: &mut String, source: &str) {
     let source = source.trim();
     if text.ends_with('\u{ad}') {
         text.pop();
@@ -285,16 +298,42 @@ fn empty_item() -> PassageItem {
             original_tokens: Vec::new(),
         },
         sources: Vec::new(),
+        submitted: true,
     }
 }
 
 pub fn plan_passage(inputs: &[&TranslateInput]) -> Vec<PassageItem> {
+    plan_passage_at_selection_edges(inputs, false, false)
+}
+
+pub fn plan_passage_at_selection_edges(
+    inputs: &[&TranslateInput],
+    unselected_page_before: bool,
+    unselected_page_after: bool,
+) -> Vec<PassageItem> {
     let mut items: Vec<PassageItem> = Vec::new();
     for (fragment, input) in inputs.iter().enumerate() {
         let sentences = sentence_ranges(input);
         let mut markers = input.placeholders.iter().peekable();
         for (index, range) in sentences.iter().enumerate() {
             let source = &input.text[range.clone()];
+            let source_input = TranslateInput {
+                text: source.to_owned(),
+                placeholders: input
+                    .placeholders
+                    .iter()
+                    .filter(|marker| source.contains(marker.opening()))
+                    .cloned()
+                    .collect(),
+                original_tokens: input.original_tokens.clone(),
+            };
+            let submitted = !(fragment == 0
+                && index == 0
+                && unselected_page_before
+                || fragment + 1 == inputs.len()
+                    && index + 1 == sentences.len()
+                    && unselected_page_after
+                    && !complete_end(&source_input));
             let mut protected = Vec::new();
             while let Some(marker) = markers.next_if(|marker| source.contains(marker.opening())) {
                 protected.push(marker.clone());
@@ -305,6 +344,7 @@ pub fn plan_passage(inputs: &[&TranslateInput]) -> Vec<PassageItem> {
                 && items.last().is_some_and(|previous| {
                     previous.sources.len() == 1
                         && previous.sources[0].fragment == fragment
+                        && previous.submitted == submitted
                         && previous.input.placeholders.len() + protected.len() <= MARKER_BUDGET
                 });
             if !continuation && !can_extend {
@@ -327,9 +367,29 @@ pub fn plan_passage(inputs: &[&TranslateInput]) -> Vec<PassageItem> {
                     markers: marker_start..marker_end,
                 });
             }
+            item.submitted = submitted;
         }
     }
     items
+}
+
+pub fn submitted_selected_text(
+    input: &TranslateInput,
+    unselected_page_before: bool,
+    unselected_page_after: bool,
+) -> Option<String> {
+    let mut submitted = String::new();
+    for item in plan_passage_at_selection_edges(
+        &[input],
+        unselected_page_before,
+        unselected_page_after,
+    ) {
+        if !item.submitted {
+            continue;
+        }
+        append_source(&mut submitted, &item.input.text);
+    }
+    (!submitted.is_empty()).then_some(submitted)
 }
 
 #[cfg(test)]
@@ -343,6 +403,78 @@ mod tests {
             placeholders: Vec::new(),
             original_tokens: Vec::new(),
         }
+    }
+
+    #[test]
+    fn selected_edge_planner_only_submits_complete_inner_sentence() {
+        let input = plain("with fruit. Apples are red. The result depends on");
+        let items = plan_passage_at_selection_edges(&[&input], true, true);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.submitted)
+                .map(|item| item.input.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Apples are red."]
+        );
+        let uppercase_tail = plain("The result depends on");
+        assert!(plan_passage_at_selection_edges(&[&uppercase_tail], true, false)
+            .iter()
+            .all(|item| !item.submitted));
+    }
+
+    #[test]
+    fn selected_page_does_not_submit_first_sentence_when_previous_page_is_unselected() {
+        let input = plain("As a result of the condition. The method succeeds.");
+        let items = plan_passage_at_selection_edges(&[&input], true, false);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.submitted)
+                .map(|item| item.input.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The method succeeds."]
+        );
+    }
+
+    #[test]
+    fn selected_page_does_not_submit_formula_ending_without_sentence_punctuation() {
+        let marker = InputPlaceholder::Formula(super::super::ordinary::FormulaInput {
+            id: 1,
+            composition_range: 0..1,
+            token: "<formula-1/>".into(),
+            pattern: String::new(),
+            source_chars: "x = y".into(),
+            is_list_marker: false,
+        });
+        let input = TranslateInput {
+            text: "The results depend on <formula-1/>".into(),
+            placeholders: vec![marker],
+            original_tokens: Vec::new(),
+        };
+        assert!(plan_passage_at_selection_edges(&[&input], false, true)
+            .iter()
+            .all(|item| !item.submitted));
+    }
+
+    #[test]
+    fn selected_page_submits_a_colon_introduction_with_its_final_formula() {
+        let marker = InputPlaceholder::Formula(super::super::ordinary::FormulaInput {
+            id: 1,
+            composition_range: 0..1,
+            token: "<formula-1/>".into(),
+            pattern: String::new(),
+            source_chars: "x = y".into(),
+            is_list_marker: false,
+        });
+        let input = TranslateInput {
+            text: "The results are as follows: <formula-1/>".into(),
+            placeholders: vec![marker],
+            original_tokens: Vec::new(),
+        };
+        assert!(plan_passage_at_selection_edges(&[&input], false, true)
+            .iter()
+            .any(|item| item.submitted));
     }
 
     fn accepted_pieces(pieces: &[&str]) -> Option<AcceptedItem> {
@@ -498,6 +630,26 @@ mod tests {
             let items = plan_passage(&[&plain(left), &plain(right)]);
             assert_eq!(items[0].input.text, expected);
         }
+    }
+
+    #[test]
+    fn a_styled_abbreviation_keeps_the_subject_with_its_predicate() {
+        let mut first = plain("Background. Lee <i>et al</i>. [21] use random Fourier");
+        first.placeholders.push(InputPlaceholder::Rich(RichInput {
+            id: 3,
+            composition_index: 1,
+            left: "<i>".into(),
+            right: "</i>".into(),
+            left_pattern: String::new(),
+            right_pattern: String::new(),
+            source_text: "et al".into(),
+        }));
+        let last = plain("features for regression. Results follow.");
+        let items = plan_passage(&[&first, &last]);
+        assert_eq!(items[0].input.text, "Background.");
+        assert_eq!(items[1].input.text, "Lee <i>et al</i>. [21] use random Fourier features for regression.");
+        assert_eq!(items[1].input.placeholders, first.placeholders);
+        assert_eq!(items[2].input.text, "Results follow.");
     }
 
     #[test]

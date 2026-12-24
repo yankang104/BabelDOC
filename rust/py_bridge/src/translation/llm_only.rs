@@ -176,6 +176,10 @@ impl BatchFailure {
 
     fn repair_instruction(&self) -> Option<String> {
         match self {
+            Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy every {id:value} from this item exactly once, even when translating a number into words would sound natural.".into()),
+            Self::Reply(OutputError::DuplicateMarker | OutputError::InvalidStyle) => Some("The previous reply repeated or damaged a marker. Use each source ID exactly once. Keep each styled phrase in one complete pair of tags. Leave unstyled text outside those tags.".into()),
+            Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its marker. Use the marker alone for that occurrence.".into()),
+            Self::Reply(OutputError::DuplicateChineseParticle) => Some("The previous reply repeated the same Chinese grammatical particle. Translate the sentence naturally and use each grammatical particle only where needed.".into()),
             Self::Measurement { fragment, difference, .. } => Some(format!("{MEASUREMENT_REPAIR}\nPhysical fragment {fragment}: {difference}. Restore missing literals, omit extra ones. A dash means none. Do not copy this diagnostic.")),
             Self::MissingGlossaryTerm(entry) => Some(format!("Translate the full clause containing \"{}\". Use the complete term \"{}\" exactly as given. Keep any associated quantity with it.", entry.source, entry.target)),
             _ => None,
@@ -312,33 +316,6 @@ fn contains_han(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{323af}'))
 }
 
-fn can_join_passage(
-    document: &StylesAndFormulasIrDocument,
-    facts: &[Vec<stage::ParagraphFacts>],
-    batch: &stage::BatchPlan,
-    jobs: &[ordinary::Job],
-) -> bool {
-    if batch.kind == stage::GroupKind::Page || batch.paragraphs.len() != jobs.len() {
-        return false;
-    }
-    let continuous = batch.paragraphs.windows(2).all(|pair| {
-        let (a, b) = (pair[0], pair[1]);
-        if a.page == b.page {
-            babeldoc_pipeline_stages::translation::paragraph_helpers::sentence_continues(
-                facts[a.page][a.index].unicode.as_deref().unwrap_or_default(),
-                facts[b.page][b.index].unicode.as_deref().unwrap_or_default())
-        } else {
-            stage::continues_across_pages(facts, a, b)
-                && document.pages()[a.page..=b.page].windows(2).all(|pages| {
-                    pages[0].page_number().0.checked_add(1) == Some(pages[1].page_number().0)
-                })
-        }
-    });
-    continuous && jobs.iter().all(|job| job.eligible && !job.vertical && !job.is_reference()
-        && job.input.as_ref().is_some_and(|input| !input.text.contains("<page-break")
-            && !input.text.contains("<column-break")))
-}
-
 fn pages_and_jobs(
     document: &StylesAndFormulasIrDocument,
     root: &SharedContextRoot,
@@ -384,7 +361,7 @@ fn pages_and_jobs(
             layout_label: job.layout_label.clone(),
             cid: job.cid,
             pure_numeric: job.pure_numeric,
-            placeholder_only: job.placeholder_only,
+            placeholder_only: job.placeholder_only || !job.eligible,
             invisible_metadata: job.invisible_metadata,
             box_x: paragraph.bounding_box().as_ref().map(|bounds| bounds.x),
             box_y2: job.box_y2,
@@ -392,6 +369,11 @@ fn pages_and_jobs(
             font_size,
             has_superscript,
             math_tokens: context_tokens(job.math_context.as_ref()),
+            source_page: Some(page.page_number().0 as usize),
+            display_above: job.displays.0,
+            display_below: job.displays.1,
+            unselected_page_before: false,
+            unselected_page_after: false,
         });
     }
     let facts = pages
@@ -537,7 +519,7 @@ pub fn process(
         .getattr("disable_rich_text_translate")?
         .extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
-    let (facts, mut jobs, page_lengths) = pages_and_jobs(
+    let (mut facts, mut jobs, page_lengths) = pages_and_jobs(
         &document,
         &root,
         &translator,
@@ -549,6 +531,18 @@ pub fn process(
             .and_then(|value| value.extract::<bool>())
             .unwrap_or(false),
     )?;
+    for (page_index, page) in document.pages().iter().enumerate() {
+        let selection_page_number =
+            page_offset + u64::from(page.page_number().0) + 1;
+        let unselected_page_before = selection_page_number > 1
+            && !config
+                .call_method1("should_translate_source_page", (selection_page_number - 1,))?
+                .extract::<bool>()?;
+        let unselected_page_after = !config
+            .call_method1("should_translate_source_page", (selection_page_number + 1,))?
+            .extract::<bool>()?;
+        stage::mark_selection_edges(&mut facts[page_index], unselected_page_before, unselected_page_after);
+    }
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (
             job.debug_id.clone().unwrap_or_default(),
@@ -560,6 +554,11 @@ pub fn process(
     let lang = config.getattr("lang_out")?.extract::<String>()?;
     let retry_unchanged = author_names::chinese(&lang)
         && !config.getattr("disable_same_text_fallback")?.extract::<bool>()?;
+    let translate_authors = author_names::chinese(&lang)
+        && config
+            .getattr("translate_author_names")
+            .and_then(|value| value.extract::<bool>())
+            .unwrap_or(false);
     let first_part = config.getattr("_capture_part_index")?.extract::<usize>()? == 0;
     let byline = if first_part
         && document
@@ -573,7 +572,12 @@ pub fn process(
             for (fact, paragraph) in context.iter_mut().zip(document.pages()[0].paragraphs()) {
                 fact.unicode = paragraph.unicode().clone();
             }
-            author_names::detect(&context, |index| jobs.get(index)?.input.as_ref())
+            let input = |index: usize| jobs[index].input.as_ref();
+            if translate_authors {
+                author_names::detect(&context, input)
+            } else {
+                author_names::reading_byline(&context, input)
+            }
         })
     } else {
         None
@@ -592,19 +596,10 @@ pub fn process(
         .getattr("custom_system_prompt")
         .ok()
         .and_then(|v| v.extract::<String>().ok());
-    let formula_hints = config
-        .getattr("add_formula_placehold_hint")
-        .and_then(|v| v.extract::<bool>())
-        .unwrap_or(false);
     let auto_extract = config
         .getattr("auto_extract_glossary")
         .and_then(|v| v.extract::<bool>())
         .unwrap_or(false);
-    let translate_authors = author_names::chinese(&lang)
-        && config
-            .getattr("translate_author_names")
-            .and_then(|value| value.extract::<bool>())
-            .unwrap_or(false);
     if translate_authors
         && auto_extract
         && let Some(group) = &byline
@@ -647,29 +642,38 @@ pub fn process(
         let mut json_items = Vec::new();
         let mut glossary_sources = Vec::new();
         let mut skipped_count = 0;
+        let joined = batch.joined;
         for job in &work_jobs {
             let Some(input) = &job.input else {
                 skipped_count += 1;
                 continue;
             };
-            if input.text.chars().count() < min_length {
+            if !joined && input.text.chars().count() < min_length {
                 skipped_count += 1;
                 continue;
             }
             let label = job.layout_label.clone();
-            let hint = formula_hints
-                .then(|| ordinary::formula_hint(input))
-                .flatten();
             glossary_sources.push(job.glossary_text(input));
             json_items.push(stage::RequestRow {
-                input: input.text.clone(), layout_label: label, hint, math_context: job.math_context.clone(),
+                input: input.text.clone(), layout_label: label, math_context: job.math_context.clone(),
             });
         }
-        let joined = json_items.len() >= 2 && json_items.len() == work_jobs.len()
-            && can_join_passage(&document, &facts, &batch, &work_jobs);
         let matching_text = glossary_sources.join(if joined { " " } else { "\n" });
-        let flow = match passage::PassageBatch::plan(&work_jobs, joined, min_length, formula_hints) {
-            Some(plan) => {
+        let selection_edges = work_jobs
+            .iter()
+            .map(|job| {
+                let fact = &facts[job.page][job.paragraph];
+                (fact.unselected_page_before, fact.unselected_page_after)
+            })
+            .collect::<Vec<_>>();
+        let flow = match passage::PassageBatch::plan(
+            &work_jobs,
+            &selection_edges,
+            joined,
+            min_length,
+        ) {
+            Some(mut plan) => {
+                plan.prepare_formulas(&mut document, &work_jobs);
                 json_items = plan.rows(&work_jobs);
                 batch.token_count = plan.pending_tokens();
                 PassageFlow::Planned(plan)
@@ -833,9 +837,29 @@ pub fn process(
                     flag.checkpoint()?;
                     // Reserve a second window for repairs so that new batches keep moving.
                     while !requests.stopped() && batches_in_flight < window && tasks.len() < window.saturating_mul(2) {
-                        let Some(work) = pending.pop_front() else { break };
+                        let Some(mut work) = pending.pop_front() else { break };
                         flag.checkpoint()?;
                         if work.input_count == 0 {
+                            if let PassageFlow::Planned(plan) = &mut work.flow {
+                                let context = passage::PassageContext {
+                                    jobs: &work.jobs,
+                                    document: source_doc,
+                                    batch: &work.batch,
+                                    tracker_group: work.tracker_group,
+                                    terms: &terms,
+                                    write_tracking,
+                                    mapper: native_mapper,
+                                    lang: &lang,
+                                    page_offset,
+                                    retry_unchanged,
+                                };
+                                for result in plan.preserve_unsubmitted(
+                                    &context,
+                                    &mut result_tracking,
+                                )? {
+                                    result.publish(source_doc, &mut applied, drafts.as_ref())?;
+                                }
+                            }
                             if work.skipped_count > 0 {
                                 progress
                                     .report(work.skipped_count as u64, None)
@@ -896,13 +920,9 @@ pub fn process(
                             if write_tracking {
                                 slot.llm_translate_trackers.push(response.tracking());
                             }
-                            let restored = response.raw.as_deref().map(|reply| {
-                                ReadOnlyMath::restore_single(&input, reply, request.context.as_ref())
-                            }).transpose();
-                            let reply = match &restored {
-                                Ok(output) => output.as_deref().ok_or(BatchFailure::RequestRejected),
-                                Err(issue) => Err(BatchFailure::Reply(*issue)),
-                            };
+                            let read_only = ReadOnlyMath::from_contexts(request.context.as_ref());
+                            let reply = response.raw.as_deref().ok_or(BatchFailure::RequestRejected)
+                                .and_then(|text| read_only.check(&input, text).map(|()| text).map_err(BatchFailure::Reply));
                             let mut result = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                             let accepted = result.error.is_none();
                             log::warn!(target: "babeldoc.translation",
@@ -918,15 +938,11 @@ pub fn process(
                             let corrected = result.corrected.take();
                             result.publish(source_doc, &mut applied, drafts.as_ref())?;
                             if accepted {
-                                let accepted_output = match corrected {
-                                    Some(output) => {
-                                        response.raw = Some(request.encode_reply(&output));
-                                        Some(output)
-                                    }
-                                    None => restored.unwrap().map(|output| output.into_owned()),
-                                };
+                                if corrected.is_some() {
+                                    response.raw = corrected;
+                                }
                                 if let Some(batch_cache) = repairing.get_mut(&batch) {
-                                    batch_cache.outputs[pos] = accepted_output;
+                                    batch_cache.outputs[pos] = response.raw.clone();
                                     if batch_cache.outputs.iter().all(Option::is_some) {
                                         let ready = repairing.remove(&batch).expect("pending batch");
                                         if !ready.response.hit {
@@ -968,8 +984,9 @@ pub fn process(
                                 continue;
                             }
                             passage::Decision::Publish { results, accepted } => {
+                                let passage_drafts = drafts.as_ref().filter(|_| !plan.moved_formulas());
                                 for result in results {
-                                    result.publish(source_doc, &mut applied, drafts.as_ref())?;
+                                    result.publish(source_doc, &mut applied, passage_drafts)?;
                                 }
                                 if accepted && (!response.hit || plan.repaired()) {
                                     if !response.hit { counters_out.0.fetch_add(1, Ordering::Relaxed); }
@@ -1029,13 +1046,11 @@ pub fn process(
                             progress.report(1, None).map_err(|e| e.into_python())?;
                             continue;
                         };
-                        // Preserve the original batch representation for structural repairs.
-                        // The legacy missing-ID fallback can use a different placeholder map.
                         let retry = match issue {
                             _ if requests.stopped() => None,
                             BatchFailure::Reply(OutputError::Unassigned) => {
                                 cacheable = false;
-                                job.fallback_input.take().filter(|i| i.text.chars().count() >= min_length)
+                                Some(input)
                             }
                             _ if !issue.allow_repair(&job, &input, retry_unchanged) => None,
                             _ => Some(input),
@@ -1051,11 +1066,8 @@ pub fn process(
                             progress.report(1, None).map_err(|e| e.into_python())?;
                             continue;
                         };
-                        let mut request = MathRequest::new(&input, job.math_context.clone());
-                        if let Some(reply) = text.as_deref() {
-                            request.shorten_copy_errors(&input, reply);
-                        }
-                        *text = None;
+                        let request = MathRequest::new(&input, job.math_context.clone());
+                        let rejected_reply = text.take();
                         if let Some(last) = slot.llm_translate_trackers.last_mut() {
                             last.fallback_to_translate = true;
                         }
@@ -1070,10 +1082,6 @@ pub fn process(
                             work.local_title_context
                                 .as_ref()
                                 .map(|(id, t)| (id.as_str(), t.as_str())),
-                            formula_hints
-                                .then(|| ordinary::formula_hint(&input))
-                                .flatten()
-                                .as_deref(),
                             request.context.as_ref(),
                         );
                         if !matches!(issue, BatchFailure::Reply(OutputError::Unassigned)) {
@@ -1082,6 +1090,17 @@ pub fn process(
                         if let Some(instruction) = issue.repair_instruction() {
                             context.push_str(&instruction);
                             context.push('\n');
+                        }
+                        if matches!(issue, BatchFailure::Reply(OutputError::MissingFormula))
+                            && let Some(reply) = rejected_reply
+                        {
+                            for marker in &input.placeholders {
+                                if let ordinary_stage::InputPlaceholder::Formula(formula) = marker
+                                    && !reply.contains(&formula.token)
+                                {
+                                    context.push_str(&format!("The missing marker is {}. Keep it even when another marker has the same value.\n", formula.token));
+                                }
+                            }
                         }
                         let single = BodyRequest {
                             kind: "llm-single",
@@ -1231,11 +1250,7 @@ pub fn process(
                     out_paragraphs.push(src_para.into_translation(content, Vec::new(), outcome));
                     continue;
                 }
-                let skip_reason = if let Some(err) = job.and_then(|j| {
-                    j.missing_font_style
-                        .as_ref()
-                        .or(j.fallback_missing_font_style.as_ref())
-                }) {
+                let skip_reason = if let Some(err) = job.and_then(|job| job.missing_font_style.as_ref()) {
                     SkipTranslationReason::MissingFontStyle {
                         error: err.key_error_message(),
                     }

@@ -26,7 +26,7 @@ from babeldoc.translator.translator import OpenAITranslator
 from babeldoc.translator.translator import set_translate_rate_limiter
 
 logger = logging.getLogger(__name__)
-__version__ = "0.8.2+yk.13"
+__version__ = "0.8.2+yk.14"
 
 
 def create_parser():
@@ -321,12 +321,6 @@ def create_parser():
         "--custom-system-prompt",
         help="Custom system prompt for translation.",
         default=None,
-    )
-    translation_group.add_argument(
-        "--add-formula-placehold-hint",
-        action="store_true",
-        default=False,
-        help="Add formula placeholder hint for translation. (Currently not recommended, it may affect translation quality, default: False)",
     )
     translation_group.add_argument(
         "--disable-same-text-fallback",
@@ -777,7 +771,6 @@ async def main():
             ocr_workaround=args.ocr_workaround,
             custom_system_prompt=args.custom_system_prompt,
             working_dir=working_dir,
-            add_formula_placehold_hint=args.add_formula_placehold_hint,
             disable_same_text_fallback=args.disable_same_text_fallback,
             capture_stages=args.capture_stages,
             capture_dir=args.capture_dir,

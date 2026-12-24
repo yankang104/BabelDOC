@@ -472,6 +472,13 @@ pub fn calculate_y_true_iou_for_boxes(
     })
 }
 
+pub fn table_owns_caption_edge_glyph(glyph: &BoundingBox, caption: &BoundingBox, table: &BoundingBox) -> bool {
+    let center = (glyph.y + glyph.y2) / 2.;
+    !(caption.y..=caption.y2).contains(&center)
+        && table.x <= glyph.x && glyph.x2 <= table.x2
+        && table.y <= glyph.y && glyph.y2 <= table.y2
+}
+
 const DEFAULT_LAYOUT_PRIORITY: &[&str] = &[
     "number",
     "reference",
@@ -1201,7 +1208,45 @@ pub fn is_same_style_except_font(
     if (one.font_size.unwrap_or_default() - two.font_size.unwrap_or_default()).abs() >= 0.02 {
         return Ok(false);
     }
-    is_same_graphic_state(one, two, graphic_states, graphic_ops)
+    if is_same_graphic_state(one, two, graphic_states, graphic_ops)? {
+        return Ok(true);
+    }
+    let (GraphicState::Chain { tail: left, target_ctm: left_transform },
+         GraphicState::Chain { tail: right, target_ctm: right_transform }) =
+        (graphic_states.get(one.graphic_state), graphic_states.get(two.graphic_state))
+    else {
+        return Ok(false);
+    };
+    if left_transform != right_transform {
+        return Ok(false);
+    }
+    let mut left_ops = collect_effective_ops(*left, graphic_ops).map_err(LayoutHelperError::GraphicState)?;
+    let mut right_ops = collect_effective_ops(*right, graphic_ops).map_err(LayoutHelperError::GraphicState)?;
+    retain_final_text_fill(&mut left_ops);
+    retain_final_text_fill(&mut right_ops);
+    Ok(left_ops == right_ops)
+}
+
+fn retain_final_text_fill(operations: &mut Vec<&GraphicOp>) {
+    if operations.iter().any(|op| matches!(op, GraphicOp::Passthrough(_))) {
+        return;
+    }
+    let mut color_space = None;
+    let mut color_value = None;
+    operations.retain(|&op| {
+        match op {
+            GraphicOp::FillColorSpace(_) | GraphicOp::FillGray(_) | GraphicOp::FillRgb { .. }
+            | GraphicOp::FillCmyk { .. } => {
+                color_space = Some(op);
+                color_value = None;
+            }
+            GraphicOp::FillSc(_) | GraphicOp::FillScn(_) => color_value = Some(op),
+            _ => return true,
+        }
+        false
+    });
+    operations.extend(color_space);
+    operations.extend(color_value);
 }
 
 pub fn is_same_graphic_state(
@@ -1225,15 +1270,96 @@ fn is_plain_black_fill(state: &GraphicState, ops: &GraphicOpPool) -> Result<bool
     let GraphicState::Chain { tail, .. } = state else {
         return Ok(false);
     };
-    let mut black = false;
+    let mut black_fill = false;
+    let mut black_stroke = true;
     for op in collect_effective_ops(*tail, ops).map_err(LayoutHelperError::GraphicState)? {
-        black = match op {
-            GraphicOp::FillGray(gray) => *gray == 0.0,
-            GraphicOp::FillRgb { r, g, b } => (*r, *g, *b) == (0.0, 0.0, 0.0),
+        match op {
+            GraphicOp::FillGray(gray) => black_fill = *gray == 0.0,
+            GraphicOp::FillRgb { r, g, b } => black_fill = (*r, *g, *b) == (0.0, 0.0, 0.0),
+            GraphicOp::StrokeGray(gray) => black_stroke = *gray == 0.0,
+            GraphicOp::StrokeRgb { r, g, b } => black_stroke = (*r, *g, *b) == (0.0, 0.0, 0.0),
             _ => return Ok(false),
-        };
+        }
     }
-    Ok(black)
+    Ok(black_fill && black_stroke)
+}
+
+#[cfg(test)]
+#[test]
+fn translation_styles_compare_the_active_fill_without_losing_other_graphics() {
+    use babeldoc_ir::{ColorArg, PdfMatrix, push_graphic_ops, GraphicOp::*};
+    let mut ops = GraphicOpPool::new();
+    let mut states = GraphicStatePool::new();
+    let mut style = |sequence| CharacterStyle {
+        graphic_state: push_graphic_ops(&mut ops, &mut states, sequence),
+        font_key: Some("Body".into()),
+        font_size: Some(10.0),
+    };
+    let graphics = |name: &str| ExtGState {
+        name: name.into(),
+        ctm: PdfMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 },
+    };
+    let ordinary = style(vec![graphics("opaque"), LineWidth(1.0), FillGray(0.0)]);
+    let restored = style(vec![graphics("opaque"), LineWidth(1.0),
+        FillRgb { r: 1.0, g: 0.0, b: 0.0 }, FillCmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 }, FillGray(0.0)]);
+    let translucent = style(vec![graphics("translucent"), LineWidth(1.0), FillGray(0.0)]);
+    let colored = style(vec![graphics("opaque"), LineWidth(1.0), FillGray(0.4)]);
+    let outlined = style(vec![graphics("opaque"), LineWidth(1.0), FillGray(0.0), TextRenderingMode(2)]);
+    let profile = |name: &str| FillColorSpace(name.into());
+    let value = FillScn(vec![ColorArg::Number(0.0); 3]);
+    let profiled = style(vec![profile("rgb"), value.clone(), StrokeGray(0.5), graphics("opaque")]);
+    let switched = style(vec![StrokeGray(0.5), FillGray(0.0), profile("rgb"), value.clone(), graphics("opaque")]);
+    let other_profile = style(vec![StrokeGray(0.5), profile("lab"), value, graphics("opaque")]);
+    let equivalent = |left, right| is_same_style_except_font(Some(left), Some(right), &states, &ops).unwrap();
+    assert!(equivalent(&ordinary, &restored));
+    assert!(equivalent(&profiled, &switched));
+    assert!(!equivalent(&profiled, &other_profile));
+    for distinct in [&translucent, &colored, &outlined] {
+        assert!(!equivalent(&ordinary, distinct));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_caption_edge_glyph_inside_a_table_belongs_to_the_table() {
+    let table = BoundingBox { x: 10., y: 40., x2: 90., y2: 80. };
+    let caption = BoundingBox { x: 8., y: 24., x2: 95., y2: 42. };
+    let denominator = BoundingBox { x: 36., y: 41.8, x2: 38., y2: 45. };
+    let punctuation = BoundingBox { x: 36., y: 36., x2: 38., y2: 43. };
+    let shared = BoundingBox { x: 36., y: 40., x2: 38., y2: 42. };
+    assert!(table_owns_caption_edge_glyph(&denominator, &caption, &table));
+    assert!(!table_owns_caption_edge_glyph(&punctuation, &caption, &table));
+    assert!(!table_owns_caption_edge_glyph(&shared, &caption, &table));
+    let above = BoundingBox { y: 79., y2: 95., ..caption };
+    let numerator = BoundingBox { y: 76., y2: 79.1, ..denominator };
+    assert!(table_owns_caption_edge_glyph(&numerator, &above, &table));
+    let outside_column = BoundingBox { x: 91., x2: 93., ..denominator };
+    assert!(!table_owns_caption_edge_glyph(&outside_column, &caption, &table));
+}
+
+#[cfg(test)]
+#[test]
+fn text_returns_to_black_after_a_colored_link() {
+    use babeldoc_ir::{push_graphic_ops, GraphicOp::*};
+    let mut ops = GraphicOpPool::new();
+    let mut states = GraphicStatePool::new();
+    let mut style = |sequence| CharacterStyle {
+        graphic_state: push_graphic_ops(&mut ops, &mut states, sequence),
+        font_key: Some("Body".into()),
+        font_size: Some(10.0),
+    };
+    let link_fill = FillRgb { r: 0.0, g: 0.4, b: 0.7 };
+    let link_stroke = StrokeRgb { r: 0.0, g: 0.4, b: 0.7 };
+    let body = style(vec![FillGray(0.0), StrokeGray(0.0)]);
+    let restored = style(vec![link_fill.clone(), link_stroke.clone(), FillGray(0.0), StrokeGray(0.0)]);
+    let link = style(vec![FillGray(0.0), StrokeGray(0.0), link_fill, link_stroke.clone()]);
+    let outline = style(vec![FillGray(0.0), link_stroke]);
+    let stroke_only = style(vec![StrokeGray(0.0)]);
+    let outlined = style(vec![FillGray(0.0), StrokeGray(0.0), TextRenderingMode(2)]);
+    assert!(is_same_graphic_state(&body, &restored, &states, &ops).unwrap());
+    for distinct in [link, outline, stroke_only, outlined] {
+        assert!(!is_same_graphic_state(&body, &distinct, &states, &ops).unwrap());
+    }
 }
 
 #[cfg(test)]

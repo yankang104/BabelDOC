@@ -83,6 +83,60 @@ fn preserve_formula_fragments_without_hiding_prose() {
     }
 }
 
+pub(super) fn period_ends_sentence(before: &str, after: &str) -> bool {
+    if after
+        .trim_start_matches('.')
+        .starts_with([',', ';', '，', '；'])
+    {
+        return false;
+    }
+    if after
+        .starts_with(|character: char| character.is_ascii_lowercase() || character.is_ascii_digit())
+    {
+        return false;
+    }
+    let word = before
+        .rsplit(|character: char| !character.is_alphabetic() && character != '.')
+        .next()
+        .unwrap();
+    if word.len() == 1 && word.starts_with(|character: char| character.is_ascii_uppercase()) {
+        return false;
+    }
+    !matches!(
+        word.to_ascii_lowercase().as_str(),
+        "fig"
+            | "figs"
+            | "eq"
+            | "eqs"
+            | "eqn"
+            | "eqns"
+            | "ref"
+            | "refs"
+            | "sec"
+            | "secs"
+            | "vol"
+            | "no"
+            | "pp"
+            | "dr"
+            | "prof"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "al"
+            | "e.g"
+            | "i.e"
+            | "vs"
+            | "cf"
+    )
+}
+
+pub fn caption_heading(text: &str) -> bool {
+    static CAPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:fig(?:ure)?\.?|table|图|表)\s*(?:[0-9]+[a-z]?|[ivxlcdm]+)\s*[:.：。]").unwrap()
+    });
+    CAPTION.is_match(text)
+}
+
 /// A physical break is weak evidence. Require prose on both sides and a
 /// continuation, allowing a quantity or an acronym after a connecting word.
 pub fn sentence_continues(left: &str, right: &str) -> bool {
@@ -94,7 +148,12 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
     if super::cross_references::continues_equation_reference(left, right) {
         return true;
     }
-    if end.ends_with(['.', '?', '!', ':', ';', '。', '！', '？', '：', '；', '…']) {
+    if let Some(prefix) = end.strip_suffix('.') {
+        return !period_ends_sentence(prefix, "")
+            && (start.starts_with(|symbol: char| symbol.is_lowercase() || symbol.is_numeric())
+                || start.starts_with('['));
+    }
+    if end.ends_with(['?', '!', ':', ';', '。', '！', '？', '：', '；', '…']) {
         return false;
     }
     if start.starts_with(char::is_lowercase) || start.starts_with([',', ')', ']', '–', '—']) {
@@ -108,19 +167,14 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
     {
         return true;
     }
-    let connector = end.split_whitespace().next_back().unwrap_or("").to_ascii_lowercase();
-    if !matches!(connector.as_str(), "and" | "or" | "of" | "to" | "for" | "with" | "by" | "at" |
-            "using" | "in" | "on" | "from" | "through" | "between" | "the" | "via" | "into" | "as") {
-        return false;
-    }
-    let first = start.split_whitespace().next().unwrap_or("");
-    if matches!(first, "Fig." | "Figs." | "Figure" | "Figures" | "Table" | "Tables" | "Eq." | "Eqs.")
-        && start[first.len()..].trim_start().trim_start_matches('(').starts_with(|c: char| c.is_ascii_digit())
-    {
-        return true;
-    }
-    (first.starts_with(|c: char| c.is_ascii_digit()) || first.chars().filter(|c| c.is_uppercase()).count() >= 2)
-        && start.chars().any(char::is_lowercase)
+    let first = start.split_whitespace().next().unwrap();
+    let connector = end.split_whitespace().next_back().unwrap().to_ascii_lowercase();
+    let needs_object = matches!(connector.as_str(), "and" | "or" | "of" | "to" | "for" | "with" | "by" | "at" |
+        "using" | "in" | "on" | "from" | "through" | "between" | "the" | "via" | "into" | "as");
+    let begins_with_parenthesized_label = right.trim_start().starts_with(['(', '（']);
+    let acronym = !begins_with_parenthesized_label
+        && first.chars().filter(|letter| letter.is_uppercase()).count() >= 2;
+    (needs_object || acronym) && start.chars().any(char::is_lowercase)
 }
 
 /// Text-only fallback for unlabelled publication furniture and bibliographies.

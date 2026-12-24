@@ -1184,6 +1184,17 @@ fn form_clips(page: &LayoutParserIrPage) -> HashMap<babeldoc_ir::XobjId, [f64; 4
     clips
 }
 
+fn separate_table_caption(caption: &mut BoundingBox, table: &BoundingBox) {
+    let center_x = (caption.x + caption.x2) / 2.;
+    if !(table.x..=table.x2).contains(&center_x) { return; }
+    let center_y = (caption.y + caption.y2) / 2.;
+    if center_y < table.y {
+        caption.y2 = caption.y2.min(table.y);
+    } else if center_y > table.y2 {
+        caption.y = caption.y.max(table.y2);
+    }
+}
+
 fn process_page(
     mut lp_page: LayoutParserIrPage,
     fonts: &FontPool,
@@ -1198,6 +1209,11 @@ fn process_page(
         .map(babeldoc_ir::LayoutParserLayoutRegion::into_paragraph_finder)
         .collect();
     let (index, _) = LayoutIndex::build(&pf_layouts)?;
+    let tables = pf_layouts.iter().filter(|region| region.class_name() == "table")
+        .map(|region| *region.bounding_box()).collect::<Vec<_>>();
+    let table_captions = pf_layouts.iter().filter(|region| matches!(region.class_name().as_str(),
+        "table_caption" | "table_title" | "table_footnote"))
+        .map(|region| (*region.id(), *region.bounding_box())).collect::<HashMap<_, _>>();
     // Vector labels and cells can also be classified as ordinary text or fallback lines.
     let preserved_regions = pf_layouts.iter().filter(|region| {
         let label = region.class_name().as_str();
@@ -1343,6 +1359,12 @@ fn process_page(
         let mut layout = layout.unwrap();
         if !*ch.vertical() && let Some(target)=clipped_lines.get(&layout.id) {layout=target.clone();}
         let b = char_visual(&ch)?;
+        if inputs.config.preserve_table_text && let Some(caption) = table_captions.get(&layout.id)
+            && tables.iter().any(|table| lh::table_owns_caption_edge_glyph(&b, caption, table))
+        {
+            skipped.push(ch);
+            continue;
+        }
         if !preserved_regions.is_empty() && !matches!(layout.name.as_str(),
             "table_caption" | "table_title" | "table_footnote" | "figure_caption" |
             "figure_title" | "chart_title" | "caption" | "caption_hybrid") {
@@ -1539,6 +1561,10 @@ fn process_page(
 
     for p in &mut paras {
         p.update(p.raw_layout_label != "journal_masthead_label")?;
+        if inputs.config.preserve_table_text && table_captions.contains_key(&p.layout_id)
+            && let Some(bounds) = &mut p.bounding_box {
+            for table in &tables { separate_table_caption(bounds, table); }
+        }
     }
     // Match metadata and word boundaries on the same spaced, normalized text
     // as translation. Raw glyphs may still contain ligatures such as ﬁ.
@@ -1731,6 +1757,38 @@ fn fix_overlap(
 #[cfg(test)]
 mod masthead_tests {
     use super::*;
+
+    #[test]
+    fn table_glyph_grazing_a_caption_stays_in_the_table() {
+        let table = BoundingBox { x: 10., y: 40., x2: 90., y2: 80. };
+        let caption = BoundingBox { x: 8., y: 24., x2: 95., y2: 42. };
+        let denominator = BoundingBox { x: 36., y: 41.8, x2: 38., y2: 45. };
+        let punctuation = BoundingBox { x: 36., y: 36., x2: 38., y2: 43. };
+        let shared = BoundingBox { x: 36., y: 40., x2: 38., y2: 42. };
+        assert!(lh::table_owns_caption_edge_glyph(&denominator, &caption, &table));
+        assert!(!lh::table_owns_caption_edge_glyph(&punctuation, &caption, &table));
+        assert!(!lh::table_owns_caption_edge_glyph(&shared, &caption, &table));
+        let above = BoundingBox { y: 79., y2: 95., ..caption };
+        let numerator = BoundingBox { y: 76., y2: 79.1, ..denominator };
+        assert!(lh::table_owns_caption_edge_glyph(&numerator, &above, &table));
+    }
+
+    #[test]
+    fn table_caption_bounds_stop_at_the_adjacent_table() {
+        let table = BoundingBox { x: 10., y: 40., x2: 90., y2: 80. };
+        let mut below = BoundingBox { x: 8., y: 24., x2: 95., y2: 43. };
+        let mut above = BoundingBox { x: 8., y: 78., x2: 95., y2: 91. };
+        let mut neighboring_column = BoundingBox { x: 93., x2: 150., ..below };
+        let mut embedded = BoundingBox { y: 50., y2: 70., ..below };
+        separate_table_caption(&mut below, &table);
+        separate_table_caption(&mut above, &table);
+        separate_table_caption(&mut neighboring_column, &table);
+        separate_table_caption(&mut embedded, &table);
+        assert_eq!((below.y, below.y2), (24., 40.));
+        assert_eq!((above.y, above.y2), (80., 91.));
+        assert_eq!((neighboring_column.y, neighboring_column.y2), (24., 43.));
+        assert_eq!((embedded.y, embedded.y2), (50., 70.));
+    }
 
     #[test]
     fn anchor_space_painted_over_ink_does_not_split_words_or_remove_real_gaps() {

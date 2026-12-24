@@ -144,8 +144,28 @@ pub fn process(
     flag: CancelFlag,
     monitor: Py<PyAny>,
 ) -> PyResult<()> {
-    let pages = stage::extract_document_facts(document);
     let root = crate::shared_context::root_from_handle(shared_context)?;
+    let page_offset = root.page_offset();
+    let selected_page_count = page_offset
+        + document
+            .pages()
+            .iter()
+            .map(|page| page.page_number().0 as usize)
+            .max()
+            .unwrap_or(0)
+        + 3;
+    let mut selected_pages = vec![false; selected_page_count];
+    for page_number in 1..selected_page_count {
+        selected_pages[page_number] = config
+            .call_method1("should_translate_source_page", (page_number,))?
+            .extract::<bool>()?;
+    }
+    let pages = stage::extract_document_facts(
+        document,
+        &root.math_index(document),
+        page_offset,
+        |page_number| selected_pages[page_number],
+    );
     let lang_out = config.getattr("lang_out")?.extract::<String>()?;
     let workers = config
         .getattr("term_pool_max_workers")?

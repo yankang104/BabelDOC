@@ -30,21 +30,43 @@ class PageCountStrategy(BaseSplitStrategy):
     def determine_split_points(self, config) -> list[SplitPoint]:
         from pymupdf import Document
 
-        with Document(str(config.input_file)) as doc:
-            total_pages = doc.page_count
+        from babeldoc import _rust_il
+
+        def edge_text(page, *, last):
+            blocks = page.get_text("blocks", sort=True)
+            for block in reversed(blocks) if last else blocks:
+                text = block[4].strip()
+                if (
+                    block[6] == 0
+                    and any(letter.isalpha() for letter in text)
+                    and _rust_il.is_translation_boundary_prose(text)
+                ):
+                    return text
+            return ""
+
+        def splits_sentence(boundary):
+            if boundary == doc.page_count or not (
+                config.should_translate_page(boundary) and config.should_translate_page(boundary + 1)
+            ):
+                return False
+            left = edge_text(doc[boundary - 1], last=True)
+            right = edge_text(doc[boundary], last=False)
+            return left and right and _rust_il.split_interrupts_sentence(left, right)
 
         split_points = []
-        current_page = 0
-
-        while current_page < total_pages:
-            end_page = min(current_page + self.max_pages_per_part, total_pages)
-            split_points.append(
-                SplitPoint(
-                    start_page=current_page,
-                    end_page=end_page - 1,  # end_page is inclusive
-                )
-            )
-            current_page = end_page
+        with Document(str(config.input_file)) as doc:
+            start = 0
+            while start < doc.page_count:
+                target = min(start + self.max_pages_per_part, doc.page_count)
+                boundary = target
+                while boundary > start and splits_sentence(boundary):
+                    boundary -= 1
+                if boundary == start:
+                    boundary = target + 1
+                    while splits_sentence(boundary):
+                        boundary += 1
+                split_points.append(SplitPoint(start, boundary - 1))
+                start = boundary
 
         return split_points
 

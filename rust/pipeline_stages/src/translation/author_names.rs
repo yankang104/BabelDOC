@@ -66,8 +66,9 @@ fn masked(input: &TranslateInput) -> String {
                 let mut mask = " ".repeat(token.len());
                 // A linked superscript can absorb the comma and following space.
                 // Keep a delimiter in the parsing view only, never in the output.
-                if let InputPlaceholder::Formula(f) = placeholder
-                    && f.source_chars.trim_end().ends_with([',', ';', '，', '；'])
+                if let InputPlaceholder::Formula(mark) = placeholder
+                    && (mark.source_chars.trim_end().ends_with([',', ';', '，', '；'])
+                        || mark.source_chars.split(',').all(|part| MARK.is_match(part.trim())))
                 {
                     mask.replace_range(..1, ",");
                 }
@@ -171,20 +172,75 @@ pub fn detect<'a>(
     page: &[ParagraphFacts],
     input: impl Fn(usize) -> Option<&'a TranslateInput>,
 ) -> Option<Byline> {
-    page.iter().enumerate().filter(|(_, p)| {
-        (p.title
-            || matches!(
-                p.layout_label.as_deref(),
-                Some("doc_title" | "title_hybrid")
-            ))
-            && !p.invisible_metadata
-            && p.unicode.as_deref().is_some_and(|s| {
-                s.split_whitespace().count() >= 2
-                    && !matches!(s.trim().to_ascii_lowercase().as_str(), "article information" | "graphical abstract")
-                    && s.chars().any(char::is_alphabetic)
-                    && !s.trim_start().starts_with(|c: char| c.is_ascii_digit())
-            })
-    }).find_map(|(title_index, title)| detect_after_title(page, title_index, title, &input))
+    page.iter().enumerate().filter(|(_, paragraph)| article_title(paragraph))
+        .find_map(|(title_index, title)| detect_after_title(page, title_index, title, &input))
+}
+
+fn article_title(paragraph: &ParagraphFacts) -> bool {
+    static SECTION_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*\d+(?:\.\d+)*[.)]?(?:\s|$)").unwrap()
+    });
+    (paragraph.title || matches!(paragraph.layout_label.as_deref(), Some("doc_title" | "title_hybrid")))
+        && !paragraph.invisible_metadata
+        && paragraph.unicode.as_deref().is_some_and(|text| {
+            text.split_whitespace().count() >= 2
+                && !matches!(text.trim().to_ascii_lowercase().as_str(), "article information" | "graphical abstract")
+                && text.chars().any(char::is_alphabetic)
+                && !SECTION_NUMBER.is_match(text)
+        })
+}
+
+pub fn reading_byline<'a>(
+    page: &[ParagraphFacts],
+    input: impl Fn(usize) -> Option<&'a TranslateInput>,
+) -> Option<Byline> {
+    static ORGANIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\d*†‡∗,\s]*(?:\p{Lu}[\p{L}.'’\-]*\s+){0,6}(?i:university|department|faculty|institute|laborator(?:y|ies)|school|college|academy|hospital|corporation|inc|ltd)\b").unwrap()
+    });
+    static CONTACT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:correspondence|corresponding author|contributing authors?|e-?mail)\s*[:：]|\S+@\S+\.\S+").unwrap()
+    });
+    static BODY_START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:abstract|keywords?|introduction|summary|background|highlights)\b").unwrap()
+    });
+    let title_index = page.iter().position(article_title)?;
+    let title = &page[title_index];
+    let mut group = detect_after_title(page, title_index, title, &input).unwrap_or_else(|| Byline {
+        title: title.unicode.clone().unwrap(),
+        rows: Vec::new(),
+        affiliation: String::new(),
+    });
+    let mut pending_names = Vec::new();
+    let mut in_header = true;
+    for (index, paragraph) in page.iter().enumerate().skip(title_index + 1) {
+        let label = paragraph.layout_label.as_deref().unwrap_or_default();
+        let text = paragraph.unicode.as_deref().unwrap_or_default();
+        if paragraph.title || BODY_START.is_match(text) || biography_name(text).is_some()
+            || !(candidate_label(label) || matches!(label, "affiliation" | "footnote" | "footnote_hybrid"))
+        {
+            in_header = false;
+            pending_names.clear();
+            continue;
+        }
+        if group.rows.iter().any(|(position, _)| *position == index) {
+            continue;
+        }
+        let organization = ORGANIZATION.is_match(text);
+        let contact = CONTACT.is_match(text);
+        if matches!(label, "author" | "authors" | "author_info_hybrid" | "affiliation")
+            || (in_header && organization && !text.contains(". "))
+            || (contact && (organization || label.starts_with("footnote") || in_header))
+        {
+            group.rows.append(&mut pending_names);
+            group.rows.push((index, Vec::new()));
+        } else if in_header && parse_row(text, text).is_some() {
+            pending_names.push((index, Vec::new()));
+        } else {
+            in_header = false;
+            pending_names.clear();
+        }
+    }
+    (!group.rows.is_empty()).then_some(group)
 }
 
 fn detect_after_title<'a>(
@@ -334,6 +390,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reading_scope_keeps_multicolumn_contacts_local_and_preserves_article_content() {
+        let page = [
+            "2D and 3D Reconstruction of Tidal Flow",
+            "Anne James∗",
+            "Coastal University anne@example.org",
+            "Marc Johnson Marine Systems, Inc. marc@example.org",
+            "Sarah Cole Institute of Information Engineering sarah@example.org",
+            "Abstract",
+            "A university team examined water flow.",
+            "John Wells received a degree from Coastal University.",
+            "Marine Laboratory, Coastal University. Correspondence to lab@example.org",
+        ].into_iter().enumerate().map(|(index, text)| ParagraphFacts {
+            debug_id: Some(index.to_string()),
+            unicode: Some(text.to_owned()),
+            layout_label: Some("plain text".into()),
+            title: matches!(index, 0 | 5),
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        let byline = reading_byline(&page, |_| None).unwrap();
+        assert_eq!(byline.rows.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 2, 3, 4, 8]);
+        let batches = crate::translation::llm_only::plan_batches(&[page], 1);
+        let submitted = batches.iter().flat_map(|batch| batch.paragraphs.iter().map(|id| id.index));
+        assert_eq!(submitted.collect::<Vec<_>>(), [0, 5, 6, 7]);
+    }
+
+    #[test]
     fn detects_extracted_bylines_with_lost_spaces_and_publisher_separators() {
         for (text, expected) in [
             ("Mochitha Vijayan , S. S. Sridhar, and DhinakaranVijayalakshmi", 3),
@@ -352,6 +434,24 @@ mod tests {
             let group = detect(&page, |_| None).unwrap_or_else(|| panic!("{text}"));
             assert_eq!(group.rows[0].1.len(), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn affiliation_numbers_separate_names_without_becoming_part_of_the_names() {
+        use super::super::ordinary::inline_placeholder;
+        let row = TranslateInput {
+            text: "Nora Bell{1:1} Iris Cole{2:2} Jean Reed{3:1} Alex Wu{4:3}".into(),
+            placeholders: ["1", "2", "1", "3"].into_iter().enumerate().map(|(index, value)| {
+                InputPlaceholder::Formula(inline_placeholder("", index as i64 + 1, index, value, value))
+            }).collect(),
+            original_tokens: Vec::new(),
+        };
+        let names = parse_row(&row.text, &masked(&row)).unwrap();
+        assert_eq!(names.iter().map(|name| name.source.as_str()).collect::<Vec<_>>(),
+                   ["Nora Bell", "Iris Cole", "Jean Reed", "Alex Wu"]);
+        let targets = ["贝尔", "科尔", "里德", "吴"].map(str::to_owned);
+        assert_eq!(reconstruct(&row.text, &names, &targets, &HashSet::new()).unwrap().text,
+                   "贝尔{1:1} 科尔{2:2} 里德{3:1} 吴{4:3}");
     }
 
     #[test]

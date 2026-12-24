@@ -314,6 +314,13 @@ fn standalone_variable(text: &str, term: regex::Match<'_>, distinct_style: bool)
     }
     let before = &text[..term.start()];
     let after = &text[term.end()..];
+    if matches!(symbol, "s" | "d" | "m" | "t")
+        && let Some(stem) = before.trim_end().strip_suffix(['‘', '’', '\''])
+        && stem.trim_end().ends_with(|glyph: char| glyph.is_ascii_alphabetic())
+        && !distinct_style
+    {
+        return false;
+    }
     if matches!(symbol, "a" | "A" | "I") {
         static QUANTITY_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"(?i)\b(?:current|intensity|amplitude|acceleration|area|matrix|parameter|variable|coefficient|constant|vector|scalar|value)\s+$").unwrap()
@@ -2812,6 +2819,16 @@ mod layout_regression_tests {
         extend_inline_protection(&characters, &mut protected, &vec![false; characters.len()],
             &styles, false, false, &[], &mut vec![Vec::new(); characters.len()]);
         assert!(!protected.contains(&true));
+    }
+
+    #[test]
+    fn english_suffixes_after_typeset_apostrophes_remain_prose() {
+        for text in ["The model ‘s output varies.", "It ‘d help.", "I ‘m ready.", "We don ‘t know.", "Their model ’ s output varies."] {
+            let (styles, characters) = make_line(text);
+            assert!(protected_objects(styles, characters).is_empty(), "{text}");
+        }
+        let (styles, characters) = make_line("The variable s is constant.");
+        assert_eq!(protected_objects(styles, characters), ["s"]);
     }
 
     #[test]

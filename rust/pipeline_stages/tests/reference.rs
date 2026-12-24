@@ -25,6 +25,59 @@ fn bibliography_quantities_keep_their_units_and_decimal_parts() {
 }
 
 #[test]
+fn bibliography_author_names_can_contain_masked_glyph_anchors() {
+    let source = "[8] Cand        es, E.J., Fernandez-Granda, C.: Towards a mathematical theory of superresolution.";
+    let fields: Vec<_> = reference_metadata_ranges(source)
+        .into_iter()
+        .map(|range| &source[range])
+        .collect();
+    assert_eq!(fields, ["[8] Cand        es, E.J., Fernandez-Granda, C."]);
+}
+
+#[test]
+fn bibliography_initials_and_surnames_stop_before_the_unquoted_title() {
+    for authors in [
+        "[12] E. Stone, J. P. Brown, and L. Campos.",
+        "            A.-L. Fu and S. van Dijk.",
+        "S. Moreno-Díaz et al.",
+        "J. Blake.",
+    ] {
+        let entry = format!("{authors} Measuring waves in shallow water. Journal, 2020.");
+        let fields: Vec<_> = reference_metadata_ranges(&entry)
+            .into_iter().map(|range| &entry[range]).collect();
+        assert_eq!(fields, [authors, "2020"]);
+    }
+    assert!(reference_metadata_ranges("Supplementary materials. Research notes.").is_empty());
+}
+
+#[test]
+fn bibliography_keeps_complete_dates_in_one_field() {
+    for date in ["28 September 2015", "1 May 2022", "September 28, 2015", "12–14 Feb. 2023", "November 2019", "Jun.2024"] {
+        let source = format!("Annual meeting, Brazil, {date}; p. 96343Z.");
+        let fields: Vec<_> = reference_metadata_ranges(&source).into_iter().map(|range| &source[range]).collect();
+        assert_eq!(fields, [date, "p. 96343Z"]);
+    }
+}
+
+#[test]
+fn bibliography_keeps_the_dot_in_a_paper_code_suffix_after_a_glyph_anchor() {
+    let source = "Conference, paper          .7.11. Proceedings, 2024.";
+    let fields: Vec<_> = reference_metadata_ranges(source)
+        .into_iter().map(|range| &source[range]).collect();
+    assert_eq!(fields, [".7.11", "2024"]);
+}
+
+#[test]
+fn bibliography_author_names_with_masked_diacritics_stay_protected() {
+    let authors = "Apicella, A., Donnarumma, F., Isgro             , F., Prevete, R.";
+    let entry = format!("{authors}: A survey on modern trainable activation functions. Neural Networks 138, 14–32 (2021)");
+    let fields: Vec<_> = reference_metadata_ranges(&entry)
+        .into_iter().map(|range| &entry[range]).collect();
+    assert_eq!(fields.first(), Some(&authors));
+    assert!(fields.contains(&"2021"));
+}
+
+#[test]
 fn bibliography_preserves_year_suffixes_article_codes_and_volume_series() {
     for (source, expected) in [
         ("Seasonal change. Journal 12, e4827 (2019b).", vec!["12", "e4827", "2019b"]),

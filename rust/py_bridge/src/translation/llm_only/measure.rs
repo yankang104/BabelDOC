@@ -78,7 +78,6 @@ impl<'doc> PassageMeasure<'doc> {
             else {
                 continue;
             };
-            let source = &item.sources[owner];
             let glyphs = |text: &str| {
                 text.chars()
                     .map(|character| self.glyph(fragment, character))
@@ -90,12 +89,12 @@ impl<'doc> PassageMeasure<'doc> {
                 let range = &accepted.pieces[owner];
                 let mut cursor = range.start;
                 for (span, index) in &accepted.markers {
-                    if !source.markers.contains(index) {
+                    if !range.contains(&span.start) {
                         continue;
                     }
                     width += glyphs(&accepted.text[cursor..span.start]);
                     width += self.marker(
-                        fragment,
+                        item.sources[item.owner(*index)].fragment,
                         &item.input.placeholders[*index],
                         &accepted.text[span.clone()],
                     );
@@ -120,6 +119,7 @@ impl<'doc> PassageMeasure<'doc> {
         items: &[PassageItem],
         accepted: &[Option<AcceptedItem>],
         id: usize,
+        can_move: impl Fn(usize, usize) -> bool,
     ) -> Result<Vec<Range<usize>>, PaginationError> {
         let item = &items[id];
         let reply = accepted[id].as_ref().expect("accepted passage");
@@ -163,9 +163,34 @@ impl<'doc> PassageMeasure<'doc> {
                 self.space(fragment, weight as f64, prefix, suffix, requires_text)
             })
             .collect::<Vec<_>>();
-        paginate(&reply.text, &spaces, &spans, |owner, character| {
+        let measure = |owner: usize, character| {
             self.glyph(item.sources[owner].fragment, character)
-        })
+        };
+        let original = paginate(&reply.text, &spaces, &spans, measure);
+        if original.is_ok() || spaces.len() != 2 {
+            return original;
+        }
+        let mut boundaries = (0..=spans.len()).collect::<Vec<_>>();
+        boundaries.sort_by_key(|&boundary| {
+            spans.iter().enumerate().filter(|(position, span)| {
+                span.owner != usize::from(*position >= boundary)
+            }).count()
+        });
+        for boundary in boundaries {
+            let mut assigned = spans.clone();
+            let compatible = assigned.iter_mut().enumerate().all(|(position, span)| {
+                let target = usize::from(position >= boundary);
+                if target == span.owner {
+                    return true;
+                }
+                span.owner = target;
+                can_move(reply.markers[position].1, target)
+            });
+            if compatible && let Ok(pieces) = paginate(&reply.text, &spaces, &assigned, measure) {
+                return Ok(pieces);
+            }
+        }
+        original
     }
 
     fn space(

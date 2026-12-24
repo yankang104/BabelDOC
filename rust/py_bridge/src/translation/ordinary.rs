@@ -16,14 +16,14 @@ use babeldoc_ir::{
     ParagraphOrigin, PassthroughReason, RenderScope, SkipTranslationReason, StylesAndFormulasCharacter,
     StylesAndFormulasIrDocument, StylesAndFormulasIrPage, StylesAndFormulasParagraph,
     StylesAndFormulasParagraphContent, TranslationIrDocument, TranslationParagraph, TranslationPath,
-    UnicodeDecodeStatus, XobjId, push_graphic_ops,
+    XobjId, push_graphic_ops,
 };
 use babeldoc_pipeline_stages::shared::layout_helper::{is_same_style_except_font, reference_entry_label};
-use babeldoc_pipeline_stages::stages::styles_and_formulas::is_named_identifier;
-use babeldoc_pipeline_stages::translation::{formula_text, reference};
+use babeldoc_pipeline_stages::translation::reference;
 use babeldoc_pipeline_stages::translation::math_request::{MathRequest, ReadOnlyMath, context_tokens};
 use babeldoc_pipeline_stages::translation::ordinary::{
-    self as stage, build_content_filter_hint_paragraph,
+    self as stage, build_content_filter_hint_paragraph, character_fragments, compose_input_text,
+    InputTextPart, raw_character_text, sf_char_text,
     build_passthrough_outcome, build_skipped_translation_outcome,
 };
 use babeldoc_pipeline_stages::translation::paragraph_helpers::{is_pure_numeric_text, preserve_source_text, preserve_symbol_paragraph};
@@ -152,35 +152,6 @@ pub(crate) fn legacy_pattern(service: &Bound<'_, PyAny>, method: &str) -> PyResu
     }
 }
 
-fn char_decode_text(decode: &UnicodeDecodeStatus) -> String {
-    match decode {
-        UnicodeDecodeStatus::Decoded { text } => text.clone(),
-        UnicodeDecodeStatus::FallbackCid { cid } => format!("(cid:{cid})"),
-    }
-}
-
-fn sf_char_text(ch: &StylesAndFormulasCharacter) -> String {
-    match ch.payload() {
-        babeldoc_ir::StylesAndFormulasCharacterPayload::SourceGlyph { decode, .. } => {
-            char_decode_text(decode)
-        }
-        babeldoc_ir::StylesAndFormulasCharacterPayload::SyntheticSpace { .. } => " ".to_owned(),
-    }
-}
-
-pub(crate) fn character_text(values: &[StylesAndFormulasCharacter]) -> String {
-    let parts = character_fragments(values);
-    compose_input_text(&parts)
-}
-
-fn raw_character_text(characters: &[StylesAndFormulasCharacter]) -> String {
-    characters
-        .iter()
-        .map(sf_char_text)
-        .collect::<Vec<_>>()
-        .concat()
-}
-
 fn paragraph_unicode(paragraph: &StylesAndFormulasParagraph, formulas: &FormulaPool) -> String {
     let mut parts = Vec::new();
     for composition in paragraph.content() {
@@ -237,7 +208,7 @@ fn build_input(
     patterns: &stage::PlaceholderPatterns,
     allow_rich: bool,
     font_styles: &HashMap<String, SourceFontStyle>,
-    unicode_override: Option<&str>,
+    unicode: &str,
     deferred_missing_font_style: &mut Option<FontStyleLookupError>,
     ineligible_reason: &mut Option<IneligibleReason>,
 ) -> PyResult<Option<stage::TranslateInput>> {
@@ -247,18 +218,14 @@ fn build_input(
         *ineligible_reason = Some(IneligibleReason::EmptyComposition);
         return Ok(None);
     }
-    let unicode = unicode_override
-        .map(str::to_owned)
-        .or_else(|| paragraph.unicode().clone())
-        .unwrap_or_default();
-    if is_pure_numeric_text(&unicode) {
+    if is_pure_numeric_text(unicode) {
         *ineligible_reason = Some(IneligibleReason::PureNumeric);
         return Ok(None);
     }
     let formula_only = content
         .iter()
         .all(|item| matches!(item, StylesAndFormulasParagraphContent::Formula { .. }));
-    if formula_only || (!unicode.is_empty() && python_isspace(&unicode)) {
+    if formula_only || (!unicode.is_empty() && python_isspace(unicode)) {
         *ineligible_reason = Some(if composition_len == 1 && formula_only {
             IneligibleReason::SingleFormulaOrUnicode
         } else {
@@ -275,7 +242,7 @@ fn build_input(
         return Ok(None);
     }
     let originals =
-        stage::original_placeholder_tokens(regex, patterns, &unicode).map_err(access)?;
+        stage::original_placeholder_tokens(regex, patterns, unicode).map_err(access)?;
     let layout = match paragraph.origin() {
         ParagraphOrigin::DocumentText { raw_layout_label, .. } => Some(raw_layout_label.as_str()),
         ParagraphOrigin::ContentFilterHint { .. } => None,
@@ -285,7 +252,7 @@ fn build_input(
         match &content[0] {
             StylesAndFormulasParagraphContent::StyledSourceText { .. } => {
                 return Ok(Some(stage::TranslateInput {
-                    text: unicode,
+                    text: unicode.to_owned(),
                     placeholders: vec![],
                     original_tokens: originals,
                 }));
@@ -299,82 +266,35 @@ fn build_input(
 
     let mut parts = Vec::new();
     let mut placeholders = Vec::new();
-    let mut next_id = (paragraph.id().0 as i64) * 1000 + (absolute_page as i64) * 1_000_000 + 1;
-    let mut next_index = 0;
-    for group in content.chunk_by(|_, current| matches!(current,
-        StylesAndFormulasParagraphContent::Formula { id } if page.formulas().get(*id).continues_previous)) {
-        let index = next_index;
-        next_index += group.len();
-        match &group[0] {
-            StylesAndFormulasParagraphContent::Formula { id } => {
-                let formula = page.formulas().get(*id);
-                let mut last = formula;
-                let mut hint_source = !formula.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
-                let is_list_marker = formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::ListMarker);
-                let mut source_chars = if is_list_marker {
-                    raw_character_text(&formula.characters)
-                } else if formula.protection_reasons.contains(&babeldoc_ir::FormulaProtectionReason::SpacedDecimal) {
-                    raw_character_text(&formula.characters).replacen(". ", ".", 1)
-                } else {
-                    character_text(&formula.characters)
-                };
-                let mut expression = if group.len() > 1 {
-                    formula.expression.clone()
-                } else {
-                    formula_text::inline_value(formula, page.styles(), &source_chars)
-                };
-                for continuation in &group[1..] {
-                    let StylesAndFormulasParagraphContent::Formula { id } = continuation else { unreachable!() };
-                    last = page.formulas().get(*id);
-                    hint_source &= !last.characters.iter().any(|glyph| is_cid_placeholder(&sf_char_text(glyph)));
-                    source_chars.push_str(&character_text(&last.characters));
-                    expression = expression.zip(last.expression.as_ref()).map(|(mut head, tail)| {
-                        head.push(' ');
-                        head.push_str(tail);
-                        head
-                    });
-                }
-                let show_value = patterns.inline_values && !is_list_marker && hint_source
-                    && (!is_reference || is_named_identifier(source_chars.trim()));
-                let mut placeholder = if show_value && let Some(value) = expression {
-                    stage::inline_placeholder(&unicode, next_id, index, &source_chars, &value)
-                } else {
-                    stage::formula_placeholder(
-                        regex,
-                        &unicode,
-                        next_id,
-                        index,
+    let (source_parts, first_style_id) = stage::paragraph_parts(paragraph, page.formulas(), absolute_page);
+    let mut next_id = if patterns.inline_values {
+        first_style_id
+    } else {
+        stage::first_marker_id(paragraph, absolute_page)
+    };
+    for part in source_parts {
+        match part {
+            stage::ParagraphPart::Space => parts.push(InputTextPart::Text(" ".into())),
+            stage::ParagraphPart::Protected(mut marker) => {
+                if !patterns.inline_values {
+                    let range = marker.composition_range;
+                    marker = stage::formula_placeholder(
+                        regex, unicode, next_id, range.start,
                         |id| placeholder_result(service, "get_formular_placeholder", &id.to_string()),
-                        source_chars,
-                        hint_source,
-                        is_list_marker,
-                    ).map_err(access)?
-                };
-                placeholder.composition_range.end = next_index;
-                next_id = placeholder.id + 1;
-                let mut marker = placeholder.token.clone();
-                if show_value {
-                    if formula.characters.first().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
-                        marker.insert(0, ' ');
-                    }
-                    if last.characters.last().is_some_and(|glyph| sf_char_text(glyph).trim().is_empty()) {
-                        marker.push(' ');
-                    }
+                        marker.source_chars, marker.is_list_marker,
+                    ).map_err(access)?;
+                    marker.composition_range = range;
+                    next_id = marker.id + 1;
                 }
-                parts.push(InputTextPart::Text(marker));
-                placeholders.push(stage::InputPlaceholder::Formula(placeholder));
+                parts.push(InputTextPart::Text(marker.token.clone()));
+                placeholders.push(stage::InputPlaceholder::Formula(marker));
             }
-            StylesAndFormulasParagraphContent::StyledSourceText { value } => {
+            stage::ParagraphPart::Prose(index, value) => {
+                let next_index = index + 1;
                 let source_text = raw_character_text(value.characters());
-                if *value.literal_reference() {
-                    let placeholder=stage::formula_placeholder(regex,&unicode,next_id,index,
-                        |id| placeholder_result(service,"get_formular_placeholder",&id.to_string()),source_text,true,false)?;
-                    next_id=placeholder.id+1;parts.push(InputTextPart::Text(placeholder.token.clone()));
-                    placeholders.push(stage::InputPlaceholder::Formula(placeholder));continue;
-                }
                 let linked = value.characters().iter().any(|ch| ch.link_anchor_id().is_some_and(|id| id > 0));
                 let mut preserve_style = linked;
-                if allow_rich && let Some(base_id) = *paragraph.style() {
+                if allow_rich && !source_text.trim().is_empty() && let Some(base_id) = *paragraph.style() {
                     let run = page.styles().get(*value.style());
                     let base = page.styles().get(base_id);
                     let source_traits = |style: &CharacterStyle| {
@@ -414,7 +334,7 @@ fn build_input(
                     )?;
                     let placeholder = stage::rich_placeholder(
                         regex,
-                        &unicode,
+                        unicode,
                         next_id,
                         index,
                         |id| {
@@ -486,24 +406,6 @@ fn python_string_repr(value: &str) -> String {
     }
     result.push(quote);
     result
-}
-
-pub(crate) fn formula_hint(input: &stage::TranslateInput) -> Option<String> {
-    formula_hints_for(input.placeholders.iter())
-}
-
-pub(crate) fn formula_hints_for<'a>(placeholders: impl Iterator<Item = &'a stage::InputPlaceholder>) -> Option<String> {
-    let entries = placeholders
-        .filter_map(|placeholder| match placeholder {
-            stage::InputPlaceholder::Formula(formula) if formula.hint_source => Some(format!(
-                "{}: {}",
-                python_string_repr(&formula.token),
-                python_string_repr(&formula.source_chars)
-            )),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    (!entries.is_empty()).then(|| format!("{{{}}}", entries.join(", ")))
 }
 
 pub(crate) fn tracking_placeholders(
@@ -599,14 +501,13 @@ pub(crate) struct Job {
     pub(crate) title_paragraph: bool,
     pub(crate) token_count: usize,
     pub(crate) math_context: Option<serde_json::Value>,
+    pub(crate) displays: (Option<usize>, Option<usize>),
     pub(crate) title: Option<(String, String)>,
     pub(crate) local_title: Option<(String, String)>,
     pub(crate) eligible: bool,
     pub(crate) preserved: Option<PassthroughReason>,
     pub(crate) input: Option<stage::TranslateInput>,
-    pub(crate) fallback_input: Option<stage::TranslateInput>,
     pub(crate) missing_font_style: Option<FontStyleLookupError>,
-    pub(crate) fallback_missing_font_style: Option<FontStyleLookupError>,
     pub(crate) ineligible_reason: Option<IneligibleReason>,
     reference: Option<Arc<Vec<ReferenceFragment>>>,
 }
@@ -748,7 +649,6 @@ fn combine_reference_jobs(jobs: &mut [Job]) {
             }
             job.eligible = false;
             job.unicode_present = false;
-            job.fallback_input = None;
         }
         let Some(owner) = owner else { continue };
         let lead = &mut jobs[owner];
@@ -760,8 +660,7 @@ fn combine_reference_jobs(jobs: &mut [Job]) {
         lead.token_count = babeldoc_pipeline_stages::translation::token_count::count_tokens(&input.text);
         lead.tracker_unicode = source.clone();
         lead.text = source;
-        lead.input = Some(input.clone());
-        lead.fallback_input = Some(input);
+        lead.input = Some(input);
         lead.reference = Some(Arc::new(reference));
     }
 }
@@ -809,126 +708,6 @@ pub(crate) fn expanded_job_output<'a>(
         Some(fragments) => reference_outputs(fragments, output),
         None => vec![(job.page, job.paragraph, input, output.map(Cow::Borrowed))],
     }
-}
-
-#[derive(Clone)]
-enum InputTextPart {
-    Character {
-        text: String,
-        coords: Option<(f64, f64, f64, f64)>,
-    },
-    Text(String),
-}
-
-fn character_fragments(characters: &[StylesAndFormulasCharacter]) -> Vec<InputTextPart> {
-    characters
-        .iter()
-        .map(|character| {
-            let b = character.bounding_box();
-            InputTextPart::Character {
-                text: sf_char_text(character),
-                coords: Some((b.x, b.y, b.x2, b.y2)),
-            }
-        })
-        .collect()
-}
-
-fn python_whitespace(ch: char) -> bool {
-    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
-}
-
-fn normalize_character_text(text: &str) -> String {
-    let normalized = babeldoc_pipeline_stages::shared::layout_helper::normalize_unicode_nfkc(text);
-    let mut output = String::new();
-    let mut in_space = false;
-    for ch in normalized.chars() {
-        if python_whitespace(ch) {
-            if !in_space {
-                output.push(' ');
-            }
-            in_space = true;
-        } else {
-            output.push(ch);
-            in_space = false;
-        }
-    }
-    output
-}
-
-fn compose_input_text(parts: &[InputTextPart]) -> String {
-    let mut distances = parts
-        .windows(2)
-        .filter_map(|pair| match (&pair[0], &pair[1]) {
-            (
-                InputTextPart::Character {
-                    coords: Some((_, _, first_x2, _)),
-                    ..
-                },
-                InputTextPart::Character {
-                    coords: Some((second_x, _, _, _)),
-                    ..
-                },
-            ) => {
-                let distance = second_x - first_x2;
-                (distance > 1.0).then_some(distance)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    distances.sort_by(f64::total_cmp);
-    distances.dedup_by(|left, right| left == right);
-    let median = match distances.as_slice() {
-        [] => 1.0,
-        [only] => *only,
-        many => many[1],
-    };
-    let mut output = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        match part {
-            InputTextPart::Text(text) => output.push_str(text),
-            InputTextPart::Character { text, coords } => {
-                output.push_str(&normalize_character_text(text));
-                if text == " " {
-                    continue;
-                }
-                if let (
-                    Some((x, y, x2, y2)),
-                    Some(InputTextPart::Character {
-                        coords: Some((next_x, next_y, next_x2, next_y2)),
-                        text: next_text,
-                    }),
-                ) = (coords, parts.get(index + 1))
-                {
-                    let distance = next_x - x2;
-                    let char_height = (y2 - y).max(next_y2 - next_y);
-                    let char_width = (x2 - x).max(next_x2 - next_x);
-                    let newline = *next_y2 < *y || *next_x2 < *x - char_width * 10.0;
-                    let _ = char_height;
-                    if newline && output.strip_suffix(text).is_some_and(|left| {
-                        babeldoc_pipeline_stages::shared::layout_helper::split_word_at_line_end(left, text, next_text)
-                    }) {
-                        output.pop();
-                    } else if distance >= median || newline {
-                        output.push(' ');
-                    }
-                }
-            }
-        }
-    }
-    let mut collapsed = String::new();
-    let mut in_space = false;
-    for ch in output.chars() {
-        if python_whitespace(ch) {
-            if !in_space {
-                collapsed.push(' ');
-            }
-            in_space = true;
-        } else {
-            collapsed.push(ch);
-            in_space = false;
-        }
-    }
-    babeldoc_pipeline_stages::translation::python_semantics::python_strip(&collapsed).to_owned()
 }
 
 fn origin_fields(origin: &ParagraphOrigin) -> (Option<String>, Option<String>, bool) {
@@ -1062,6 +841,7 @@ pub(crate) fn collect(
                     debug_id,
                     token_count: 0,
                     math_context: None,
+                    displays: (None, None),
                     unicode_present: unicode.is_some(),
                     layout_label: label,
                     cid,
@@ -1077,9 +857,7 @@ pub(crate) fn collect(
                     local_title: recent.clone(),
                     eligible: false,
                     input: None,
-                    fallback_input: None,
                     missing_font_style: None,
-                    fallback_missing_font_style: None,
                     ineligible_reason: None,
                     preserved: None,
                     reference: None,
@@ -1127,11 +905,11 @@ pub(crate) fn collect(
                 let protected_source = math_index.is_display_part(absolute_page, paragraph_index)
                     || (!translatable_reference
                         && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text)));
-                let (input, fallback_input, fallback_missing_font_style) = if protected_source {
-                    (None, None, None)
+                let mut input = if protected_source {
+                    None
                 } else if vertical {
                     ineligible_reason = Some(IneligibleReason::VerticalText);
-                    (None, None, None)
+                    None
                 } else {
                     let paragraph_font_styles = font_styles.for_scope(paragraph.scope());
                     let input = build_input(
@@ -1144,31 +922,19 @@ pub(crate) fn collect(
                         patterns,
                         para_allow_rich,
                         paragraph_font_styles,
-                        Some(&text),
+                        &text,
                         &mut deferred_missing_font_style,
                         &mut ineligible_reason,
                     )?;
                     if !translatable_reference && let Some(prepared) = &input {
                         prepared.restore_word_spaces(&mut tracker_unicode);
                     }
-                    let mut deferred_fallback_font_style = None;
-                    let mut ignored_fallback_reason = None;
-                    let fallback_input = build_input(
-                        paragraph,
-                        page,
-                        absolute_page,
-                        document,
-                        service,
-                        regex,
-                        patterns,
-                        para_allow_rich,
-                        paragraph_font_styles,
-                        Some(&tracker_unicode),
-                        &mut deferred_fallback_font_style,
-                        &mut ignored_fallback_reason,
-                    )?;
-                    (input, fallback_input, deferred_fallback_font_style)
+                    input
                 };
+                let displays = math_index.adjacent_displays(absolute_page, paragraph_index);
+                if patterns.inline_values && displays.1.is_some() && let Some(prepared) = &mut input {
+                    prepared.append_display();
+                }
                 let eligible = input.is_some();
                 let math_context = if patterns.inline_values && eligible && !translatable_reference {
                     math_index.for_paragraph(absolute_page, paragraph_index)
@@ -1198,6 +964,7 @@ pub(crate) fn collect(
                     token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text)
                         + context_tokens(math_context.as_ref()),
                     math_context,
+                    displays,
                     unicode_present: !protected_source,
                     layout_label: label,
                     cid,
@@ -1213,9 +980,7 @@ pub(crate) fn collect(
                     local_title: recent.clone(),
                     eligible,
                     input,
-                    fallback_input,
                     missing_font_style: deferred_missing_font_style,
-                    fallback_missing_font_style,
                     ineligible_reason,
                     preserved: protected_source.then_some(PassthroughReason::ProtectedSource),
                     reference: None,
@@ -1227,6 +992,7 @@ pub(crate) fn collect(
                     debug_id,
                     token_count: 0,
                     math_context: None,
+                    displays: (None, None),
                     unicode_present: false,
                     layout_label: label,
                     cid,
@@ -1242,9 +1008,7 @@ pub(crate) fn collect(
                     local_title: recent.clone(),
                     eligible: false,
                     input: None,
-                    fallback_input: None,
                     missing_font_style: None,
-                    fallback_missing_font_style: None,
                     ineligible_reason: Some(IneligibleReason::EmptyComposition),
                     preserved: None,
                     reference: None,
@@ -1333,7 +1097,7 @@ pub fn process(
                 facts
             })
             .collect::<Vec<_>>();
-        if let Some(byline) = author_names::detect(&facts, |index| jobs[index].input.as_ref()) {
+        if let Some(byline) = author_names::reading_byline(&facts, |index| jobs[index].input.as_ref()) {
             for (index, _) in byline.rows {
                 jobs[index].eligible = false;
                 jobs[index].preserved = Some(PassthroughReason::AuthorLine);
@@ -1349,10 +1113,6 @@ pub fn process(
         .getattr("custom_system_prompt")
         .ok()
         .and_then(|v| v.extract::<String>().ok());
-    let add_formula_hint = config
-        .getattr("add_formula_placehold_hint")
-        .and_then(|value| value.extract::<bool>())
-        .unwrap_or(false);
     let auto_extract = config
         .getattr("auto_extract_glossary")?
         .extract::<bool>()
@@ -1370,7 +1130,6 @@ pub fn process(
         let context = stage::context_block(
             job.title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
             job.local_title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
-            add_formula_hint.then(|| formula_hint(input)).flatten().as_deref(),
             math_context,
         );
         stage::render_prompt(
@@ -1503,7 +1262,7 @@ pub fn process(
                     let src = &source_document.pages()[page].paragraphs()[paragraph];
                     let slot = &mut tracking.page[page].paragraph[paragraph];
                     let restored = text.as_deref().map(|reply| {
-                        ReadOnlyMath::restore_single(part, reply, context)
+                        ReadOnlyMath::from_contexts(context).check(part, reply).map(|()| reply)
                     }).transpose();
                     let (applied, failure) = match restored {
                         Ok(output) => apply_output(src, part, output.as_deref(), TranslationPath::Ordinary, slot)?,
@@ -1526,8 +1285,7 @@ pub fn process(
                         track.error_message = issue.code().into();
                         track.fallback_to_translate = can_retry;
                         if can_retry {
-                            let mut retry = MathRequest::new(input, job.math_context.clone());
-                            retry.shorten_copy_errors(input, reply);
+                            let retry = MathRequest::new(input, job.math_context.clone());
                             let prompt = single_prompt(&job, input, &retry.text, retry.context.as_ref());
                             slot.llm_translate_trackers.push(stage::LlmTracking { input: prompt.clone(), ..Default::default() });
                             job.token_count = retry.tokens();

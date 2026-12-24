@@ -301,14 +301,12 @@ fn allowed_ends(
     breaks: &[Break],
     spans: &[ProtectedSpan],
     fragment: usize,
-    count: usize,
 ) -> Range<usize> {
     let assigned = spans.partition_point(|span| span.owner <= fragment);
-    let mut earliest = fragment + 1;
-    let mut latest = breaks.len() - (count - fragment - 1);
-    if assigned > 0 {
-        earliest =
-            earliest.max(breaks.partition_point(|cut| cut.offset < spans[assigned - 1].range.end));
+    let mut earliest = 0;
+    let mut latest = breaks.len();
+    if let Some(required) = spans[..assigned].last() {
+        earliest = breaks.partition_point(|cut| cut.offset < required.range.end);
     }
     if assigned < spans.len() {
         latest =
@@ -331,7 +329,7 @@ pub fn paginate(
     }
     let glyphs = collect_glyphs(text, spans);
     let breaks = legal_breaks(text, &glyphs);
-    if breaks.len() <= fragments.len() {
+    if breaks.len() == 1 {
         return Err(PaginationError::NoLegalBreak);
     }
     let source_total: f64 = fragments.iter().map(|space| space.source_weight).sum();
@@ -341,7 +339,7 @@ pub fn paginate(
     let mut paths = Vec::new();
     let last = fragments.len() - 1;
     for (fragment, space) in fragments[..last].iter().enumerate() {
-        let ends = allowed_ends(&breaks, spans, fragment, fragments.len());
+        let ends = allowed_ends(&breaks, spans, fragment);
         let runs = measure_runs(&glyphs, &breaks, |glyph| measure(fragment, glyph));
         source_prefix += space.source_weight;
         let mut next = vec![None; breaks.len()];
@@ -350,10 +348,14 @@ pub fn paginate(
             let Some(cost) = cost else { continue };
             let mut flow = Flow::new(space, space.prefix_width);
             let mut gap = 0.;
-            for end in start + 1..ends.end {
-                let run = &runs[end - 1];
-                flow.place(gap, run);
-                gap = run.space_after;
+            for end in start..ends.end {
+                if end > start {
+                    let run = &runs[end - 1];
+                    flow.place(gap, run);
+                    gap = run.space_after;
+                } else if space.requires_text || space.prefix_width == 0. {
+                    continue;
+                }
                 if end < ends.start {
                     continue;
                 }
@@ -380,14 +382,14 @@ pub fn paginate(
     let space = &fragments[last];
     let mut flow = Flow::new(space, space.suffix_width);
     let mut best = None;
-    for start in (0..runs.len()).rev() {
-        let run = &runs[start];
-        let gap = if start + 1 == runs.len() {
-            0.
-        } else {
-            run.space_after
-        };
-        flow.place(gap, run);
+    for start in (0..=runs.len()).rev() {
+        if start < runs.len() {
+            let run = &runs[start];
+            let gap = if start + 1 == runs.len() { 0. } else { run.space_after };
+            flow.place(gap, run);
+        } else if space.requires_text || space.suffix_width == 0. {
+            continue;
+        }
         let Some(mut candidate) = previous[start] else {
             continue;
         };
@@ -511,6 +513,22 @@ mod tests {
         .unwrap();
         assert_eq!(&text[ranges[0].clone()], "甲{f1}");
         assert_eq!(&text[ranges[1].clone()], "乙<style>加粗</style>丙");
+    }
+
+    #[test]
+    fn sentence_ending_in_an_inline_formula_stays_before_the_next_sentence() {
+        let text = "结果为{7:x}。";
+        let protected = [protect(text, "{7:x}", 0, 2.)];
+        let following = FragmentSpace { suffix_width: 3., ..space(8.) };
+        assert_eq!(split(text, &[space(8.), following], &protected).unwrap(), [text, ""]);
+        let standalone = FragmentSpace { requires_text: true, ..following };
+        assert_eq!(split(text, &[space(8.), standalone], &protected), Err(PaginationError::NoLegalBreak));
+    }
+
+    #[test]
+    fn full_first_page_keeps_its_prefix_and_places_the_sentence_on_the_next_page() {
+        let preceding = FragmentSpace { prefix_width: 5., ..space(5.) };
+        assert_eq!(split("完整句子。", &[preceding, space(6.)], &[]).unwrap(), ["", "完整句子。"]);
     }
 
     #[test]

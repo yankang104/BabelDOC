@@ -52,7 +52,8 @@ struct Equation {
 struct ParagraphMath {
     section: usize,
     mentions: Vec<Mention>,
-    adjacent: Vec<usize>,
+    above: Vec<usize>,
+    below: Vec<usize>,
     symbols: Vec<String>,
 }
 
@@ -72,14 +73,17 @@ struct Definition {
 
 pub fn introduces_equation(text: &str) -> bool {
     static INTRODUCTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:[:：]|\b(?:as follows|(?:given|expressed|described|defined|obtained) by|(?:written|defined|expressed) as|yields?|we (?:get|obtain|have))|如下|可得)\s*$").unwrap()
+        Regex::new(r"(?i)(?:[:：,，]|\b(?:as follows|is|are|solving|so|we have that|where|(?:given|expressed|described|defined|obtained) by(?: the equation)?|(?:written|defined|expressed) as|yields?|we (?:get|obtain|have))|如下|可得)\s*$").unwrap()
     });
     INTRODUCTION.is_match(text)
 }
 
 pub fn explains_equation(text: &str) -> bool {
     static EXPLANATION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^\s*(?:(?:where|in which|here)\b|其中|式中)").unwrap());
+        LazyLock::new(|| {
+            Regex::new(r"(?i)^\s*[\p{M}\p{S}\p{P}\p{Lm}]*\s*(?:(?:where|in which|here|and|or)\b|其中|式中)")
+                .unwrap()
+        });
     EXPLANATION.is_match(text)
 }
 
@@ -108,7 +112,7 @@ impl MathIndex {
                 && location.0 + 1 == page_index
                 && let Some(first) = opening_equation(page, &equations)
             {
-                self.paragraphs.get_mut(&location).unwrap().adjacent.extend(
+                self.paragraphs.get_mut(&location).unwrap().below.extend(
                     equation_group(page, &equations, first, false)
                         .into_iter()
                         .map(|index| page_start + index),
@@ -164,12 +168,13 @@ impl MathIndex {
                             meaning,
                         });
                 }
-                let introduces = introduces_equation(text);
+                let introduces = is_body(paragraph.origin()) && introduces_equation(text);
                 for (applies, above) in [(explains, true), (introduces, false)] {
                     if applies
                         && let Some(equation) = adjacent_equation(page, &equations, bounds, above)
                     {
-                        item.adjacent.extend(
+                        let group = if above { &mut item.above } else { &mut item.below };
+                        group.extend(
                             equation_group(page, &equations, equation, above)
                                 .into_iter()
                                 .map(|index| page_start + index),
@@ -178,7 +183,8 @@ impl MathIndex {
                 }
                 if introduces
                     || !item.mentions.is_empty()
-                    || !item.adjacent.is_empty()
+                    || !item.above.is_empty()
+                    || !item.below.is_empty()
                     || !item.symbols.is_empty()
                 {
                     self.paragraphs.insert(location, item);
@@ -197,10 +203,8 @@ impl MathIndex {
                 (page_index, text.to_owned())
             });
             for equation in &mut equations {
-                if !equation.label.is_empty() {
-                    self.display_parts
-                        .extend(equation.parts.drain(..).map(|index| (page_index, index)));
-                }
+                self.display_parts
+                    .extend(equation.parts.drain(..).map(|index| (page_index, index)));
                 equation.section = headings
                     .iter()
                     .rev()
@@ -270,6 +274,13 @@ impl MathIndex {
         candidates.next().is_none().then_some(index)
     }
 
+    pub fn adjacent_displays(&self, page: usize, paragraph: usize) -> (Option<usize>, Option<usize>) {
+        let Some(item) = self.paragraphs.get(&(page, paragraph)) else {
+            return (None, None);
+        };
+        (item.above.first().copied(), item.below.first().copied())
+    }
+
     pub fn for_paragraph(&self, page_index: usize, paragraph_index: usize) -> Option<Value> {
         let location = (page_index, paragraph_index);
         let item = self.paragraphs.get(&location)?;
@@ -284,8 +295,7 @@ impl MathIndex {
         }
         let mut equations = Vec::new();
         let mut included = Vec::new();
-        let mut symbols = item.symbols.clone();
-        for &index in matches.iter().chain(&item.adjacent) {
+        for &index in matches.iter().chain(&item.above).chain(&item.below) {
             let equation = &self.equations[index];
             if included.contains(&index) {
                 continue;
@@ -295,22 +305,19 @@ impl MathIndex {
             };
             included.push(index);
             equations.push(json!({"label":equation.label, "lines":lines}));
-            for line in lines {
-                collect_symbols(line, &mut symbols);
-            }
         }
         if !equations.is_empty() {
             context.insert("equations".into(), Value::Array(equations));
         }
         let mut variables = Map::new();
-        for symbol in symbols {
-            let Some(definitions) = self.definitions.get(&symbol) else {
+        for symbol in &item.symbols {
+            let Some(definitions) = self.definitions.get(symbol) else {
                 continue;
             };
             if let Some(definition) = definitions.iter().rev().find(|definition| {
                 definition.section == item.section && definition.location < location
             }) {
-                variables.insert(symbol, Value::String(definition.meaning.clone()));
+                variables.insert(symbol.clone(), Value::String(definition.meaning.clone()));
             }
         }
         if !variables.is_empty() {
@@ -532,6 +539,27 @@ fn same_column(first: BoundingBox, second: BoundingBox) -> bool {
     first.x < second.x2 && second.x < first.x2
 }
 
+fn same_body_column(
+    page: &StylesAndFormulasIrPage,
+    paragraph: BoundingBox,
+    equation: BoundingBox,
+) -> bool {
+    if same_column(paragraph, equation) {
+        return true;
+    }
+    let mut left = paragraph.x;
+    let mut right = paragraph.x2;
+    for item in page.paragraphs().iter().filter(|item| is_body(item.origin())) {
+        if let Some(bounds) = item.bounding_box()
+            && (bounds.x - paragraph.x).abs() <= 40.0
+        {
+            left = left.min(bounds.x);
+            right = right.max(bounds.x2);
+        }
+    }
+    equation.x <= right + 24.0 && equation.x2 >= left - 24.0
+}
+
 fn opening_equation(page: &StylesAndFormulasIrPage, equations: &[Equation]) -> Option<usize> {
     let (index, first) = equations
         .iter()
@@ -592,7 +620,7 @@ fn adjacent_equation(
         .enumerate()
         .filter_map(|(index, equation)| {
             let gap = distance(equation.bounds);
-            (same_column(paragraph, equation.bounds) && (-3.0..=36.0).contains(&gap))
+            (same_body_column(page, paragraph, equation.bounds) && (-3.0..=36.0).contains(&gap))
                 .then_some((index, gap))
         })
         .min_by(|(_, first), (_, second)| first.total_cmp(second))?;
@@ -602,8 +630,8 @@ fn adjacent_equation(
         .filter_map(|item| *item.bounding_box())
         .any(|bounds| {
             let separation = distance(bounds);
-            same_column(paragraph, bounds)
-                && same_column(equations[index].bounds, bounds)
+            same_body_column(page, paragraph, bounds)
+                && same_body_column(page, equations[index].bounds, bounds)
                 && separation >= 0.0
                 && separation + (bounds.y2 - bounds.y) * 0.5 < gap
         });
@@ -981,7 +1009,7 @@ mod tests {
             (0, 4),
             ParagraphMath {
                 mentions: mentions.to_vec(),
-                adjacent: vec![2],
+                below: vec![2],
                 ..ParagraphMath::default()
             },
         );
@@ -1303,6 +1331,7 @@ mod tests {
         ));
         assert!(explains_equation("in which v is the velocity."));
         assert!(explains_equation("Where the parameter denotes speed."));
+        assert!(explains_equation("ˆ where the parameter denotes speed."));
         assert!(!explains_equation("The point where the force is applied."));
     }
 }

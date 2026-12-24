@@ -5,25 +5,31 @@ use babeldoc_pipeline_stages::translation::ordinary::{TranslateInput, parse_outp
 
 fn row(text: &str, layout: Option<&str>) -> RequestRow {
     RequestRow {
-        input: text.into(), layout_label: layout.map(str::to_owned), hint: None, math_context: None,
+        input: text.into(), layout_label: layout.map(str::to_owned), math_context: None,
     }
 }
 
 #[test]
-fn direct_equations_are_retained_when_the_batch_budget_requires_fewer_items() {
+fn display_equations_stay_out_of_requests_and_the_batch_budget() {
     use babeldoc_pipeline_stages::translation::{math_request::context_tokens, token_count::count_tokens};
 
     let context = serde_json::json!({
         "equations": [{"label": "(21)", "lines": ["u = v + w".repeat(44)]}],
-        "variables": {"v": "initial speed"},
+        "variables": {"v": "initial speed ".repeat(120)},
     });
     let text = "Use Equation (21).";
     let mut related = row(text, Some("plain text"));
     related.math_context = Some(context.clone());
     let serialized = batch_json(&[related, row("Independent sentence.", None)]);
     let items: serde_json::Value = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(items[0]["math_context"], context);
+    let visible = serde_json::json!({"variables":context["variables"]});
+    assert_eq!(items[0]["math_context"], visible);
     assert!(items[1].get("math_context").is_none());
+    assert_eq!(context_tokens(Some(&context)), context_tokens(Some(&visible)));
+    let mut local = row(text, None);
+    local.math_context = Some(serde_json::json!({"equations":context["equations"]}));
+    assert_eq!(context_tokens(local.math_context.as_ref()), 0);
+    assert!(!batch_json(&[local]).contains("math_context"));
     let paragraph = |index: usize, source: &str, math_tokens| ParagraphFacts {
         debug_id: Some(index.to_string()), unicode: Some(source.into()),
         layout_label: Some("plain text".into()), math_tokens, ..Default::default()
@@ -158,25 +164,13 @@ fn the_first_page_elsevier_masthead_title_is_submitted_between_its_labels() {
 }
 
 #[test]
-fn cross_column_pair_prompt_translates_the_continuation_as_one_sentence() {
-    let values = [
-        row(
-            "For optical fiber design, compared with the Gaussian profile at a certain",
-            Some("cross_column_body:0:start"),
-        ),
-        row(
-            "wavelength, the M-type fiber is easier to obtain FT beam",
-            Some("cross_column_body:0:continuation"),
-        ),
-    ];
-    let json_input = batch_json(&values);
+fn cross_column_prompt_receives_one_complete_sentence() {
+    let sentence = "For optical fiber design, the M-type fiber is easier to obtain at this wavelength.";
+    let json_input = batch_json(&[row(sentence, Some("cross_column_sentence"))]);
     let prompt = render_batch_prompt("", "Chinese", &json_input, "", None, None, &[], false);
-
-    assert!(json_input.contains("cross_column_body:0:start"));
-    assert!(json_input.contains("cross_column_body:0:continuation"));
-    assert!(prompt.contains(
-        "Translate each cross-column start/continuation pair as one continuous sentence."
-    ));
+    assert_eq!(json_input.matches("\"id\"").count(), 1);
+    assert!(prompt.contains(sentence));
+    assert!(!prompt.contains("start/continuation"));
 }
 
 #[test]
@@ -265,7 +259,7 @@ fn byline_marker_can_contain_a_separator_without_changing_the_link_or_duplicate_
             token: "{v2}".into(),
             pattern: String::new(),
             source_chars: "[2], ".into(),
-            hint_source: false, is_list_marker: false,
+            is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -445,7 +439,7 @@ fn garbage_output_is_rejected_for_measurement_placeholders() {
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "50 kΩ".into(),
-                    hint_source: true, is_list_marker: false,
+                    is_list_marker: false,
                 },
             ),
         ],
@@ -484,7 +478,7 @@ fn local_objects_follow_their_markers_in_translated_order() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true, is_list_marker: false,
+                    is_list_marker: false,
                 })
             })
             .collect(),
@@ -512,7 +506,7 @@ fn list_markers_and_leading_measurements_keep_distinct_roles() {
         text: "{v1} Inspect the sample".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "(iv)".into(), hint_source: true, is_list_marker: true,
+            source_chars: "(iv)".into(), is_list_marker: true,
         })],
         original_tokens: vec![],
     };
@@ -552,6 +546,17 @@ fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
 }
 
 #[test]
+fn plain_prose_does_not_carry_formula_instructions() {
+    let source = "Preserve complete sentences.";
+    let json = batch_json(&[row(source, Some("plain text"))]);
+    for prompt in [render_batch_prompt("", "zh", &json, source, None, None, &[], false),
+                   render_prompt("", "zh", "", "", source)] {
+        assert!(!prompt.contains("math_context"));
+        assert!(!prompt.contains("{id:original value}"));
+    }
+}
+
+#[test]
 fn batch_and_single_send_only_one_marked_sentence() {
     let input = "<style id='1'>An input layer</style> ({1:9} nodes), {2:4} hidden layers ({3:50} nodes in each layer) and an output layer ({4:4} nodes).";
     let json = batch_json(&[row(input, Some("figure_caption"))]);
@@ -572,7 +577,6 @@ fn only_complete_measurements_get_inline_values() {
     for value in ["4", "99.63%", "−2.5 mm", "1.2 × 10^−3", "50 μm", "3 nm/RIU"] {
         let marker = measurement_placeholder("", 17, 3, value).unwrap();
         assert_eq!(marker.token, format!("{{17:{value}}}"));
-        assert!(!marker.hint_source);
     }
     for value in ["x(cid:6)", "[22],", "2.", "x² + 4", "1{2}", "10.1234/5678", "2\nmm"] {
         assert!(measurement_placeholder("", 17, 3, value).is_none(), "{value}");
@@ -595,7 +599,10 @@ fn formulas_move_with_their_clauses_and_keep_the_original_pdf_object() {
     let parts = parse_output(&input, reply).unwrap();
     assert_eq!(parts[0], ParsedPart::Formula { composition_index: 6 });
     assert_eq!(parts[2], ParsedPart::Formula { composition_index: 3 });
-    for wrong in [reply.replace('≤', "≥"), reply.replace('−', ""), reply.replace("19:", "18:"),
+    for rewritten_value in [reply.replace('≤', "≥"), reply.replace('−', "")] {
+        assert!(parse_output(&input, &rewritten_value).is_some(), "{rewritten_value}");
+    }
+    for wrong in [reply.replace("19:", "18:"),
                   reply.replace("{18:x > 0}", ""), format!("{reply}{{18:x > 0}}"), format!("{reply}{{20:U}}")]
     {
         assert!(parse_output(&input, &wrong).is_none(), "{wrong}");
@@ -620,14 +627,15 @@ fn one_multiline_marker_restores_each_source_row_in_order_after_reordering() {
         ParsedPart::Formula { composition_index: 2 },
         ParsedPart::Formula { composition_index: 3 },
     ]);
-    for altered in ["{22:v}", "{22:v} 和 {21:F(x,y) =}", "{22:v} {21:F(x,y) = z+1} {21:F(x,y) = z+1}"] {
+    assert!(parse_output(&input, "{22:v} 和 {21:F(x,y) =}").is_some());
+    for altered in ["{22:v}", "{22:v} {21:F(x,y) = z+1} {21:F(x,y) = z+1}"] {
         assert!(parse_output(&input, altered).is_none());
     }
 }
 
 #[test]
-fn identical_values_bind_distinct_pdf_objects_and_reject_changed_markers() {
-    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder};
+fn identical_values_bind_distinct_pdf_objects_and_restore_changed_marker_values() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder, try_parse_output};
     let input = TranslateInput {
         text: "{2:4} hidden layers, output layer ({4:4} nodes)".into(),
         placeholders: [(2, 7), (4, 9)].into_iter().map(|(id, index)| {
@@ -638,7 +646,10 @@ fn identical_values_bind_distinct_pdf_objects_and_reject_changed_markers() {
     let parts = parse_output(&input, "输出层有{4:4}个节点，共{2:4}个隐藏层").unwrap();
     assert_eq!(parts[1], ParsedPart::Formula { composition_index: 9 });
     assert_eq!(parts[3], ParsedPart::Formula { composition_index: 7 });
-    for reply in ["{2:4}层，{4:5}个", "{2:4}层，4个", "{2:4}层，{2:4}{4:4}个", "{2:4}层，{4:4}个{9:5}", "{v2}层，{4:4}个"] {
+    let (restored, changed_parts) = try_parse_output(&input, "{2:4}层，{4:5}个").unwrap();
+    assert_eq!(restored, "{2:4}层，{4:4}个");
+    assert_eq!(changed_parts[2], ParsedPart::Formula { composition_index: 9 });
+    for reply in ["{2:4}层，4个", "{2:4}层，{2:4}{4:4}个", "{2:4}层，{4:4}个{9:5}", "{v2}层，{4:4}个"] {
         assert!(parse_output(&input, reply).is_none(), "{reply}");
     }
     let literal = TranslateInput { text: "Enter {7:4}".into(), placeholders: vec![], original_tokens: vec![] };
@@ -718,7 +729,7 @@ fn restore_word_spaces_keeps_the_original_number_boundaries() {
         text: "an input layer ({v1}nodes)".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 1..2, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "9".into(), hint_source: true, is_list_marker: false,
+            source_chars: "9".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -903,7 +914,7 @@ fn manual_terms_ignore_style_boundaries_protected_formulas_and_nested_matches() 
             }),
             InputPlaceholder::Formula(FormulaInput {
                 id: 2, composition_range: 2..3, token: "{v2}".into(), pattern: String::new(),
-                source_chars: "NaCl".into(), hint_source: true, is_list_marker: false,
+                source_chars: "NaCl".into(), is_list_marker: false,
             }),
         ],
         original_tokens: vec![],
@@ -929,7 +940,7 @@ fn caption_and_citation_markers_are_not_extra_measurements() {
                 token: format!("{{v{}}}", i + 1),
                 pattern: String::new(),
                 source_chars: value.into(),
-                hint_source: true, is_list_marker: false,
+                is_list_marker: false,
             }))
             .collect(),
         original_tokens: vec![],
@@ -946,7 +957,7 @@ fn count_words_can_be_written_as_digits_without_relaxing_measurement_checks() {
         text: "Nineteen holes, two elliptical, four modes at {v1}, group 31.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "1.282 μm".into(), hint_source: true, is_list_marker: false,
+            source_chars: "1.282 μm".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -979,7 +990,7 @@ fn a_styled_volume_next_to_an_abbreviation_is_not_a_decimal() {
         text: "<style id='1'>J. Forest Sci.</style><style id='2'>72</style>, 31–49. {v3} (2021).".into(),
         placeholders: vec![style(1, "J. Forest Sci."), style(2, "72"), InputPlaceholder::Formula(FormulaInput {
             id: 3, composition_range: 3..4, token: "{v3}".into(), pattern: String::new(),
-            source_chars: "https://doi.org/10.0000/abc.33".into(), hint_source: true, is_list_marker: false,
+            source_chars: "https://doi.org/10.0000/abc.33".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -1011,7 +1022,7 @@ fn chemical_subscripts_keep_their_formula_and_multiplicity() {
         text: "Al2O3, H2O and H2O at {v1}, .5 mm (No4).".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "23 °C".into(), hint_source: true, is_list_marker: false,
+            source_chars: "23 °C".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -1032,7 +1043,7 @@ fn number_diagnostics_share_the_quantity_validator_and_exclude_prose() {
         text: "Private experiment at {v1} and 4.2 nm, 4.2 nm.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
+            source_chars: "99.63%".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -1057,7 +1068,7 @@ fn only_one_unambiguous_adjacent_unit_expansion_is_recoverable() {
         text: "Efficiency was {v1}.".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 0..1, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "99.63%".into(), hint_source: true, is_list_marker: false,
+            source_chars: "99.63%".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };
@@ -1098,7 +1109,7 @@ fn reordered_measurements_still_pass() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true, is_list_marker: false,
+                    is_list_marker: false,
                 })
             })
             .collect(),
@@ -1122,7 +1133,7 @@ fn tampered_or_dropped_measurement_fails() {
                     token: format!("{{v{id}}}"),
                     pattern: String::new(),
                     source_chars: value.into(),
-                    hint_source: true, is_list_marker: false,
+                    is_list_marker: false,
                 })
             })
             .collect(),
@@ -1148,7 +1159,7 @@ fn duplicate_same_token_markers_advance_to_the_next_occurrence() {
                     token: "{v1}".into(),
                     pattern: String::new(),
                     source_chars: "99.63%".into(),
-                    hint_source: true, is_list_marker: false,
+                    is_list_marker: false,
                 })
             })
             .collect(),
@@ -1210,7 +1221,7 @@ fn recover_only_whitespace_styles_attached_to_an_identifiable_object() {
         text: "Fig. {v1}<style id='2'> </style>Test samples".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 1..2, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "4.".into(), hint_source: true, is_list_marker: false,
+            source_chars: "4.".into(), is_list_marker: false,
         }), style(2, "   ")],
         original_tokens: vec![],
     };
@@ -1239,7 +1250,7 @@ fn bind_an_unambiguous_decimal_literal_back_to_its_source_glyphs() {
         text: "Creative Commons Attribution {v1}International License".into(),
         placeholders: vec![InputPlaceholder::Formula(FormulaInput {
             id: 1, composition_range: 3..4, token: "{v1}".into(), pattern: String::new(),
-            source_chars: "4.0".into(), hint_source: true, is_list_marker: false,
+            source_chars: "4.0".into(), is_list_marker: false,
         })],
         original_tokens: vec![],
     };

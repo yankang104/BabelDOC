@@ -304,9 +304,9 @@ class ScientificLayoutTest(unittest.TestCase):
             [
                 (20, 40, 10, "Coastlines: (a) a beach; (b) a cliff."),
             ],
-            [("(a)", "(一种)"), ("a beach", "海滩"), ("a cliff", "悬崖")],
+            [("a beach", "海滩"), ("a cliff", "悬崖")],
         )
-        self.assertNotIn("(a)", " ".join(inputs))
+        self.assertRegex(inputs[0], r"\{\d+:\(a\)\} a beach; \{\d+:\(b\)\} a cliff")
         self.assertRegex("".join(text.split()), r"\(a\)海滩.*\(b\)悬崖")
 
     def test_subfigure_with_numeric_scripts_keeps_both_baselines(self):

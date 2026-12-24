@@ -5,8 +5,7 @@ use super::math_context::{
 use super::ordinary::{InputPlaceholder, OutputError, TranslateInput};
 use super::passage::{PassageItem, SourceRange};
 use super::token_count::count_tokens;
-use serde_json::{Value, json};
-use std::borrow::Cow;
+use serde_json::Value;
 
 pub struct MathRequest {
     pub text: String,
@@ -36,14 +35,11 @@ impl MathRequest {
                 continue;
             };
             let whole = part.covers_paragraph(input);
-            let mut scope = PassageMath::from_part(input, item, position, part);
+            let scope = PassageMath::from_part(input, item, position, part);
             if let Some(references) = context["equations"].as_array() {
                 for equation in references {
                     if !whole && !scope.includes(equation["label"].as_str().unwrap()) {
                         continue;
-                    }
-                    for line in equation["lines"].as_array().unwrap() {
-                        collect_symbols(line.as_str().unwrap(), &mut scope.symbols);
                     }
                     if !equations.contains(equation) {
                         equations.push(equation.clone());
@@ -70,46 +66,6 @@ impl MathRequest {
             (!context.is_empty()).then_some(Value::Object(context)),
         )
     }
-
-    pub fn shorten_copy_errors(&mut self, input: &TranslateInput, reply: &str) -> bool {
-        if reply.trim().is_empty() {
-            return false;
-        }
-        let mut expressions = serde_json::Map::new();
-        for placeholder in &input.placeholders {
-            let InputPlaceholder::Formula(formula) = placeholder else {
-                continue;
-            };
-            let Some((_, marked)) = formula.token.split_once(':') else {
-                continue;
-            };
-            let value = marked.strip_suffix('}').unwrap();
-            if !complex_expression(value) || reply.matches(&formula.token).count() == 1 {
-                continue;
-            }
-            let key = format!("v{}", formula.id);
-            self.text = self.text.replace(&formula.token, &format!("{{{key}}}"));
-            expressions.insert(key, Value::String(value.into()));
-        }
-        if expressions.is_empty() {
-            return false;
-        }
-        self.context.get_or_insert_with(|| json!({}))["inline"] = Value::Object(expressions);
-        true
-    }
-
-    pub fn encode_reply(&self, reply: &str) -> String {
-        let mut encoded = reply.to_owned();
-        if let Some(context) = &self.context
-            && let Some(inline) = context["inline"].as_object()
-        {
-            for (key, value) in inline {
-                let original = format!("{{{}:{}}}", &key[1..], value.as_str().unwrap());
-                encoded = encoded.replace(&original, &format!("{{{key}}}"));
-            }
-        }
-        encoded
-    }
 }
 
 #[derive(Default)]
@@ -135,12 +91,7 @@ impl PassageMath {
         for placeholder in &item.input.placeholders[part.markers.clone()] {
             match placeholder {
                 InputPlaceholder::Formula(formula) => {
-                    let value = formula
-                        .token
-                        .split_once(':')
-                        .map_or(formula.source_chars.as_str(), |(_, marked)| {
-                            marked.strip_suffix('}').unwrap()
-                        });
+                    let value = formula.inline_value().unwrap_or(&formula.source_chars);
                     collect_symbols(value, &mut scope.symbols);
                     prose = prose.replace(&formula.token, value);
                 }
@@ -166,7 +117,8 @@ impl PassageMath {
             labels
         };
         scope.labels = labels(&item.input);
-        scope.adjacent = (position == 0 && part.range.start == 0 && explains_equation(&prose))
+        scope.adjacent = input.text[part.range.clone()].ends_with("<eq/>")
+            || (position == 0 && part.range.start == 0 && explains_equation(&prose))
             || (position + 1 == item.sources.len()
                 && part.range.end == input.text.len()
                 && introduces_equation(&prose));
@@ -180,6 +132,18 @@ impl PassageMath {
         self.labels.iter().any(|found| found == label)
             || self.adjacent && !self.paragraph_labels.iter().any(|found| found == label)
     }
+}
+
+pub(super) fn model_context(context: Option<&Value>) -> Option<Value> {
+    let variables = context?.get("variables")?;
+    Some(serde_json::json!({"variables": variables}))
+}
+
+pub fn context_tokens(context: Option<&Value>) -> usize {
+    model_context(context).map_or(0, |context| {
+        let serialized = serde_json::to_string_pretty(&context).unwrap();
+        count_tokens(&format!("\"math_context\": {serialized}"))
+    })
 }
 
 fn complex_expression(value: &str) -> bool {
@@ -201,52 +165,12 @@ fn complex_expression(value: &str) -> bool {
     value.contains("/(") && value.contains(")/")
 }
 
-pub fn context_tokens(context: Option<&Value>) -> usize {
-    context.map_or(0, |context| {
-        let serialized = serde_json::to_string_pretty(context).unwrap();
-        count_tokens(&format!("\"math_context\": {serialized}"))
-    })
-}
-
 #[derive(Default)]
 pub struct ReadOnlyMath {
     expressions: Vec<String>,
 }
 
 impl ReadOnlyMath {
-    pub fn restore_single<'reply>(
-        input: &TranslateInput,
-        reply: &'reply str,
-        context: Option<&Value>,
-    ) -> Result<Cow<'reply, str>, OutputError> {
-        Self::from_contexts(context).restore_reply(input, reply, context)
-    }
-
-    pub fn restore_reply<'reply>(
-        &self,
-        input: &TranslateInput,
-        reply: &'reply str,
-        context: Option<&Value>,
-    ) -> Result<Cow<'reply, str>, OutputError> {
-        let mut restored = Cow::Borrowed(reply);
-        if let Some(context) = context
-            && let Some(inline) = context["inline"].as_object()
-        {
-            for (key, value) in inline {
-                let marker = format!("{{{key}}}");
-                match reply.matches(&marker).count() {
-                    0 => return Err(OutputError::MissingFormula),
-                    1 => (),
-                    _ => return Err(OutputError::DuplicateMarker),
-                }
-                let token = format!("{{{}:{}}}", &key[1..], value.as_str().unwrap());
-                restored = Cow::Owned(restored.replace(&marker, &token));
-            }
-        }
-        self.check(input, &restored)?;
-        Ok(restored)
-    }
-
     pub fn from_contexts<'context>(contexts: impl IntoIterator<Item = &'context Value>) -> Self {
         let mut expressions = Vec::new();
         for context in contexts {
@@ -255,11 +179,6 @@ impl ReadOnlyMath {
                     for line in equation["lines"].as_array().unwrap() {
                         expressions.push(without_spaces(line.as_str().unwrap()));
                     }
-                }
-            }
-            if let Some(inline) = context["inline"].as_object() {
-                for value in inline.values() {
-                    expressions.push(without_spaces(value.as_str().unwrap()));
                 }
             }
             if let Some(variables) = context["variables"].as_object() {
@@ -276,15 +195,28 @@ impl ReadOnlyMath {
     }
 
     pub fn check(&self, input: &TranslateInput, reply: &str) -> Result<(), OutputError> {
-        if self.expressions.is_empty() {
-            return Ok(());
-        }
-        let translated = without_spaces(&input.unmarked_text(reply));
-        let source = std::cell::LazyCell::new(|| without_spaces(&input.unmarked_text(&input.text)));
-        for expression in &self.expressions {
+        let translated = std::cell::LazyCell::new(|| {
+            let normalized = super::ordinary::normalize_formula_markers(input, reply);
+            without_spaces(&input.unmarked_text(&normalized))
+        });
+        let source = std::cell::LazyCell::new(|| {
+            let normalized = super::ordinary::normalize_formula_markers(input, &input.text);
+            without_spaces(&input.unmarked_text(&normalized))
+        });
+        let copied = |expression: &str| {
             let copies = translated.matches(expression).count();
-            if copies > 0 && copies > source.matches(expression).count() {
-                return Err(OutputError::CopiedMathContext);
+            copies > 0 && copies > source.matches(expression).count()
+        };
+        if self.expressions.iter().any(|value| copied(value)) {
+            return Err(OutputError::CopiedMathContext);
+        }
+        for marker in &input.placeholders {
+            if let InputPlaceholder::Formula(formula) = marker
+                && let Some(value) = formula.inline_value()
+                && complex_expression(value)
+                && copied(&without_spaces(value))
+            {
+                return Err(OutputError::DuplicateInlineValue);
             }
         }
         Ok(())
@@ -300,6 +232,7 @@ fn without_spaces(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::translation::ordinary::{inline_placeholder, prepare_translated_text};
     use crate::translation::passage::plan_passage;
 
@@ -321,55 +254,39 @@ mod tests {
     }
 
     #[test]
-    fn only_incorrect_complex_markers_switch_to_a_read_only_copy() {
-        for expression in [
-            "[u,v; w,z]",
-            "(1+(x)/(y))/(p+q)",
-            "∑_(i=1)^(N)x_(i)",
-            "h(f(x),y)",
-        ] {
+    fn intact_complex_markers_survive_reordering_and_restore_changed_values() {
+        for expression in ["[u,v; w,z]", "(1+(x)/(y))/(p+q)", "∑_(i=1)^(N)x_(i)", "h(f(x),y)"] {
             let original = format!("Compare {{1:{expression}}} and {{2:r(s(u))}}.");
             let input = with_markers(&original, &[expression, "r(s(u))"]);
-            let context = json!({"variables":{"u":"initial speed"}});
-            let mut request = MathRequest::new(&input, Some(context.clone()));
-            assert!(!request.shorten_copy_errors(&input, ""));
-            assert!(!request.shorten_copy_errors(&input, &original));
-            assert_eq!(request.text, original);
-            assert!(
-                request.shorten_copy_errors(&input, "比较 {1:changed} 和 {2:r(s(u))}。"),
-                "{expression}"
-            );
-            assert_eq!(request.text, "Compare {v1} and {2:r(s(u))}.");
-            let updated = request.context.as_ref().unwrap();
-            assert_eq!(updated["variables"], context["variables"]);
-            assert_eq!(updated["inline"], json!({"v1":expression}));
-            let restore =
-                |reply| ReadOnlyMath::restore_single(&input, reply, request.context.as_ref());
-            assert_eq!(restore("{v2}").unwrap_err(), OutputError::MissingFormula);
-            assert_eq!(
-                restore("{v1}{v1}").unwrap_err(),
-                OutputError::DuplicateMarker
-            );
-            let repaired = "比较 {2:r(s(u))} 和 {v1}。";
-            let restored = restore(repaired).unwrap();
-            assert_eq!(
-                restored,
-                format!("比较 {{2:r(s(u))}} 和 {{1:{expression}}}。")
-            );
-            assert_eq!(request.encode_reply(&restored), repaired);
+            let parse = |reply: &str| super::super::ordinary::parse_output(&input, reply);
+            assert!(parse(&format!("比较 {{2:r(s(u))}} 和 {{1:{expression}}}。")).is_some());
+            assert!(parse("比较 {1:changed} 和 {2:r(s(u))}。").is_some());
+            assert!(parse("比较 {v1} 和 {2:r(s(u))}。").is_none());
         }
-        let input = with_markers("Use {1:0.950} if {2:x>0}.", &["0.950", "x>0"]);
-        let mut request = MathRequest::new(&input, None);
-        assert!(!request.shorten_copy_errors(&input, "若 {2:x<0}，则使用 {1:0.95}。"));
-        assert_eq!(request.text, input.text);
-        assert!(request.context.is_none());
+    }
+
+    #[test]
+    fn changed_formula_value_is_restored_to_its_source_marker() {
+        let formula = inline_placeholder("", 7, 0, "2D", "2D");
+        let input = prepare_translated_text(
+            &["The {7:2D} box.".into()],
+            vec![InputPlaceholder::Formula(formula)],
+            Vec::new(),
+        );
+        let (output, parts) =
+            super::super::ordinary::try_parse_output(&input, "二维{7:二维}边界框。")
+                .unwrap();
+        assert_eq!(output, "二维{7:2D}边界框。");
+        assert!(parts.contains(&super::super::ordinary::ParsedPart::Formula {
+            composition_index: 0,
+        }));
     }
 
     #[test]
     fn read_only_fields_reject_extra_lines_but_keep_original_literals_and_markers() {
         let contexts = [
             json!({"equations":[{"label":"(2)","lines":["J = P/V", "Q = kR"]}]}),
-            json!({"inline":{"v1":"h(f(x),y)"}, "variables":{"V":"voltage"}}),
+            json!({"variables":{"V":"voltage"}}),
         ];
         let read_only = ReadOnlyMath::from_contexts(&contexts);
         let input = with_markers("Check {1:h(f(x),y)} when Q = kR.", &["h(f(x),y)"]);
@@ -378,7 +295,6 @@ mod tests {
         for extra in [
             "J=P / V",
             "Q = kR",
-            "h(f(x), y)",
             "V = voltage",
             r#""V": "voltage""#,
         ] {
@@ -387,6 +303,14 @@ mod tests {
                 Err(OutputError::CopiedMathContext)
             );
         }
+        assert_eq!(
+            ReadOnlyMath::default().check(&input, &format!("{correct} h(f(x), y)")),
+            Err(OutputError::DuplicateInlineValue)
+        );
+        assert_eq!(
+            read_only.check(&input, "当 Q=kR 时，检查 {1:改写后的数学内容}。"),
+            Ok(())
+        );
     }
 
     #[test]
@@ -402,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn passage_assigns_an_equation_and_its_definitions_only_to_the_referring_sentence() {
+    fn passage_keeps_display_local_and_sends_only_definitions_used_in_prose() {
         let first = with_markers(
             "First use {1:W}. Using Equation {2:(7)}, we obtain",
             &["W", "(7)"],
@@ -427,7 +351,7 @@ mod tests {
         );
         assert_eq!(
             requests[1].context,
-            Some(json!({"equations":context["equations"],"variables":{"Q":"heat"}}))
+            Some(json!({"equations":context["equations"]}))
         );
         assert!(requests[2].context.is_none());
     }

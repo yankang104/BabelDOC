@@ -18,6 +18,7 @@ from babeldoc.docvision.base_doclayout import YoloResult
 from babeldoc.format.pdf.high_level import translate
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.format.pdf.translation_config import WatermarkOutputMode
+from babeldoc.format.pdf.split_manager import PageCountStrategy
 from babeldoc.glossary import Glossary
 from babeldoc.glossary import GlossaryEntry
 
@@ -241,7 +242,7 @@ class BodyQualityTest(unittest.TestCase):
             ("The result follows", "abandon", 78., False),
         ]:
             with self.subTest(previous=previous, role=role, top=top):
-                translator = PassageTranslator(lambda row, attempt: "由边界条件可得以下结果。")
+                translator = PassageTranslator(lambda row, attempt: "由边界条件可得以下结果。" + "<eq/>" * row["input"].count("<eq/>"))
                 sheets = [(previous,), ("from the boundary conditions,", "x = y")]
                 result, text = self.run_pdf(translator, sheets, layout=EquationLayout())
                 item, = translator.requests[0]
@@ -794,6 +795,76 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")[1], text)
         self.assertEqual(len(translator.requests), 2)
 
+    def test_selected_page_keeps_incomplete_edges_out_of_terms_and_translation(self):
+        class Recorder(LocalTranslator):
+            def __init__(self):
+                self.terms = []
+                self.inputs = []
+
+            def llm_translate(self, prompt, **options):
+                if "Input Text:" in prompt:
+                    self.terms.append(prompt.split("Input Text:")[1].split("```")[1].strip())
+                    return "[]"
+                item, = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                self.inputs.append(item["input"])
+                return json.dumps([{"id": item["id"], "output": "苹果是红色的。"}])
+
+        sheets = [("We start",), ("with fruit. Apples are red. The result depends on",), ("the season.",)]
+        for strategy in (None, TranslationConfig.create_max_pages_per_part_split_strategy(1)):
+            translator = Recorder()
+            result, text = self.run_pdf(translator, sheets, pages="2", split_strategy=strategy,
+                                        auto_extract_glossary=True, only_include_translated_page=True)
+            self.assertEqual(translator.terms, ["Apples are red."])
+            self.assertEqual(translator.inputs, ["Apples are red."])
+            self.assertEqual(result.quality["pages"], [2])
+            self.assertEqual("".join(text.split()), "withfruit.苹果是红色的。Theresultdependson")
+
+    def test_split_boundary_uses_body_text_after_a_caption(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / "split.pdf"
+            with pymupdf.open() as pdf:
+                first_page = pdf.new_page(width=340, height=180)
+                first_page.insert_text((25, 140), "The result", fontsize=10)
+                second_page = pdf.new_page(width=340, height=180)
+                second_page.insert_text((25, 40), "Figure 1. Results.", fontsize=10)
+                second_page.insert_text((25, 80), "is calculated using equation (1).", fontsize=10)
+                pdf.save(source)
+            config = TranslationConfig(
+                LocalTranslator(), source, "en", "zh-CN", FixedLayout(),
+                output_dir=directory, working_dir=Path(directory) / "work",
+            )
+            split_points = PageCountStrategy(1).determine_split_points(config)
+            self.assertEqual([(point.start_page, point.end_page) for point in split_points], [(0, 1)])
+
+    def test_terms_and_missing_reply_both_receive_the_whole_sentence(self):
+        class Recorder(LocalTranslator):
+            def __init__(self):
+                self.terms = []
+                self.inputs = []
+
+            def llm_translate(self, prompt, **options):
+                if "Input Text:" in prompt:
+                    self.terms.append(prompt.split("Input Text:")[1].split("```")[1].strip())
+                    return "[]"
+                item, = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                self.inputs.append(item["input"])
+                if len(self.inputs) == 1:
+                    return "[]"
+                return json.dumps([{"id": item["id"], "output": "级联网络用于正向与逆向设计。"}])
+
+        sentence = "Cascaded networks support forward and inverse design."
+        for sheets in [(("Cascaded networks support forward and", "inverse design."),),
+                       (("Cascaded networks support forward and",), ("inverse design.",))]:
+            translator = Recorder()
+            result, text = self.run_pdf(
+                translator, sheets, auto_extract_glossary=True,
+                split_strategy=TranslationConfig.create_max_pages_per_part_split_strategy(1),
+            )
+            self.assertEqual(translator.terms, [sentence])
+            self.assertEqual(translator.inputs, [sentence, sentence])
+            self.assertEqual(result.quality["unresolved"], 0)
+            self.assertEqual("".join(text.split()), "级联网络用于正向与逆向设计。")
+
     def test_cross_page_sentence_is_one_translation_and_two_physical_paragraphs(self):
         class Passage(LocalTranslator):
             def __init__(self):
@@ -951,7 +1022,8 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(first[1].count("The wavelength changes from"), 1)
         self.assertIn("Physical fragment 2: missing=- extra=89.63%", retry[0])
         self.assertNotIn("every original marker exactly once in source order", retry[0])
-        self.assertIn("Keep tags in order", retry[0])
+        self.assertNotIn("Keep tags in order", retry[0])
+        self.assertIn("Keep each style tag paired around its text", retry[0])
         self.assertEqual(first[1], retry[1])
         self.assertNotIn("chemical formula", first[0])
         self.assertIn("chemical formula", retry[0])
@@ -986,25 +1058,21 @@ class BodyQualityTest(unittest.TestCase):
         self.assertIn("page=1 paragraph=1 fragment=1 missing=- extra=89.63%", "\n".join(logs.output))
         self.assertIn("Physical fragment 1: missing=- extra=89.63%", translator.prompts[1])
 
-    def test_cross_page_measurements_cannot_move_between_sides(self):
-        class Swapped(LocalTranslator):
-            def llm_translate(self, prompt, **kwargs):
-                item, = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
-                first, second = re.findall(r"\{\d+:[^{}]+\}", item["input"])
-                return json.dumps([{"id": 0, "output": f"波长从 {second} 变为 {first}。"}])
+    def test_cross_page_reordered_formulas_use_first_reply_and_replay_original_glyphs(self):
+        def reordered(item, attempt):
+            first, second = re.findall(r"\{\d+:[^{}]+\}", item["input"])
+            return f"实验中波长变为 {second}，原值为 {first}。"
 
+        translator = PassageTranslator(reordered)
         cache = BodyCache()
         sheets = [("The wavelength changes from 400 nm to",), ("900 nm in this experiment.",)]
-        with self.assertLogs("babeldoc.translation", level="INFO") as logs:
-            result, text = self.run_pdf(Swapped(), sheets, body_cache=cache, page_separator="\f")
-        self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 2, "pages": [1, 2]})
-        self.assertEqual([page.strip() for page in text.split("\f")], [lines[0] for lines in sheets])
-        conflicts = [line for line in logs.output if "reason=ownership_conflict" in line]
-        self.assertEqual(len(conflicts), 2)
-        for line in conflicts:
-            self.assertIn("page=2 paragraph=1 fragment=2", line)
-            self.assertRegex(line, r"marker_id=\d+ module=pagination")
-        self.assertEqual(cache.writes, [])
+        for _ in range(2):
+            result, text = self.run_pdf(translator, sheets, body_cache=cache, page_separator="\f")
+            self.assertEqual(result.quality["outcome"], "complete")
+            self.assertEqual("".join(text.split()), "实验中波长变为900nm，原值为400nm。")
+            self.assertTrue(all(page.strip() for page in text.split("\f")))
+        self.assertEqual(len(translator.requests), 1)
+        self.assertEqual(cache.writes, ["batch"])
 
     def test_damaged_cross_page_marker_reports_its_id_and_original_fragment(self):
         class DamagedMarker(LocalTranslator):
@@ -1095,7 +1163,7 @@ class BodyQualityTest(unittest.TestCase):
                 for column in columns:
                     for _, english, chinese in column:
                         text = text.replace(english, chinese)
-                marker = re.match(r"\{v\d+\}", text)
+                marker = re.match(r"\{\d+:[^{}]+\}", text)
                 if marker:
                     self.moved.append(marker.group())
                     return text[marker.end():].strip() + marker.group()
@@ -1765,7 +1833,7 @@ class BodyQualityTest(unittest.TestCase):
         for batch in (True, False):
             with self.subTest(batch=batch), patch("babeldoc.format.pdf.high_level.translator_supports_llm", return_value=batch):
                 translator, cache = RepeatedValue(2), BodyCache()
-                options = dict(body_cache=cache, add_formula_placehold_hint=True)
+                options = dict(body_cache=cache)
                 result, text = self.run_pdf(translator, sheets, **options)
                 self.assertEqual(result.quality["outcome"], "complete")
                 identifiers = re.findall(r"\{(\d+):4\}", translator.marked_text)
@@ -1798,7 +1866,7 @@ class BodyQualityTest(unittest.TestCase):
 
         translator, cache = Conditions(), BodyCache()
         sheets = [("Increase if x > 0 and decrease if x < 0.", "Oceans are blue.")]
-        options = dict(body_cache=cache, add_formula_placehold_hint=True)
+        options = dict(body_cache=cache)
         result, text = self.run_pdf(translator, sheets, **options)
         self.assertRegex(translator.conditions[0], r"Increase if \{\d+:x > 0\} and decrease if \{\d+:x < 0\}\.")
         self.assertEqual(result.quality["unresolved"], 0)
@@ -1813,7 +1881,7 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(self.run_pdf(translator, sheets, **options)[1], text)
         self.assertEqual(len(translator.conditions), 2)
 
-    def test_complex_copy_repair_uses_read_only_inline_expression_and_original_cache_key(self):
+    def test_complex_copy_repair_keeps_the_original_marker_and_cache_key(self):
         expression = "h = f(g(x, y), z + 1)"
         sheets = [(f"Evaluate {expression} first.", "Oceans are blue.")]
 
@@ -1830,7 +1898,7 @@ class BodyQualityTest(unittest.TestCase):
                 if "Oceans" in text:
                     return "海洋是蓝色的。"
                 reply = text.replace("Evaluate", "首先计算").replace("first.", "。")
-                if expression in text:
+                if sum("Evaluate" in prompt for prompt in self.prompts) == 1:
                     return reply.replace("z + 1", "z - 1")
                 return reply + expression if self.repeated else reply
 
@@ -1847,10 +1915,9 @@ class BodyQualityTest(unittest.TestCase):
                     identifier = re.search(r"\{(\d+):h = f", first)[1]
                     self.assertIn("{" + identifier + ":" + expression + "}", first)
                     self.assertNotIn("Oceans", retry)
-                    context = json.loads(retry.split("math_context = ")[1].splitlines()[0])
-                    self.assertEqual(context["inline"], {"v" + identifier: expression})
+                    self.assertNotIn("math_context = ", retry)
                     self.assertEqual(retry.count(expression), 1)
-                    self.assertIn("{v" + identifier + "}", retry.split("Now translate the following text:")[1])
+                    self.assertIn("{" + identifier + ":" + expression + "}", retry.split("Now translate the following text:")[1])
                     self.assertEqual(result.quality["unresolved"], int(repeated))
                     self.assertIn("海洋是蓝色的。", "".join(text.split()))
                     self.assertNotIn("z-1", "".join(text.split()))
@@ -1901,7 +1968,7 @@ class BodyQualityTest(unittest.TestCase):
             if row["layout_label"] == "passage_context":
                 return "背景信息。"
             output = source.replace("We evaluate", "我们计算").replace("under pressure.", "在压力下。")
-            return output.replace("g(x, y)", "g(y, x)") if attempt == 1 else output
+            return re.sub(r"\{\d+:[^{}]+\}", "", output, count=1) if attempt == 1 else output
 
         translator, cache = PassageTranslator(translate_item), BodyCache()
         sheets = [(f"Some background. We evaluate {expression}",), ("under pressure. Another sentence.",)]
@@ -1911,8 +1978,8 @@ class BodyQualityTest(unittest.TestCase):
         self.assertEqual(first[1]["input"].count(expression), 1)
         self.assertNotIn("math_context", first[0])
         self.assertNotIn("math_context", first[-1])
-        key = re.search(r"\{(v\d+)\}", retry[0]["input"])[1]
-        self.assertEqual(retry[0]["math_context"]["inline"], {key: expression})
+        self.assertEqual(first[1]["input"], retry[0]["input"])
+        self.assertNotIn("math_context", retry[0])
         self.assertEqual(result.quality["unresolved"], 0)
         self.assertIn("h=f(g(x,y),z+1)", "".join(text.split()))
         self.assertEqual(cache.writes, ["batch"])
@@ -2501,7 +2568,7 @@ class TranslationLayoutTest(unittest.TestCase):
             def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
                 self.prompts.append(prompt)
                 response = super().llm_translate(prompt, rate_limit_params, **kwargs)
-                return re.sub(r"\{v\d+\}", "", response)
+                return re.sub(r"\{\d+:\[12\]\}", "", response)
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             source = Path(directory) / "markers.pdf"
@@ -2523,7 +2590,7 @@ class TranslationLayoutTest(unittest.TestCase):
             ))
             self.assertEqual(len(translator.prompts), 2)
             self.assertIn("Now translate the following text:", translator.prompts[1])
-            self.assertRegex(translator.prompts[0].rsplit("## Here is the input:", 1)[1], r"\{v\d+\}")
+            self.assertRegex(translator.prompts[0].rsplit("## Here is the input:", 1)[1], r"\{\d+:\[12\]\}")
             self.assertEqual(cache.writes, [])
             self.assertEqual(result.quality, {"outcome": "untranslated", "translated": 0, "unresolved": 1, "pages": [1]})
             with pymupdf.open(result.mono_pdf_path) as pdf:

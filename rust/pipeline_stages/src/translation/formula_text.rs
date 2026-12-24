@@ -8,7 +8,6 @@ use babeldoc_ir::{
     StylesAndFormulasCharacterPayload, StylesAndFormulasCurve, StylesAndFormulasFormInstance,
     UnicodeDecodeStatus,
 };
-use std::sync::LazyLock;
 
 #[derive(Default)]
 struct Scripts<'glyph> {
@@ -784,29 +783,16 @@ pub(super) fn read_display_lines(
     }
     Some(lines)
 }
-pub fn inline_value(formula: &Formula, _styles: &StylePool, source: &str) -> Option<String> {
-    static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^(?:[（(]?[a-zA-Z][）)]|(?:\[\s*\d+[\d\s,;–—-]*\][,;\s]*)+|[IVX]{2,})$")
-            .unwrap()
-    });
-    let source = source.trim();
-    if formula.protection_reasons.contains(&FormulaProtectionReason::LinkedCitation)
-        || IDENTIFIER.is_match(source)
-        || super::reference::inline_references(source)
-            .any(|item| item.label.is_none() && item.identifier.start == 0)
-    {
-        return None;
+pub fn inline_value(formula: &Formula, source: &str) -> String {
+    if formula.protection_reasons.iter().any(|reason| matches!(reason,
+        FormulaProtectionReason::SpacedDecimal | FormulaProtectionReason::LinkedCitation
+            | FormulaProtectionReason::ListMarker)) {
+        return source.trim().to_owned();
     }
-    if formula
-        .protection_reasons
-        .contains(&FormulaProtectionReason::SpacedDecimal)
-    {
-        return Some(source.to_owned());
+    match &formula.expression {
+        Some(expression) => expression.clone(),
+        None => source.trim().replace('{', "｛").replace('}', "｝"),
     }
-    let value = formula.expression.clone()?;
-    static CONTENT: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{N}\p{Sm}±×′+*/−-]").unwrap());
-    CONTENT.is_match(&value).then_some(value)
 }
 
 #[cfg(test)]
