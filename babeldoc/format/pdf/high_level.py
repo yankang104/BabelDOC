@@ -592,6 +592,8 @@ def do_translate(
                 result.summary = TranslationSummary(0, 0, [])
             pm.translate_done(result)
             return result
+        if not (translation_config.skip_translation or translation_config.only_parse_generate_pdf):
+            translation_config.bind_inline_formula_source(original_pdf_path)
         run_context = create_document_run_context(translation_config)
         run_context.shared_context.start_math_index(links.internal_destinations())
         peak_memory_usage = 0

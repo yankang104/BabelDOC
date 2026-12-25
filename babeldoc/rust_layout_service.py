@@ -182,7 +182,7 @@ class LayoutService:
             else nullcontext()
         )
         with mapper_scope:
-            yield from self.model.handle_document(
+            predictions = self.model.handle_document(
                 self.pages,
                 self.pdf,
                 ModelConfig(self.config, self.flag),
@@ -190,6 +190,14 @@ class LayoutService:
                     self.config, image, layout, page_number
                 ),
             )
+            # Consult the concrete backend, not forwarded wrapper attributes.
+            # A server-provided ReferenceLayoutModel already emits these boxes.
+            if getattr(type(self.model), "group_bibliography", False):
+                from babeldoc.docvision.reference_layout import group_reference_regions
+
+                yield from group_reference_regions(predictions, self.pdf, self.flag.checkpoint)
+            else:
+                yield from predictions
 
     def next_page(self):
         try:

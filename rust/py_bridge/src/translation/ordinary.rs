@@ -46,6 +46,9 @@ pub(crate) struct RegexService<'py> {
     pub(crate) service: Bound<'py, PyAny>,
 }
 
+// Match literal source tags independently of the translator's legacy placeholder syntax.
+pub(crate) const LLM_FORMULA_PATTERN: &str = r#"<f id="[1-9][0-9]*">[^<]*</f>"#;
+
 pub(crate) fn title_hint_text(unicode: Option<String>) -> String {
     unicode.unwrap_or_else(|| "None".into())
 }
@@ -197,11 +200,19 @@ impl FontStyleLookupError {
     }
 }
 
+fn assign_source_id(marker: &mut stage::FormulaInput, lookup: impl FnOnce(usize, usize) -> Option<i64>) {
+    let range = &marker.composition_range;
+    if let Some(id) = lookup(range.start, range.end) {
+        marker.assign_inline_id(id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input(
     paragraph: &StylesAndFormulasParagraph,
     page: &StylesAndFormulasIrPage,
     absolute_page: usize,
+    inline_id: impl Fn(usize, usize) -> Option<i64>,
     document: &StylesAndFormulasIrDocument,
     service: &Bound<'_, PyAny>,
     regex: &mut RegexService<'_>,
@@ -252,7 +263,7 @@ fn build_input(
         match &content[0] {
             StylesAndFormulasParagraphContent::StyledSourceText { .. } => {
                 return Ok(Some(stage::TranslateInput {
-                    text: unicode.to_owned(),
+                    text: stage::readable_prose(unicode).into_owned(),
                     placeholders: vec![],
                     original_tokens: originals,
                 }));
@@ -276,7 +287,9 @@ fn build_input(
         match part {
             stage::ParagraphPart::Space => parts.push(InputTextPart::Text(" ".into())),
             stage::ParagraphPart::Protected(mut marker) => {
-                if !patterns.inline_values {
+                if patterns.inline_values {
+                    assign_source_id(&mut marker, &inline_id);
+                } else {
                     let range = marker.composition_range;
                     marker = stage::formula_placeholder(
                         regex, unicode, next_id, range.start,
@@ -289,7 +302,7 @@ fn build_input(
                 parts.push(InputTextPart::Text(marker.token.clone()));
                 placeholders.push(stage::InputPlaceholder::Formula(marker));
             }
-            stage::ParagraphPart::Prose(index, value) => {
+            stage::ParagraphPart::Prose(index, value, before_number) => {
                 let next_index = index + 1;
                 let source_text = raw_character_text(value.characters());
                 let linked = value.characters().iter().any(|ch| ch.link_anchor_id().is_some_and(|id| id > 0));
@@ -355,11 +368,11 @@ fn build_input(
                     .map_err(access)?;
                     next_id = placeholder.id + 2;
                     parts.push(InputTextPart::Text(placeholder.left.clone()));
-                    parts.extend(character_fragments(value.characters()));
+                    parts.extend(stage::prose_fragments(value.characters(), before_number));
                     parts.push(InputTextPart::Text(placeholder.right.clone()));
                     placeholders.push(stage::InputPlaceholder::Rich(placeholder));
                 } else {
-                    parts.extend(character_fragments(value.characters()));
+                    parts.extend(stage::prose_fragments(value.characters(), before_number));
                 }
             }
         }
@@ -378,6 +391,46 @@ fn is_cid_placeholder(value: &str) -> bool {
         return false;
     };
     !digits.is_empty() && digits.chars().all(|ch| ch.to_digit(10).is_some())
+}
+
+fn protect_unreadable_input(
+    input: &mut Option<stage::TranslateInput>,
+    inline_values: bool,
+    mut report: impl FnMut(&stage::FormulaInput),
+) -> Option<PassthroughReason> {
+    if !inline_values {
+        return None;
+    }
+    let mut unreadable = false;
+    for item in &input.as_ref()?.placeholders {
+        if let stage::InputPlaceholder::Formula(marker) = item && !marker.has_readable_value() {
+            unreadable = true;
+            report(marker);
+        }
+    }
+    if unreadable {
+        // The paragraph is the smallest unit with an independent replay outcome.
+        // Remove it before reference joining and cross-page/column batch planning.
+        *input = None;
+        return Some(PassthroughReason::ProtectedSource);
+    }
+    None
+}
+
+fn single_request_prompt(
+    roles: &str,
+    lang: &str,
+    glossary: &str,
+    mut context: String,
+    source: &str,
+    repair: bool,
+) -> String {
+    if repair {
+        // Keep a rejected cache entry from serving as its own retry. The marked
+        // source already carries all IDs and values, so do not repeat them here.
+        context.push_str("\nThe previous reply failed validation. Translate the original text again. Copy each protected span exactly once with its original ID and contents. Keep each span with its clause and preserve all style boundaries.\n");
+    }
+    stage::render_prompt(roles, lang, glossary, &context, source)
 }
 
 fn python_string_repr(value: &str) -> String {
@@ -527,178 +580,261 @@ struct ReferenceFragment {
     page: usize,
     paragraph: usize,
     input: stage::TranslateInput,
-    protected: Vec<(String, String)>,
-    metadata_only: bool,
+    title: stage::TranslateInput,
+    // Only this byte range in the original encoded paragraph may be replaced.
+    replace: std::ops::Range<usize>,
+    // A title can start/end inside a styled run. Keep the original tags local
+    // and require their temporary copies to enclose the same side of the reply.
+    opening: String,
+    closing: String,
+    before: String,
+    after: String,
+}
+
+struct ReferenceProjection {
+    plain: String,
+    // Encoded and visible ranges, in source placeholder order.
+    markers: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
+impl ReferenceProjection {
+    fn new(input: &stage::TranslateInput) -> Option<Self> {
+        if input.text.contains("<ref-") || input.text.contains("</ref-") {
+            return None;
+        }
+        let (source, ranges) = stage::checked_output(input, &input.text, false).ok()?;
+        if source != input.text {
+            return None;
+        }
+        let mut plain = String::new();
+        let mut markers = Vec::with_capacity(ranges.len());
+        let mut cursor = 0;
+        for (encoded, index) in ranges {
+            if index != markers.len() {
+                return None;
+            }
+            plain.push_str(&source[cursor..encoded.start]);
+            let start = plain.len();
+            match &input.placeholders[index] {
+                stage::InputPlaceholder::Formula(formula) => {
+                    let value = formula.inline_value();
+                    let visible = value.as_deref().unwrap_or(&formula.source_chars).trim();
+                    if visible.is_empty() {
+                        return None;
+                    }
+                    plain.push_str(visible);
+                }
+                stage::InputPlaceholder::Rich(style) => {
+                    let content = source[encoded.clone()].strip_prefix(&style.left)?.strip_suffix(&style.right)?;
+                    plain.push_str(content);
+                }
+            }
+            cursor = encoded.end;
+            markers.push((encoded, start..plain.len()));
+        }
+        plain.push_str(&source[cursor..]);
+        Some(Self { plain, markers })
+    }
+
+    fn boundary<'a>(
+        &self, input: &'a stage::TranslateInput, offset: usize, start: bool,
+    ) -> Option<(usize, &'a str)> {
+        let (mut raw, mut visible) = (0, 0);
+        for ((encoded, plain), placeholder) in self.markers.iter().zip(&input.placeholders) {
+            if offset <= plain.start {
+                break;
+            }
+            if offset < plain.end {
+                // A closing glyph can share one protected run with the title's
+                // final separator (e.g. “... [Invited],”). Keep the entire run
+                // anchored at the end and replay it from the original suffix.
+                if let stage::InputPlaceholder::Formula(formula) = placeholder {
+                    return (!start && matches!(self.plain.get(offset..plain.end)?, "," | "." | "，" | "。"))
+                        .then_some((encoded.start, formula.token.as_str()));
+                }
+                let stage::InputPlaceholder::Rich(style) = placeholder else { return None };
+                let position = encoded.start + style.left.len() + (offset - plain.start);
+                return Some((position, if start { &style.left } else { &style.right }));
+            }
+            (raw, visible) = (encoded.end, plain.end);
+        }
+        Some((raw + (offset - visible), ""))
+    }
+
+    fn fragment(
+        &self, job: &Job, range: std::ops::Range<usize>, index: usize,
+    ) -> Option<ReferenceFragment> {
+        let input = job.input.as_ref()?;
+        let (start, opening) = self.boundary(input, range.start, true)?;
+        let (end, closing) = self.boundary(input, range.end, false)?;
+        let mut placeholders = Vec::new();
+        for ((_, plain), placeholder) in self.markers.iter().zip(&input.placeholders) {
+            let overlap = plain.start.max(range.start)..plain.end.min(range.end);
+            if overlap.is_empty() {
+                continue;
+            }
+            let mut placeholder = placeholder.clone();
+            if let stage::InputPlaceholder::Rich(style) = &mut placeholder {
+                style.source_text = self.plain.get(overlap)?.to_owned();
+            }
+            placeholders.push(placeholder);
+        }
+        let title = stage::TranslateInput {
+            text: format!("{opening}{}{closing}", input.text.get(start..end)?),
+            placeholders,
+            original_tokens: Vec::new(),
+        };
+        Some(ReferenceFragment {
+            page: job.page, paragraph: job.paragraph, input: input.clone(), title,
+            replace: start..end, opening: opening.to_owned(), closing: closing.to_owned(),
+            // Number only dispatched title parts, independently of body paragraphs.
+            before: format!("<ref-{}/>", index as u128 * 2),
+            after: format!("<ref-{}/>", index as u128 * 2 + 1),
+        })
+    }
+}
+
+fn reference_plan(
+    jobs: &[Job], fragments: &[(u64, usize)], first_part: usize,
+) -> Option<(String, Vec<(usize, ReferenceFragment)>)> {
+    let mut source = String::new();
+    let mut projections = Vec::with_capacity(fragments.len());
+    for &(ordinal, index) in fragments {
+        let job = &jobs[index];
+        if ordinal != projections.len() as u64 || job.invisible_metadata || job.missing_font_style.is_some() {
+            return None;
+        }
+        let projection = if let Some(input) = &job.input {
+            ReferenceProjection::new(input)?
+        } else if matches!(job.ineligible_reason, Some(IneligibleReason::PureNumeric
+            | IneligibleReason::SingleFormulaOrUnicode | IneligibleReason::FormulaOrWhitespaceOnly))
+            && job.text.chars().any(char::is_numeric)
+            && job.text.chars().all(|ch| ch.is_numeric() || ch.is_whitespace()
+                || "[]().,–—-".contains(ch))
+        {
+            // A separate reference number or page/year line has no translation
+            // input. It can disambiguate the citation, but must never be sent.
+            ReferenceProjection { plain: job.text.clone(), markers: Vec::new() }
+        } else {
+            return None;
+        };
+        if !source.is_empty() {
+            source.push(' ');
+        }
+        let start = source.len();
+        source.push_str(&projection.plain);
+        projections.push((start, projection));
+    }
+    let title = reference::reference_title_range(&source)?;
+    let visible_title = source.get(title.clone())?.to_owned();
+    let mut parts = Vec::new();
+    for (&(_, index), (start, projection)) in fragments.iter().zip(projections) {
+        let from = title.start.saturating_sub(start);
+        let to = title.end.saturating_sub(start).min(projection.plain.len());
+        if from >= to {
+            continue;
+        }
+        let overlap = projection.plain.get(from..to)?;
+        let trimmed = overlap.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let from = from + (overlap.len() - overlap.trim_start().len());
+        let job = &jobs[index];
+        if job.input.is_none() {
+            continue; // Standalone numeric line, confirmed above.
+        }
+        let part = projection.fragment(job, from..from + trimmed.len(), first_part + parts.len())?;
+        if !part.title.unmarked_text(&part.title.text).chars().any(char::is_alphabetic) {
+            continue;
+        }
+        if !job.eligible || job.preserved.is_some() {
+            return None;
+        }
+        parts.push((index, part));
+    }
+    Some((visible_title, parts))
 }
 
 fn combine_reference_jobs(jobs: &mut [Job]) {
     let mut entries = std::collections::BTreeMap::<u64, Vec<(u64, usize)>>::new();
     for (index, job) in jobs.iter().enumerate() {
-        if job.eligible
-            && let Some((entry, fragment)) = reference_entry_label(job.layout_label.as_deref()) {
+        if let Some((entry, fragment)) = reference_entry_label(job.layout_label.as_deref()) {
             entries.entry(entry).or_default().push((fragment, index));
         }
     }
+    let mut next_part = 0;
     for mut fragments in entries.into_values() {
         fragments.sort_unstable();
-        let mut source = String::new();
-        let mut anchors = Vec::new();
-        let mut parts = Vec::with_capacity(fragments.len());
+        let plan = reference_plan(jobs, &fragments, next_part);
+        // Missing/ambiguous entries and metadata-only paragraphs stay local.
         for &(_, index) in &fragments {
-            let job = &jobs[index];
-            let input = job.input.as_ref().expect("eligible bibliography fragment");
-            if !source.is_empty() {
-                source.push(' ');
-            }
-            let start = source.len();
-            source.push_str(&input.text);
-            for placeholder in &input.placeholders {
-                let tokens = match placeholder {
-                    stage::InputPlaceholder::Formula(item) => [Some(item.token.as_str()), None],
-                    stage::InputPlaceholder::Rich(item) => {
-                        [Some(item.left.as_str()), Some(item.right.as_str())]
-                    }
-                };
-                for token in tokens.into_iter().flatten() {
-                    anchors.extend(input.text.match_indices(token).map(|(offset, _)| {
-                        let from = start + offset;
-                        (from, from + token.len())
-                    }));
-                }
-            }
-            parts.push((input, start..source.len()));
-        }
-        anchors.sort_unstable();
-        let mut metadata_source = source.clone();
-        for &(start, end) in &anchors {
-            metadata_source.replace_range(start..end, &" ".repeat(end - start));
-        }
-        let ranges = reference::reference_metadata_ranges(&metadata_source);
-        // Only text outside the protected fields and glyph anchors is translated.
-        for range in &ranges {
-            metadata_source.replace_range(range.clone(), &" ".repeat(range.len()));
-        }
-        let mut text = String::new();
-        let mut placeholders = Vec::new();
-        let mut original_tokens = Vec::new();
-        let mut reference = Vec::with_capacity(parts.len());
-        let mut metadata_id = 0;
-        for (ordinal, ((input, span), &(_, index))) in
-            parts.into_iter().zip(&fragments).enumerate()
-        {
-            let mut protected = Vec::new();
-            let mut position = span.start;
-            text.push_str(&format!("<ref-part-{ordinal}>"));
-            let mut plain_fields = Vec::new();
-            for range in &ranges {
-                let mut start = range.start.max(span.start);
-                let end = range.end.min(span.end);
-                if start >= end {
-                    continue;
-                }
-                // Keep glyph anchors separate from bibliographic metadata.
-                for &(anchor_start, anchor_end) in &anchors {
-                    if anchor_start >= end {
-                        break;
-                    }
-                    if anchor_end > start {
-                        if anchor_start > start {
-                            plain_fields.push(start..anchor_start);
-                        }
-                        start = anchor_end;
-                    }
-                }
-                if start < end {
-                    plain_fields.push(start..end);
-                }
-            }
-            for field in plain_fields {
-                let value = &source[field.clone()];
-                if value.trim().is_empty() {
-                    continue;
-                }
-                text.push_str(&source[position..field.start]);
-                let token = format!("<ref-{metadata_id}/>");
-                metadata_id += 1;
-                text.push_str(&token);
-                protected.push((token, value.to_owned()));
-                position = field.end;
-            }
-            text.push_str(&source[position..span.end]);
-            text.push_str(&format!("</ref-part-{ordinal}>"));
-            placeholders.extend(input.placeholders.iter().cloned());
-            original_tokens.extend(input.original_tokens.iter().cloned());
-            reference.push(ReferenceFragment {
-                page: jobs[index].page,
-                paragraph: jobs[index].paragraph,
-                input: input.clone(),
-                protected,
-                metadata_only: !metadata_source[span].chars().any(char::is_alphanumeric),
-            });
-        }
-        // Metadata remains in the prompt as context, with its markers intact.
-        // Its physical paragraph always replays the original glyphs.
-        let mut owner = None;
-        for ((_, index), fragment) in fragments.iter().zip(&reference) {
-            let job = &mut jobs[*index];
-            if fragment.metadata_only {
-                job.preserved = Some(PassthroughReason::ProtectedSource);
-            } else if owner.is_none() {
-                owner = Some(*index);
-                continue;
-            }
+            let job = &mut jobs[index];
             job.eligible = false;
             job.unicode_present = false;
+            if !job.invisible_metadata && job.missing_font_style.is_none() {
+                job.preserved.get_or_insert(PassthroughReason::ProtectedSource);
+            }
         }
-        let Some(owner) = owner else { continue };
+        let Some((source, parts)) = plan else { continue };
+        let Some(&(owner, _)) = parts.first() else { continue };
+        next_part += parts.len();
+        let mut text = String::new();
+        let mut placeholders = Vec::new();
+        let mut reference = Vec::with_capacity(parts.len());
+        for (ordinal, (index, part)) in parts.into_iter().enumerate() {
+            jobs[index].preserved = None;
+            text.push_str(&format!("<ref-part-{ordinal}>{}{}{}</ref-part-{ordinal}>",
+                part.before, part.title.text, part.after));
+            placeholders.extend(part.title.placeholders.iter().cloned());
+            reference.push(part);
+        }
         let lead = &mut jobs[owner];
-        let input = stage::TranslateInput {
-            text,
-            placeholders,
-            original_tokens,
-        };
-        lead.token_count = babeldoc_pipeline_stages::translation::token_count::count_tokens(&input.text);
+        lead.eligible = true;
+        lead.unicode_present = true;
+        lead.pure_numeric = false;
+        lead.placeholder_only = false;
+        lead.token_count = babeldoc_pipeline_stages::translation::token_count::count_tokens(&text);
         lead.tracker_unicode = source.clone();
         lead.text = source;
-        lead.input = Some(input);
+        lead.input = Some(stage::TranslateInput { text, placeholders, original_tokens: Vec::new() });
         lead.reference = Some(Arc::new(reference));
     }
 }
 
 type ExpandedOutput<'a> = (usize, usize, &'a stage::TranslateInput, Option<Cow<'a, str>>);
 
-fn restore_fields<'a>(fragment: &ReferenceFragment, part: &'a str) -> Option<Cow<'a, str>> {
-    // Check marker multiplicity before inserting any original metadata. A
-    // missing field must not look like the model returned the source verbatim.
-    if part.matches("<ref-").count() != fragment.protected.len() || part.contains("</ref-") {
+fn restore_fields(fragment: &ReferenceFragment, part: &str) -> Option<String> {
+    let title = part.strip_prefix(&fragment.before)?.strip_suffix(&fragment.after)?;
+    if title.contains("<ref-") || title.contains("</ref-")
+        || !fragment.title.unmarked_text(title).chars().any(char::is_alphabetic)
+    {
         return None;
     }
-    if fragment.protected.is_empty() {
-        return Some(Cow::Borrowed(part));
+    let (checked, markers) = stage::checked_output(&fragment.title, title, fragment.title.has_measurements()).ok()?;
+    if checked != title || markers.iter().enumerate().any(|(expected, (_, actual))| expected != *actual) {
+        return None;
     }
-    let mut text = String::with_capacity(part.len());
-    let mut remaining = part;
-    for (token, value) in &fragment.protected {
-        let (before, after) = remaining.split_once(token)?;
-        text.push_str(before);
-        text.push_str(value);
-        remaining = after;
-    }
-    text.push_str(remaining);
-    Some(Cow::Owned(text))
+    let translated = title.strip_prefix(&fragment.opening)?.strip_suffix(&fragment.closing)?;
+    let mut restored = fragment.input.text.clone();
+    restored.replace_range(fragment.replace.clone(), translated);
+    let (checked, _) = stage::checked_output(&fragment.input, &restored, fragment.input.has_measurements()).ok()?;
+    (checked == restored).then_some(restored)
 }
 
 fn reference_outputs<'a>(
     fragments: &'a [ReferenceFragment],
     output: Option<&'a str>,
 ) -> Vec<ExpandedOutput<'a>> {
-    let parts = output.and_then(reference::reference_parts).filter(|parts| parts.len() == fragments.len());
-    fragments.iter().enumerate()
-        .filter(|(_, fragment)| !fragment.metadata_only)
-        .map(|(index, fragment)| {
-            let text = parts.as_ref().and_then(|parts| restore_fields(fragment, parts[index]));
-            (fragment.page, fragment.paragraph, &fragment.input, text)
-        }).collect()
+    // Validate the whole entry before allowing any of its title fragments to land.
+    let mut restored = output.and_then(reference::reference_parts)
+        .filter(|parts| parts.len() == fragments.len())
+        .and_then(|parts| fragments.iter().zip(parts)
+            .map(|(fragment, part)| restore_fields(fragment, part)).collect::<Option<Vec<_>>>())
+        .unwrap_or_default().into_iter();
+    fragments.iter().map(|fragment| {
+        (fragment.page, fragment.paragraph, &fragment.input, restored.next().map(Cow::Owned))
+    }).collect()
 }
 
 pub(crate) fn expanded_job_output<'a>(
@@ -726,10 +862,64 @@ fn origin_fields(origin: &ParagraphOrigin) -> (Option<String>, Option<String>, b
     }
 }
 
+fn can_use_title_hint(
+    paragraph: &StylesAndFormulasParagraph,
+    formulas: &FormulaPool,
+    absolute_page: usize,
+    inline_values: bool,
+) -> bool {
+    if !inline_values {
+        return true;
+    }
+    if paragraph.source_artwork().is_some()
+        || *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip
+    {
+        return false;
+    }
+    // Title snapshots are saved before jobs are built and can be reused across parts.
+    paragraph.unicode().is_none() || stage::paragraph_parts(paragraph, formulas, absolute_page)
+        .0.iter().all(|part| !matches!(part, stage::ParagraphPart::Protected(marker) if !marker.has_readable_value()))
+}
+
+/// A repository cover sometimes repeats the article title with different
+/// hyphenation. Prefer the matching title above the abstract for all hints,
+/// while still translating the visible cover title in its own location.
+fn duplicate_cover_title(
+    document: &StylesAndFormulasIrDocument,
+    math: &babeldoc_pipeline_stages::translation::math_context::MathIndex,
+    inline_values: bool,
+) -> Option<usize> {
+    let [cover, article, ..] = document.pages().as_slice() else { return None };
+    if cover.page_number().0 != 0 || article.page_number().0 != 1 { return None; }
+    let first_title = |page: &StylesAndFormulasIrPage| {
+        page.paragraphs().iter().position(|p| origin_fields(p.origin()).2)
+    };
+    let abstract_heading = |p: &StylesAndFormulasParagraph| {
+        p.unicode().as_deref().is_some_and(|s| {
+            let s = s.trim_start();
+            s.starts_with("摘要") || s.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("abstract"))
+                && !s[8..].starts_with(char::is_alphabetic)
+        })
+    };
+    let i = first_title(cover)?;
+    let j = first_title(article)?;
+    let title = &article.paragraphs()[j];
+    if cover.paragraphs().iter().any(abstract_heading)
+        || !article.paragraphs()[j + 1..].iter().take(6).any(abstract_heading)
+        || math.is_publication_notice(1, j)
+        || *title.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip
+        || !can_use_title_hint(title, article.formulas(), 1, inline_values)
+    { return None; }
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let cover_key = key(cover.paragraphs()[i].unicode().as_deref()?);
+    (cover_key.chars().count() >= 24 && cover_key == key(title.unicode().as_deref()?)).then_some(i)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     document: &StylesAndFormulasIrDocument,
     root: &babeldoc_pipeline_stages::runtime::shared_context::SharedContextRoot,
+    math_index: &babeldoc_pipeline_stages::translation::math_context::MathIndex,
     service: &Bound<'_, PyAny>,
     regex: &mut RegexService<'_>,
     patterns: &stage::PlaceholderPatterns,
@@ -738,8 +928,10 @@ pub(crate) fn collect(
     llm_only_recent_title_admission: bool,
     translate_references: bool,
 ) -> PyResult<(Vec<Job>, Vec<usize>, usize)> {
-    let math_index = root.math_index(document);
     let page_offset = root.page_offset();
+    let cover_title = if page_offset == 0 {
+        duplicate_cover_title(document, math_index, patterns.inline_values)
+    } else { None };
     let mut jobs = Vec::new();
     let mut count = 0;
     let mut page_lengths = Vec::new();
@@ -763,12 +955,15 @@ pub(crate) fn collect(
     );
     if first.is_none() {
         'find_first: for page in document.pages() {
-            for paragraph in page.paragraphs() {
-                if *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
+            let absolute_page = page_offset + page.page_number().0 as usize;
+            for (index, paragraph) in page.paragraphs().iter().enumerate() {
+                if (absolute_page == 0 && cover_title == Some(index))
+                    || math_index.is_publication_notice(absolute_page, index)
+                    || *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
                     continue;
                 }
                 let (debug_id, label, is_title) = origin_fields(paragraph.origin());
-                if is_title {
+                if is_title && can_use_title_hint(paragraph, page.formulas(), absolute_page, patterns.inline_values) {
                     let snapshot =
                         babeldoc_pipeline_stages::runtime::shared_context::TitleContextSnapshot {
                             debug_id,
@@ -805,6 +1000,10 @@ pub(crate) fn collect(
             };
             let vertical = *paragraph.vertical();
             let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
+            let notice = math_index.is_publication_notice(absolute_page, paragraph_index);
+            let title_paragraph = title_paragraph && !notice
+                && !(absolute_page == 0 && cover_title == Some(paragraph_index))
+                && can_use_title_hint(paragraph, page.formulas(), absolute_page, patterns.inline_values);
             let box_y2 = paragraph.bounding_box().map(|b| b.y2);
             let invisible_metadata = *paragraph.ocr_state()
                 == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip;
@@ -902,9 +1101,9 @@ pub(crate) fn collect(
                     || text.trim().eq_ignore_ascii_case("references")
                     || text.trim().eq_ignore_ascii_case("bibliography")
                 );
-                let preserved = if paragraph.source_artwork().is_some() {
+                let mut preserved = if paragraph.source_artwork().is_some() {
                     Some(PassthroughReason::AmbiguousInlineArtwork)
-                } else if math_index.is_display_part(absolute_page, paragraph_index)
+                } else if notice || math_index.is_display_part(absolute_page, paragraph_index)
                     || (!translatable_reference
                         && (llm_only::preserve_source_layout(label.as_deref()) || preserve_source_text(&text)))
                 {
@@ -912,8 +1111,7 @@ pub(crate) fn collect(
                 } else {
                     None
                 };
-                let protected_source = preserved.is_some();
-                let mut input = if protected_source {
+                let mut input = if preserved.is_some() {
                     None
                 } else if vertical {
                     ineligible_reason = Some(IneligibleReason::VerticalText);
@@ -924,6 +1122,7 @@ pub(crate) fn collect(
                         paragraph,
                         page,
                         absolute_page,
+                        |start, end| math_index.inline_id(absolute_page, paragraph_index, start, end),
                         document,
                         service,
                         regex,
@@ -939,6 +1138,13 @@ pub(crate) fn collect(
                     }
                     input
                 };
+                if let Some(reason) = protect_unreadable_input(&mut input, patterns.inline_values, |marker| {
+                    log::warn!(target: "babeldoc.translation",
+                        "page={} paragraph={} stage=translation reason=unreadable_inline_formula id={} compositions={:?} action=preserve_source",
+                        absolute_page + 1, paragraph_index + 1, marker.id, marker.composition_range);
+                }) {
+                    preserved = Some(reason);
+                }
                 let displays = math_index.adjacent_displays(absolute_page, paragraph_index);
                 if patterns.inline_values && displays.1.is_some() && let Some(prepared) = &mut input {
                     prepared.append_display();
@@ -965,15 +1171,18 @@ pub(crate) fn collect(
                         },
                     ));
                 }
+                // A first request and its retry use the same serialized source.
+                let token_source = input.as_ref().filter(|_| patterns.inline_values)
+                    .map_or(text.as_str(), |prepared| prepared.text.as_str());
                 jobs.push(Job {
                     page: page_index,
                     paragraph: paragraph_index,
                     debug_id,
-                    token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(&text)
+                    token_count: babeldoc_pipeline_stages::translation::token_count::count_tokens(token_source)
                         + context_tokens(math_context.as_ref()),
                     math_context,
                     displays,
-                    unicode_present: !protected_source,
+                    unicode_present: preserved.is_none(),
                     layout_label: label,
                     cid,
                     pure_numeric,
@@ -1072,7 +1281,11 @@ pub fn process(
     let mut regex = RegexService {
         service: translator.clone(),
     };
-    let formula_pattern = legacy_pattern(&translator, "get_formular_placeholder")?;
+    let formula_pattern = if supports_llm {
+        LLM_FORMULA_PATTERN.to_owned()
+    } else {
+        legacy_pattern(&translator, "get_formular_placeholder")?
+    };
     let left_pattern = legacy_pattern(&translator, "get_rich_text_left_placeholder")?;
     let right_pattern = legacy_pattern(&translator, "get_rich_text_right_placeholder")?;
     let patterns = stage::PlaceholderPatterns {
@@ -1085,6 +1298,7 @@ pub fn process(
     let (mut jobs, page_lengths, total) = collect(
         &document,
         &root,
+        &root.math_index(&document),
         &translator,
         &mut regex,
         &patterns,
@@ -1097,14 +1311,10 @@ pub fn process(
         && let Some(page) = document.pages().first().filter(|p| p.page_number().0 == 0)
     {
         use babeldoc_pipeline_stages::translation::{author_names, llm_only};
-        let facts = page.paragraphs().iter()
-            .map(|p| {
-                let mut facts = llm_only::paragraph_facts_from_ir(p, page.formulas());
-                (facts.font_size, facts.has_superscript) =
-                    llm_only::byline_typography(p.content(), page.styles());
-                facts
-            })
-            .collect::<Vec<_>>();
+        let mut facts = llm_only::page_paragraph_facts(page);
+        for (row, p) in facts.iter_mut().zip(page.paragraphs()) {
+            (row.font_size, row.has_superscript) = llm_only::byline_typography(p.content(), page.styles());
+        }
         if let Some(byline) = author_names::reading_byline(&facts, |index| jobs[index].input.as_ref()) {
             for (index, _) in byline.rows {
                 jobs[index].eligible = false;
@@ -1134,15 +1344,17 @@ pub fn process(
         config.getattr("debug")?.extract::<bool>()? || !config.getattr("working_dir")?.is_none();
     let glossaries = root.get_glossaries_for_translation(auto_extract);
     let roles = stage::role_block(custom_prompt.as_deref(), &lang_out);
-    let single_prompt = move |job: &Job, input: &stage::TranslateInput, text: &str, math_context: Option<&serde_json::Value>| {
+    let single_prompt = move |job: &Job, input: &stage::TranslateInput, text: &str, math_context: Option<&serde_json::Value>, repair: bool| {
         let context = stage::context_block(
-            job.title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
-            job.local_title.as_ref().map(|(id, text)| (id.as_str(), text.as_str())),
+            job.title.as_ref().filter(|(id, text)| Some(id) != job.debug_id.as_ref() && text != &job.text)
+                .map(|(id, text)| (id.as_str(), text.as_str())),
+            job.local_title.as_ref().filter(|(id, text)| Some(id) != job.debug_id.as_ref() && text != &job.text)
+                .map(|(id, text)| (id.as_str(), text.as_str())),
             math_context,
         );
-        stage::render_prompt(
+        single_request_prompt(
             &roles, &lang_out, &stage::glossary_block(job.glossary_text(input), &glossaries),
-            &context, text,
+            context, text, repair,
         )
     };
     let page_offset = root.page_offset();
@@ -1224,7 +1436,7 @@ pub fn process(
                     slot.llm_translate_trackers
                         .push(stage::LlmTracking::default());
                     let request_text = if supports_llm {
-                        let prompt = single_prompt(job, input, &input.text, job.math_context.as_ref());
+                        let prompt = single_prompt(job, input, &input.text, job.math_context.as_ref(), false);
                         if let Some(track) = slot.llm_translate_trackers.last_mut() {
                             track.input = prompt.clone();
                         }
@@ -1294,7 +1506,7 @@ pub fn process(
                         track.fallback_to_translate = can_retry;
                         if can_retry {
                             let retry = MathRequest::new(input, job.math_context.clone());
-                            let prompt = single_prompt(&job, input, &retry.text, retry.context.as_ref());
+                            let prompt = single_prompt(&job, input, &retry.text, retry.context.as_ref(), true);
                             slot.llm_translate_trackers.push(stage::LlmTracking { input: prompt.clone(), ..Default::default() });
                             job.token_count = retry.tokens();
                             repairs.insert(key, (response.request.text, retry));
@@ -1572,22 +1784,300 @@ mod tests {
         stage::prepare_translated_text(&[text.to_owned()], Vec::new(), Vec::new())
     }
 
+    fn with_formula(value: &str) -> stage::TranslateInput {
+        let formula = stage::inline_placeholder("", 46, 1, "source glyphs", value);
+        let text = format!("Measure {} now.", formula.token);
+        stage::prepare_translated_text(&[text], vec![stage::InputPlaceholder::Formula(formula)], vec![])
+    }
+
+    #[test]
+    fn project_ids_follow_source_ranges_and_reach_tracking_without_changing_the_value() {
+        let mut joined = stage::inline_placeholder("", 7_002_001, 1, "RI1", "RI₁");
+        joined.composition_range = 1..4;
+        let mut repeated = stage::inline_placeholder("", 7_002_002, 4, "RI1", "RI₁");
+        let lookup = |start, end| match (start, end) {
+            (1, 4) => Some(23),
+            (4, 5) => Some(46),
+            _ => None,
+        };
+        let mut fallback = joined.clone();
+        assign_source_id(&mut fallback, |_, _| None);
+        assert_eq!(fallback, joined);
+        assign_source_id(&mut joined, lookup);
+        assign_source_id(&mut repeated, lookup);
+        assert_eq!(joined.composition_range, 1..4);
+        let text = format!("Compare {} with {}.", joined.token, repeated.token);
+        assert_eq!(text, r#"Compare <f id="23">RI₁</f> with <f id="46">RI₁</f>."#);
+        let row = stage::prepare_translated_text(&[text], vec![
+            stage::InputPlaceholder::Formula(joined), stage::InputPlaceholder::Formula(repeated),
+        ], vec![]);
+        for (record, expected_id) in tracking_placeholders(&row).iter().zip([23, 46]) {
+            let stage::PlaceholderRecord::Formula { id, text, pattern, chars } = record else { panic!() };
+            assert_eq!(*id, expected_id);
+            assert_eq!(text, &format!(r#"<f id="{expected_id}">RI₁</f>"#));
+            assert!(pattern.contains(&expected_id.to_string()));
+            assert_eq!(chars.as_deref(), Some("RI1"));
+        }
+    }
+
+    #[test]
+    fn unreadable_inline_formula_preserves_only_its_own_paragraph() {
+        for value in ["", "  ", "formula image", "x (cid:4096)", "x\u{f03b}0.68", "\u{fffd}"] {
+            let mut rows = [Some(with_formula("RI₁")), Some(with_formula(value)), Some(input("Next paragraph."))];
+            let mut reported = Vec::new();
+            let reasons = rows.each_mut().map(|row| protect_unreadable_input(row, true, |marker| {
+                reported.push((marker.id, marker.composition_range.clone()));
+            }));
+            assert!(matches!(reasons, [None, Some(PassthroughReason::ProtectedSource), None]), "{value:?}");
+            assert!(rows[0].is_some() && rows[1].is_none() && rows[2].is_some());
+            assert_eq!(reported, [(46, 1..2)]);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_title_cannot_enter_later_requests_as_context() {
+        use babeldoc_ir::{DebugId, Formula, LayoutId, ParagraphLayoutRole, ParagraphOcrState};
+        let bounds = BoundingBox { x: 0., y: 0., x2: 50., y2: 10. };
+        let mut formulas = FormulaPool::default();
+        let id = formulas.push(Formula {
+            expression: None, continues_previous: false, bounding_box: bounds,
+            characters: vec![], curves: vec![], forms: vec![], x_offset: 0., y_offset: 0.,
+            x_advance: 12., protection_reasons: vec![],
+        });
+        let title = |content| StylesAndFormulasParagraph::new(
+            vec![], ParagraphId(0), ParagraphOrigin::DocumentText {
+                debug_id: DebugId("heading".into()), layout_id: LayoutId(0),
+                layout_role: ParagraphLayoutRole::Title, raw_layout_label: "title".into(),
+            }, Some(bounds), None, content, RenderScope::PageMainStream,
+            Some("Introduction".into()), false, false, None, ParagraphOcrState::VisibleVector, None, None,
+        );
+        let unreadable = title(vec![StylesAndFormulasParagraphContent::Formula { id }]);
+        assert!(!can_use_title_hint(&unreadable, &formulas, 0, true));
+        assert!(can_use_title_hint(&unreadable, &formulas, 0, false));
+        assert!(can_use_title_hint(&title(vec![]), &formulas, 0, true));
+    }
+
+    #[test]
+    fn plain_custom_translator_keeps_its_opaque_placeholder_even_for_artwork() {
+        let mut custom = with_formula("formula image");
+        let stage::InputPlaceholder::Formula(marker) = &mut custom.placeholders[0] else { unreachable!() };
+        marker.token = "[[asset-46]]".into();
+        custom.text = "Measure [[asset-46]] now.".into();
+        let mut row = Some(custom.clone());
+        assert!(protect_unreadable_input(&mut row, false, |_| panic!()).is_none());
+        assert_eq!(row, Some(custom));
+    }
+
+    #[test]
+    fn ordinary_retry_keeps_each_original_id_once_and_does_not_reuse_the_failed_prompt() {
+        let source = r#"Compare <f id="23">RI₁</f> with <f id="46">RI₁</f>."#;
+        let initial = single_request_prompt("", "zh", "", String::new(), source, false);
+        let retry = single_request_prompt("", "zh", "", String::new(), source, true);
+        assert_ne!(initial, retry);
+        for prompt in [initial, retry] {
+            let (rules, body) = prompt.rsplit_once("Now translate the following text:\n\n").unwrap();
+            assert_eq!(body, source);
+            assert!(!rules.contains("RI₁") && !rules.contains("{1:") && !rules.contains("{id:"));
+        }
+    }
+
+    fn reference_job(ordinal: u64, input: stage::TranslateInput) -> Job {
+        Job {
+            page: ordinal as usize, paragraph: 3, debug_id: Some(format!("p{ordinal}")),
+            text: input.text.clone(), tracker_unicode: input.text.clone(), vertical: false,
+            unicode_present: true, layout_label: Some(format!("reference_entry:7:{ordinal}")),
+            cid: false, pure_numeric: false, placeholder_only: false, invisible_metadata: false,
+            box_y2: None, title_paragraph: false, token_count: 0, math_context: None,
+            displays: (None, None), title: None, local_title: None, eligible: true, preserved: None,
+            input: Some(input), missing_font_style: None, ineligible_reason: None, reference: None,
+        }
+    }
+
+    fn reference_style(id: i64, source: &str) -> stage::RichInput {
+        stage::RichInput {
+            id, composition_index: id as usize, left: format!(r#"<style id="{id}">"#),
+            right: "</style>".into(), left_pattern: String::new(), right_pattern: String::new(),
+            source_text: source.into(),
+        }
+    }
+
     #[test]
     fn bibliography_restores_metadata_and_only_dispatches_translatable_fragments() {
-        let fragments = [
-            ReferenceFragment { page: 1, paragraph: 9, input: input("Smith, K."),
-                protected: vec![("<ref-0/>".into(), "Smith, K.".into())], metadata_only: true },
-            ReferenceFragment { page: 2, paragraph: 0, input: input("Signals 2024"),
-                protected: vec![("<ref-1/>".into(), "2024".into())], metadata_only: false },
+        let mut jobs = [
+            reference_job(0, input("[1] A. Chen,")),
+            reference_job(1, input("“Optical fibers")),
+            reference_job(2, input("and sensors,”")),
+            reference_job(3, input("Optics 12 (2022), pp. 11–20. doi:10.1234/abc")),
         ];
-        let text = "<ref-part-0><ref-0/></ref-part-0><ref-part-1>Signaux <ref-1/></ref-part-1>";
-        let parts = reference_outputs(&fragments, Some(text));
-        assert_eq!(parts.len(), 1);
-        assert_eq!((parts[0].0, parts[0].1), (2, 0));
-        assert_eq!(parts[0].3.as_deref(), Some("Signaux 2024"));
-        for invalid in [text.replace("<ref-1/>", ""), text.replace("<ref-1/>", "<ref-1/><ref-1/>"),
-                        text.replace("<ref-1/>", "<ref-0/>"), String::new()] {
-            assert!(reference_outputs(&fragments, Some(&invalid))[0].3.is_none());
+        combine_reference_jobs(&mut jobs);
+        assert_eq!(jobs.each_ref().map(|j| j.eligible), [false, true, false, false]);
+        for i in [0, 3] {
+            assert!(matches!(jobs[i].preserved, Some(PassthroughReason::ProtectedSource)));
+        }
+        let owner = &jobs[1];
+        let wire = owner.input.as_ref().unwrap();
+        assert_eq!(owner.text, "Optical fibers and sensors");
+        assert_eq!(wire.text, concat!(
+            "<ref-part-0><ref-0/>Optical fibers<ref-1/></ref-part-0>",
+            "<ref-part-1><ref-2/>and sensors<ref-3/></ref-part-1>"));
+        let reply = wire.text.replace("Optical fibers", "光纤").replace("and sensors", "和传感器");
+        let parts = expanded_job_output(owner, wire, Some(&reply));
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0].0, parts[0].1, parts[0].3.as_deref()), (1, 3, Some("“光纤")));
+        assert_eq!((parts[1].0, parts[1].1, parts[1].3.as_deref()), (2, 3, Some("和传感器,”")));
+        for invalid in [
+            reply.replace("<ref-3/>", ""), reply.replace("<ref-3/>", "<ref-3/><ref-3/>"),
+            reply.replace("<ref-3/>", "<ref-1/>"), reply.replace("<ref-2/>", "<ref-0/>"),
+            reply.replace("和传感器<ref-3/>", "和<ref-3/>传感器"), reply.replace("和传感器", ""),
+            reply.replace("<ref-part-1>", "<ref-part-0>"), String::new(),
+        ] {
+            let parts = expanded_job_output(owner, wire, Some(&invalid));
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().all(|part| part.3.is_none()), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn bibliography_can_read_but_never_dispatch_a_separate_number_or_year() {
+        let mut jobs = [
+            reference_job(0, input("[1]")),
+            reference_job(1, input("A. Chen, Optical fibers, Optics")),
+            reference_job(2, input("2022")),
+        ];
+        for i in [0, 2] {
+            jobs[i].eligible = false;
+            jobs[i].input = None;
+            jobs[i].ineligible_reason = Some(if i == 0 {
+                IneligibleReason::SingleFormulaOrUnicode
+            } else {
+                IneligibleReason::PureNumeric
+            });
+        }
+        combine_reference_jobs(&mut jobs);
+        assert_eq!(jobs.each_ref().map(|job| job.eligible), [false, true, false]);
+        assert_eq!(jobs[1].input.as_ref().unwrap().text,
+            "<ref-part-0><ref-0/>Optical fibers<ref-1/></ref-part-0>");
+        for i in [0, 2] {
+            assert!(matches!(jobs[i].preserved, Some(PassthroughReason::ProtectedSource)));
+        }
+    }
+
+    #[test]
+    fn bibliography_keeps_a_link_spanning_authors_title_and_venue() {
+        let source = "[1] A. Chen, High-repetition-rate lasers, Optics 12 (2022).";
+        let style = reference_style(7, source);
+        let encoded = format!("{}{source}{}", style.left, style.right);
+        let mut row = input(&encoded);
+        row.placeholders.push(stage::InputPlaceholder::Rich(style));
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        assert_eq!(wire.text, r#"<ref-part-0><ref-0/><style id="7">High-repetition-rate lasers</style><ref-1/></ref-part-0>"#);
+        let reply = wire.text.replace("High-repetition-rate lasers", "高重复频率激光器");
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        let expected = encoded.replace("High-repetition-rate lasers", "高重复频率激光器");
+        assert_eq!(restored[0].3.as_deref(), Some(expected.as_str()));
+        for invalid in [reply.replace("</style>", "</style>extra"),
+                        reply.replace("<style", "extra<style"), reply.replace("</style>", "")] {
+            assert!(expanded_job_output(&jobs[0], wire, Some(&invalid))[0].3.is_none());
+        }
+    }
+
+    #[test]
+    fn bibliography_preserves_protected_values_and_repeated_style_closings() {
+        let number = stage::inline_placeholder("", 12, 0, "[1]", "[1]");
+        let first = reference_style(1, "A. García, “Measuring ");
+        let formula = stage::inline_placeholder("", 46, 2, "RI1", "RI₁ & λ");
+        let last = reference_style(3, " accurately,” Optics ");
+        let year = stage::inline_placeholder("", 78, 4, "2022", "2022");
+        let encoded = format!("{} {}{}{}{}{}{}{}{}.", number.token,
+            first.left, first.source_text, first.right, formula.token,
+            last.left, last.source_text, last.right, year.token);
+        let mut row = input(&encoded);
+        use stage::InputPlaceholder::{Formula, Rich};
+        row.placeholders = vec![Formula(number), Rich(first), Formula(formula.clone()), Rich(last), Formula(year)];
+        let projection = ReferenceProjection::new(&row).unwrap();
+        assert_eq!(projection.plain, "[1] A. García, “Measuring RI₁ & λ accurately,” Optics 2022.");
+        let inside = projection.plain.find("RI₁").unwrap() + 1;
+        assert!(projection.boundary(&row, inside, true).is_none());
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        assert_eq!(wire.placeholders.len(), 3);
+        assert_eq!(wire.text, format!(r#"<ref-part-0><ref-0/><style id="1">Measuring </style>{}<style id="3"> accurately</style><ref-1/></ref-part-0>"#, formula.token));
+        let translate = |text: &str| text.replace("Measuring ", "测量").replace(" accurately", "的精度");
+        let reply = translate(&wire.text);
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        assert_eq!(restored[0].3.as_deref(), Some(translate(&encoded).as_str()));
+        assert_eq!(restored[0].2.placeholders.len(), 5);
+        for invalid in [reply.replace(&formula.token, ""), reply.replace("RI₁", "RI₂"),
+                        reply.replace(&formula.token, &formula.token.repeat(2)), reply.replace("46", "78")] {
+            assert!(expanded_job_output(&jobs[0], wire, Some(&invalid))[0].3.is_none());
+        }
+    }
+
+    #[test]
+    fn bibliography_anchors_a_protected_closing_bracket_with_its_separator() {
+        let number = stage::inline_placeholder("", 44, 0, "1", "1");
+        let open = stage::inline_placeholder("", 45, 2, "[", "[");
+        let close = stage::inline_placeholder("", 46, 4, "],", "],");
+        let title = "Ultrafast nonlinear optics in gas-filled hollow-core photonic crystal fibers";
+        let authors = "7. : J. C. Travers, W. Chang, J. Nold, N. Y. Joly, and P. St. J. Russell,";
+        let publication = "” J. Opt. Soc. Am. B 28(12), A11 (2011).";
+        let encoded = format!("{}{authors} “{title} {}Invited{}{publication}", number.token, open.token, close.token);
+        let mut row = input(&encoded);
+        use stage::InputPlaceholder::Formula;
+        row.placeholders = vec![Formula(number), Formula(open.clone()), Formula(close.clone())];
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        assert_eq!(wire.text, format!("<ref-part-0><ref-0/>{title} {}Invited{}<ref-1/></ref-part-0>",
+            open.token, close.token));
+        assert_eq!(wire.placeholders.len(), 2);
+        let translated = |text: &str| text.replace(title, "充气空芯光子晶体光纤中的超快非线性光学").replace("Invited", "特邀");
+        let reply = translated(&wire.text);
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        assert_eq!(restored[0].3.as_deref(), Some(translated(&encoded).as_str()));
+        for invalid in [reply.replace("],", "]"), reply.replace(&close.token, ""),
+                        reply.replace(&close.token, &format!("{}extra", close.token))] {
+            assert!(expanded_job_output(&jobs[0], wire, Some(&invalid))[0].3.is_none());
+        }
+    }
+
+    #[test]
+    fn bibliography_never_extends_a_formula_boundary_into_metadata() {
+        for suffix in [",” J. Opt. Soc. Am. B", ", 2022", ", doi:10.1234/abc", ",,", ",–"] {
+            let value = format!("]{suffix}");
+            let marker = stage::inline_placeholder("", 46, 2, &value, &value);
+            let mut row = input(&marker.token);
+            row.placeholders.push(stage::InputPlaceholder::Formula(marker));
+            let projection = ReferenceProjection::new(&row).unwrap();
+            assert!(projection.boundary(&row, 1, false).is_none(), "{suffix}");
+            assert!(projection.boundary(&row, 1, true).is_none(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn bibliography_preserves_ambiguous_or_incomplete_entries_without_affecting_body_text() {
+        let mut body = reference_job(0, input("Ordinary prose."));
+        body.layout_label = Some("text".into());
+        let mut jobs = [reference_job(0, input("[1] A. Chen, Optics 12 (2022).")), body];
+        combine_reference_jobs(&mut jobs);
+        assert!(!jobs[0].eligible && !jobs[0].unicode_present);
+        assert!(jobs[1].eligible && !jobs[1].is_reference());
+        let complete = "[1] A. Chen, “Optical fibers,” Optics 12 (2022).";
+        for ordinal in [0, 1, 2] {
+            let mut jobs = [reference_job(0, input(complete)), reference_job(ordinal, input("More"))];
+            if ordinal == 1 {
+                jobs[1].input = None;
+                jobs[1].eligible = false;
+                jobs[1].preserved = Some(PassthroughReason::AmbiguousInlineArtwork);
+            }
+            combine_reference_jobs(&mut jobs);
+            assert!(jobs.iter().all(|j| !j.eligible && !j.is_reference()));
+            if ordinal == 1 {
+                assert!(matches!(jobs[1].preserved, Some(PassthroughReason::AmbiguousInlineArtwork)));
+            }
         }
     }
 }

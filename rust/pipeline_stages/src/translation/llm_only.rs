@@ -3,13 +3,14 @@
 
 use babeldoc_ir::{
     FormulaPool, ParagraphLayoutRole, ParagraphOrigin, StylePool, StylesAndFormulasIrDocument,
-    StylesAndFormulasParagraph, StylesAndFormulasParagraphContent,
+    StylesAndFormulasIrPage, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent,
 };
 
 use crate::shared::layout_helper::is_list_item;
 use super::ordinary::{PageTracking, ParagraphTracking};
 use super::paragraph_helpers::{
     caption_heading, is_cid_paragraph, is_placeholder_only_paragraph, is_pure_numeric_paragraph,
+    publication_notice_fragments,
 };
 use super::python_semantics::{
     PythonJsonValue as V, clean_json_output, json_loads_pairs,
@@ -18,7 +19,7 @@ use super::token_count::count_tokens;
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 pub fn is_caption(label: Option<&str>) -> bool {
-    matches!(label, Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title"))
+    matches!(label, Some("figure_caption" | "table_caption" | "caption" | "caption_hybrid" | "chart_title" | "caption_prose"))
 }
 
 // A publisher may insert a whole sheet of figures or tables mid-sentence.
@@ -38,6 +39,14 @@ fn illustration_sheet(rows: &[ParagraphFacts]) -> bool {
     caption
 }
 
+fn interrupts_passage(row: &ParagraphFacts) -> bool {
+    let label = row.layout_label.as_deref();
+    row.title || is_list_item(label)
+        || matches!(label, Some("title" | "doc_title" | "paragraph_title" | "title_hybrid"))
+        || (is_body(label) && !row.invisible_metadata && !row.non_prose
+            && row.unicode.as_deref().is_none_or(|text| !caption_heading(text)))
+}
+
 /// A cross-page batch is only a scheduling decision. Join the prose only when
 /// the next page continues an unfinished sentence, with no section in between.
 pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: ParagraphId) -> bool {
@@ -51,9 +60,7 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
         return false;
     }
     if !adjacent || pages[a.page][a.index + 1..].iter()
-        .chain(&pages[b.page][..b.index]).any(|p| p.title || (p.unicode.as_deref().is_some_and(|text| !caption_heading(text)) && is_body(p.layout_label.as_deref()))
-            || is_list_item(p.layout_label.as_deref())
-            || matches!(p.layout_label.as_deref(), Some("title" | "doc_title" | "paragraph_title" | "title_hybrid")))
+        .chain(&pages[b.page][..b.index]).any(interrupts_passage)
         || [left, right].iter().any(|p| p.title || !is_body(p.layout_label.as_deref()))
     {
         return false;
@@ -63,6 +70,12 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
 
 fn continues_body(left: &ParagraphFacts, right: &ParagraphFacts) -> bool {
     if let Some(display) = left.display_below {
+        // A paragraph that follows one display and introduces another one is
+        // a new physical clause. Keep it as a separate passage item so prose
+        // cannot move across the first equation during passage reassembly.
+        if right.display_below.is_some() {
+            return false;
+        }
         return right.display_above == Some(display)
             && right.unicode.as_deref().is_some_and(super::math_context::explains_equation);
     }
@@ -72,9 +85,9 @@ fn continues_body(left: &ParagraphFacts, right: &ParagraphFacts) -> bool {
 }
 
 const PROMPT_TEMPLATE: &str = r#"$role_block
-Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs and citations. Translate text within tags except code. Never invent tags.
+Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs and citations. Translate styled prose but leave code and protected values unchanged. Never invent tags.
 $marker_rule
-Treat every numeric ID in a {id:value} marker or <style id='id'> span as the fixed identity of one source object. Copy each complete marker exactly, including its ID and, for {id:value}, its colon and value. Use natural word order. Move intact value markers with the concepts they describe. Never exchange IDs, even for identical values. Keep each style pair once around the corresponding translation. Do not split, nest or repeat style spans.
+Keep each protected occurrence in the same item. Never exchange IDs, even for identical values. Keep each style pair once around the corresponding translation, with its original <style id='id'> and </style> tags. Do not split, nest or repeat style spans.
 $special_rules
 $glossary_usage_rules_block$contextual_hints_block
 $glossary_tables_block
@@ -155,10 +168,16 @@ pub fn render_batch_prompt(
     values.insert("paragraph_rule", paragraph_rule);
     let mut rules = String::new();
     if has_list_items {
-        rules.push_str("Keep each list item separate. Preserve its leading marker in first position. Translate the full text after it.\n");
+        rules.push_str("Keep each list item separate. Preserve its leading marker in first position. For ordinary lists, translate the prose after the marker.\n");
     }
     if json_input.contains("<ref-part-") {
-        rules.push_str("Translate bibliography titles and venues in context. Keep <ref-N/> fields and <ref-part-N> span boundaries exactly. Write nothing outside the spans.\n");
+        rules.push_str(concat!(
+            "Translate standalone bibliography headings. For each item with <ref-part-N>…</ref-part-N> spans, ",
+            "read the spans together as one entry and translate only the title of the cited work. ",
+            "Keep authors, journal or conference names, years, volumes, issues, pages and DOIs unchanged. ",
+            "Copy each span boundary and each <ref-N/> field exactly once in its original order. ",
+            "Keep each field in its original span without expanding it. For that item, write nothing outside the spans.\n",
+        ));
     }
     let translation_rules = super::ordinary::translation_rules(
         batch_text_for_glossary, json_input, json_input.contains("\"math_context\""),
@@ -186,6 +205,9 @@ pub struct ParagraphFacts {
     pub cid: bool,
     pub pure_numeric: bool,
     pub placeholder_only: bool,
+    /// Excluded captions, metadata and display math can sit between sentence fragments.
+    /// Masking an unreadable paragraph alone does not make it safe to skip.
+    pub non_prose: bool,
     pub invisible_metadata: bool,
     pub box_x: Option<f64>,
     pub box_y2: Option<f64>,
@@ -227,6 +249,12 @@ pub fn is_body(label: Option<&str>) -> bool {
         || label.is_some_and(|label| label.starts_with("cross_column_body:"))
 }
 
+/// Classify the original source before masking it for translation or terminology.
+pub fn non_prose_source(paragraph: &StylesAndFormulasParagraph, display_part: bool) -> bool {
+    display_part || paragraph.unicode().as_deref().is_none_or(super::paragraph_helpers::preserve_source_text)
+        || super::paragraph_helpers::preserve_symbol_paragraph(paragraph)
+}
+
 fn cross_column_part(label: Option<&str>) -> Option<(usize, &str)> {
     let suffix = label?.strip_prefix("cross_column_body:")?;
     let (group, part) = suffix.split_once(':')?;
@@ -258,6 +286,7 @@ pub fn preserve_source_layout(label: Option<&str>) -> bool {
                     | "page_footer_hybrid"
                     | "affiliation"
                     | "algorithm_code"
+                    | "source_note"
             )
         )
 }
@@ -311,16 +340,20 @@ pub fn paragraph_facts_from_ir(
     }
 }
 
+pub fn page_paragraph_facts(page: &StylesAndFormulasIrPage) -> Vec<ParagraphFacts> {
+    page.paragraphs().iter().zip(publication_notice_fragments(page)).map(|(p, notice)| {
+        let mut facts = paragraph_facts_from_ir(p, page.formulas());
+        if notice {
+            facts.unicode = None;
+            facts.non_prose = true;
+            facts.title = false;
+        }
+        facts
+    }).collect()
+}
+
 pub fn extract_paragraph_facts(doc: &StylesAndFormulasIrDocument) -> Vec<Vec<ParagraphFacts>> {
-    doc.pages()
-        .iter()
-        .map(|page| {
-            page.paragraphs()
-                .iter()
-                .map(|p| paragraph_facts_from_ir(p, page.formulas()))
-                .collect()
-        })
-        .collect()
+    doc.pages().iter().map(page_paragraph_facts).collect()
 }
 
 pub fn stage_total(pages: &[Vec<ParagraphFacts>]) -> usize {
@@ -375,6 +408,7 @@ pub fn plan_batches(pages: &[Vec<ParagraphFacts>], min_text_length: usize) -> Ve
                 .as_deref()
                 .is_some_and(super::paragraph_helpers::preserve_source_text)
         {
+            p.non_prose = true;
             p.unicode = None;
         }
     }
@@ -415,7 +449,7 @@ pub(super) fn body_passages(
             let left = &values[pair[0].index];
             let right = &values[pair[1].index];
             let between = &values[pair[0].index + 1..pair[1].index];
-            if between.iter().any(|row| row.title || is_list_item(row.layout_label.as_deref())) {
+            if between.iter().any(interrupts_passage) {
                 continue;
             }
             let columns = matches!((cross_column_part(left.layout_label.as_deref()), cross_column_part(right.layout_label.as_deref())),
@@ -796,6 +830,121 @@ mod cross_column_tests {
     }
 
     #[test]
+    fn protected_body_cannot_be_skipped_to_reach_a_later_page_fragment() {
+        let left = paragraph(18, "plain text", "To find out the re-", 300., 40.);
+        let mut hidden = paragraph(5, "plain text", "flectance at the interface.", 20., 610.);
+        hidden.unicode = None;
+        hidden.placeholder_only = true;
+        let caption = paragraph(8, "figure_caption", "Fig. 3. Multimode fiber.", 20., 580.);
+        for label in ["plain text", "cross_column_body:0:continuation"] {
+            let right = paragraph(10, label, "neglect the small amount of radiation", 300., 560.);
+            for pages in [
+                vec![vec![left.clone()], vec![hidden.clone(), caption.clone(), right.clone()]],
+                vec![vec![left.clone(), hidden.clone()], vec![caption.clone(), right]],
+            ] {
+                let plans = plan_body_batches(&pages, 1, None);
+                assert!(plans.iter().all(|plan| !plan.joined), "{plans:?}");
+                assert_eq!(plans.iter().map(|plan| plan.paragraphs.len()).sum::<usize>(), 3);
+            }
+        }
+        let continuation = paragraph(5, "plain text", "flectance at the interface.", 20., 610.);
+        let plans = plan_body_batches(&[vec![left], vec![caption, continuation]], 1, None);
+        assert!(plans.iter().any(|plan| plan.joined && plan.kind == GroupKind::CrossPage));
+    }
+
+    #[test]
+    fn protected_body_interrupts_columns_and_displays_but_a_caption_or_equation_does_not() {
+        let mut left = paragraph(7, "cross_column_body:0:start", "We measure the power and", 20., 40.);
+        let mut right = paragraph(10, "cross_column_body:0:continuation", "neglect radiation.", 300., 560.);
+        let mut middle = paragraph(8, "figure_caption", "Fig. 3. Multimode fiber.", 20., 580.);
+        let joined = |a: &ParagraphFacts, b: &ParagraphFacts, c: &ParagraphFacts| {
+            plan_body_batches(&[vec![a.clone(), b.clone(), c.clone()]], 1, None)
+                .iter().any(|plan| plan.joined)
+        };
+        assert!(joined(&left, &middle, &right));
+        middle.layout_label = Some("plain text".into());
+        middle.unicode = None;
+        middle.placeholder_only = true;
+        assert!(!joined(&left, &middle, &right));
+        left.layout_label = Some("plain text".into());
+        left.display_below = Some(2);
+        right.layout_label = Some("plain text".into());
+        right.display_above = Some(2);
+        right.unicode = Some("where the power is measured.".into());
+        assert!(!joined(&left, &middle, &right));
+        // A numerator or denominator can retain the detector's plain-text label.
+        middle.non_prose = true;
+        assert!(joined(&left, &middle, &right));
+        let pages = vec![vec![left.clone()], vec![middle.clone(), right.clone()]];
+        assert!(plan_body_batches(&pages, 1, None).iter().any(|plan| plan.joined));
+        middle.non_prose = false;
+        middle.layout_label = Some("isolate_formula".into());
+        assert!(joined(&left, &middle, &right));
+    }
+
+    #[test]
+    fn prose_after_a_display_that_introduces_another_display_stays_separate() {
+        let mut before = paragraph(
+            6,
+            "plain text",
+            "For the first coefficient, we have",
+            40.,
+            580.,
+        );
+        before.display_below = Some(7);
+        let mut after = paragraph(
+            8,
+            "plain text",
+            "and for the second coefficient,",
+            40.,
+            540.,
+        );
+        after.display_above = Some(7);
+        after.display_below = Some(9);
+
+        let batches = plan_body_batches(&[vec![before, after]], 1, None);
+        assert!(batches.iter().all(|batch| !batch.joined));
+        assert_eq!(
+            batches.iter().map(|batch| batch.paragraphs.len()).sum::<usize>(),
+            2
+        );
+    }
+
+    #[test]
+    fn cross_page_prose_between_two_displays_stays_separate() {
+        let mut before = paragraph(
+            6,
+            "plain text",
+            "For the first coefficient, we have",
+            40.,
+            580.,
+        );
+        before.display_below = Some(7);
+        let mut after = paragraph(
+            8,
+            "plain text",
+            "and for the second coefficient,",
+            40.,
+            540.,
+        );
+        after.display_above = Some(7);
+        after.display_below = Some(9);
+
+        let pages = vec![vec![before], vec![after]];
+        assert!(!continues_across_pages(
+            &pages,
+            ParagraphId { page: 0, index: 0 },
+            ParagraphId { page: 1, index: 0 },
+        ));
+        let batches = plan_body_batches(&pages, 1, None);
+        assert!(batches.iter().all(|batch| !batch.joined));
+        assert_eq!(
+            batches.iter().map(|batch| batch.paragraphs.len()).sum::<usize>(),
+            2
+        );
+    }
+
+    #[test]
     fn speculative_page_pair_cannot_claim_one_half_of_a_column_continuation() {
         let pages = vec![
             vec![paragraph(0, "text", "The first page ends.", 20., 45.)],
@@ -891,17 +1040,51 @@ mod cross_column_tests {
 
     #[test]
     fn prompt_keeps_numbered_markers_bound_to_their_source_objects() {
+        let source = r#"A <f id="41">RI₂</f> and B <f id="87">RI₂</f> <style id='42'>same</style><style id='43'>same</style>"#;
         let rows = batch_json(&[RequestRow {
-            input: "A {41:2D} <style id='42'>same</style><style id='43'>same</style>".into(),
+            input: source.into(),
             layout_label: Some("text".into()),
             math_context: None,
         }]);
         let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
-        assert!(prompt.contains("fixed identity of one source object"));
-        assert!(prompt.contains("including its ID and, for {id:value}, its colon and value"));
-        assert!(prompt.contains("Move intact value markers with the concepts they describe"));
-        assert!(prompt.contains("Never exchange IDs, even for identical values"));
-        assert!(!prompt.contains("Keep all markers in their original order"));
+        let (rules, input) = prompt.rsplit_once("\n## Here is the input:\n").unwrap();
+        assert!(rules.contains("inline <f> block") && !rules.contains("<f id="));
+        assert!(rules.contains("Never exchange IDs, even for identical values"));
+        assert!(rules.contains("same item"));
+        assert!(rules.contains("Keep each style pair once"));
+        assert!(!rules.contains("{id:"));
+        assert!(!rules.contains("Keep all markers in their original order"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(input).unwrap()[0]["input"], source);
+        assert_eq!(prompt.matches("RI₂").count(), 2);
+    }
+
+    #[test]
+    fn bibliography_rules_translate_only_titles_and_keep_metadata_local_on_retry() {
+        let reference = r#"<ref-part-0><ref-0/>Optical <f id="41">RI₂</f></ref-part-0><ref-part-1> sensors<ref-1/></ref-part-1>"#;
+        let items = [
+            RequestRow { input: "References".into(), layout_label: Some("title".into()), math_context: None },
+            RequestRow { input: reference.into(), layout_label: Some("reference_entry:1:0".into()), math_context: None },
+            RequestRow { input: "1. Repeat the measurement.".into(), layout_label: Some("list_item".into()), math_context: None },
+        ];
+        let prompt = render_batch_prompt("", "zh", &batch_json(&items), "", None, None, &[], true);
+        let retry = render_subset_prompt(&prompt, "", &batch_json(&items[1..2]));
+        for (request, index) in [(&prompt, 1usize), (&retry, 0usize)] {
+            let (rules, input) = request.rsplit_once("\n## Here is the input:\n").unwrap();
+            assert!(rules.contains("Translate standalone bibliography headings"));
+            assert!(rules.contains("translate only the title of the cited work"));
+            assert!(rules.contains("authors, journal or conference names, years, volumes, issues, pages and DOIs unchanged"));
+            assert!(rules.contains("<ref-N/>") && rules.contains("<ref-part-N>") && rules.contains("</ref-part-N>"));
+            assert!(rules.contains("in its original span without expanding it"));
+            assert!(rules.contains("For that item, write nothing outside the spans"));
+            assert!(!rules.contains("titles and venues"));
+            assert!(rules.contains("inline <f> block"));
+            let rows: serde_json::Value = serde_json::from_str(input).unwrap();
+            assert_eq!(rows[index]["input"], reference);
+            assert_eq!(request.matches("RI₂").count(), 1);
+        }
+        let list = render_batch_prompt("", "zh", &batch_json(&items[2..]), "", None, None, &[], true);
+        assert!(list.contains("Keep each list item separate."));
+        assert!(!list.contains("<ref-part-N>"));
     }
 
     #[test]

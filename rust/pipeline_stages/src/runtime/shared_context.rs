@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use babeldoc_ir::StylesAndFormulasIrDocument;
 use crate::translation::glossary::{Glossary, finalize_terms, normalize_source};
-use crate::translation::math_context::MathIndex;
+use crate::translation::math_context::{InlineFormulaKey, MathIndex};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TitleContextSnapshot {
@@ -60,6 +60,16 @@ impl SharedContextRoot {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let index = state.math_index.get_or_insert_default();
         Arc::make_mut(index).add_document(document, page_offset);
+    }
+
+    pub fn register_inline_formulas(
+        &self,
+        keys: &[InlineFormulaKey],
+        ids: &[i64],
+    ) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = state.math_index.get_or_insert_default();
+        Arc::make_mut(index).register_inline_formulas(keys, ids)
     }
 
     pub fn previous_page_body(&self, next_page: usize) -> Option<String> {

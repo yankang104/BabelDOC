@@ -91,7 +91,8 @@ impl PassageMath {
         for placeholder in &item.input.placeholders[part.markers.clone()] {
             match placeholder {
                 InputPlaceholder::Formula(formula) => {
-                    let value = formula.inline_value().unwrap_or(&formula.source_chars);
+                    let inline = formula.inline_value();
+                    let value = inline.as_deref().unwrap_or(&formula.source_chars);
                     collect_symbols(value, &mut scope.symbols);
                     prose = prose.replace(&formula.token, value);
                 }
@@ -195,14 +196,9 @@ impl ReadOnlyMath {
     }
 
     pub fn check(&self, input: &TranslateInput, reply: &str) -> Result<(), OutputError> {
-        let translated = std::cell::LazyCell::new(|| {
-            let normalized = super::ordinary::normalize_formula_markers(input, reply);
-            without_spaces(&input.unmarked_text(&normalized))
-        });
-        let source = std::cell::LazyCell::new(|| {
-            let normalized = super::ordinary::normalize_formula_markers(input, &input.text);
-            without_spaces(&input.unmarked_text(&normalized))
-        });
+        // Exclude only intact tokens. The output parser must see any changed value verbatim.
+        let translated = std::cell::LazyCell::new(|| without_spaces(&input.unmarked_text(reply)));
+        let source = std::cell::LazyCell::new(|| without_spaces(&input.unmarked_text(&input.text)));
         let copied = |expression: &str| {
             let copies = translated.matches(expression).count();
             copies > 0 && copies > source.matches(expression).count()
@@ -212,11 +208,16 @@ impl ReadOnlyMath {
         }
         for marker in &input.placeholders {
             if let InputPlaceholder::Formula(formula) = marker
-                && let Some(value) = formula.inline_value()
+                && let Some(value) = formula.inline_value().as_deref()
                 && complex_expression(value)
-                && copied(&without_spaces(value))
             {
-                return Err(OutputError::DuplicateInlineValue);
+                // A model can echo either the decoded math or the exact text it saw in the tag.
+                let encoded = formula.encoded_inline_value();
+                if copied(&without_spaces(value))
+                    || encoded.is_some_and(|raw| raw != value && copied(&without_spaces(raw)))
+                {
+                    return Err(OutputError::DuplicateInlineValue);
+                }
             }
         }
         Ok(())
@@ -254,32 +255,34 @@ mod tests {
     }
 
     #[test]
-    fn intact_complex_markers_survive_reordering_and_restore_changed_values() {
+    fn intact_complex_markers_survive_reordering_but_changed_values_are_rejected() {
         for expression in ["[u,v; w,z]", "(1+(x)/(y))/(p+q)", "∑_(i=1)^(N)x_(i)", "h(f(x),y)"] {
-            let original = format!("Compare {{1:{expression}}} and {{2:r(s(u))}}.");
+            let original = format!(r#"Compare <f id="1">{expression}</f> and <f id="2">r(s(u))</f>."#);
             let input = with_markers(&original, &[expression, "r(s(u))"]);
             let parse = |reply: &str| super::super::ordinary::parse_output(&input, reply);
-            assert!(parse(&format!("比较 {{2:r(s(u))}} 和 {{1:{expression}}}。")).is_some());
-            assert!(parse("比较 {1:changed} 和 {2:r(s(u))}。").is_some());
-            assert!(parse("比较 {v1} 和 {2:r(s(u))}。").is_none());
+            assert!(parse(&format!(r#"比较 <f id="2">r(s(u))</f> 和 <f id="1">{expression}</f>。"#)).is_some());
+            assert!(parse(r#"比较 <f id="1">changed</f> 和 <f id="2">r(s(u))</f>。"#).is_none());
+            assert!(parse(r#"比较 {v1} 和 <f id="2">r(s(u))</f>。"#).is_none());
         }
     }
 
     #[test]
-    fn changed_formula_value_is_restored_to_its_source_marker() {
+    fn changed_formula_value_cannot_be_repaired_by_matching_id() {
         let formula = inline_placeholder("", 7, 0, "2D", "2D");
         let input = prepare_translated_text(
-            &["The {7:2D} box.".into()],
+            &[r#"The <f id="7">2D</f> box."#.into()],
             vec![InputPlaceholder::Formula(formula)],
             Vec::new(),
         );
-        let (output, parts) =
-            super::super::ordinary::try_parse_output(&input, "二维{7:二维}边界框。")
-                .unwrap();
-        assert_eq!(output, "二维{7:2D}边界框。");
+        let reply = r#"<f id="7">2D</f>边界框。"#;
+        let (output, parts) = super::super::ordinary::try_parse_output(&input, reply).unwrap();
+        assert_eq!(output, reply);
         assert!(parts.contains(&super::super::ordinary::ParsedPart::Formula {
             composition_index: 0,
         }));
+        for changed in [r#"<f id="7">二维</f>边界框。"#, "{7:2D}边界框。"] {
+            assert!(super::super::ordinary::try_parse_output(&input, changed).is_err());
+        }
     }
 
     #[test]
@@ -289,8 +292,8 @@ mod tests {
             json!({"variables":{"V":"voltage"}}),
         ];
         let read_only = ReadOnlyMath::from_contexts(&contexts);
-        let input = with_markers("Check {1:h(f(x),y)} when Q = kR.", &["h(f(x),y)"]);
-        let correct = "当 Q=kR 时，检查 {1:h(f(x),y)}。";
+        let input = with_markers(r#"Check <f id="1">h(f(x),y)</f> when Q = kR."#, &["h(f(x),y)"]);
+        let correct = r#"当 Q=kR 时，检查 <f id="1">h(f(x),y)</f>。"#;
         assert_eq!(read_only.check(&input, correct), Ok(()));
         for extra in [
             "J=P / V",
@@ -308,14 +311,45 @@ mod tests {
             Err(OutputError::DuplicateInlineValue)
         );
         assert_eq!(
-            read_only.check(&input, "当 Q=kR 时，检查 {1:改写后的数学内容}。"),
-            Ok(())
+            read_only.check(&input, r#"当 Q=kR 时，检查 <f id="1">J=P/V</f>。"#),
+            Err(OutputError::CopiedMathContext)
         );
     }
 
     #[test]
+    fn escaped_math_is_checked_as_source_text_only_outside_intact_markers() {
+        let original = r#"Use <f id="1">h(f(x)) &lt; y &amp; z</f>."#;
+        let input = with_markers(original, &["h(f(x)) < y & z"]);
+        let reply = r#"使用 <f id="1">h(f(x)) &lt; y &amp; z</f>。"#;
+        let read_only = ReadOnlyMath::default();
+        assert_eq!(read_only.check(&input, reply), Ok(()));
+        for extra in ["h(f(x)) < y & z", "h(f(x)) &lt; y &amp; z"] {
+            assert_eq!(
+                read_only.check(&input, &format!("{reply} {extra}")),
+                Err(OutputError::DuplicateInlineValue)
+            );
+        }
+    }
+
+    #[test]
+    fn split_math_context_uses_decoded_symbols_without_tag_or_entity_names() {
+        let first = with_markers(r#"Start. Compare <f id="1">P &lt; Q</f> with"#, &["P < Q"]);
+        let second = with_markers("the threshold. Stop.", &[]);
+        let context = json!({"variables":{
+            "P":"power", "Q":"heat", "f":"frequency", "l":"length", "t":"time"
+        }});
+        let items = plan_passage(&[&first, &second]);
+        let request = MathRequest::for_passage(&items[1], |index| match index {
+            0 => (&first, Some(&context)),
+            _ => (&second, None),
+        });
+        assert_eq!(request.context, Some(json!({"variables":{"P":"power", "Q":"heat"}})));
+        assert_eq!(request.text, r#"Compare <f id="1">P &lt; Q</f> with the threshold."#);
+    }
+
+    #[test]
     fn split_sentences_scope_unparenthesized_equation_numbers_to_their_own_reference() {
-        let first = with_markers("First calibrate. Using Eqn. {1:12}, we find", &["12"]);
+        let first = with_markers(r#"First calibrate. Using Eqn. <f id="1">12</f>, we find"#, &["12"]);
         let second = with_markers("the result. Then stop.", &[]);
         let context = json!({"equations":[{"label":"(12)","lines":["G = kP"]}]});
         let items = plan_passage(&[&first, &second]);
@@ -328,7 +362,7 @@ mod tests {
     #[test]
     fn passage_keeps_display_local_and_sends_only_definitions_used_in_prose() {
         let first = with_markers(
-            "First use {1:W}. Using Equation {2:(7)}, we obtain",
+            r#"First use <f id="1">W</f>. Using Equation <f id="2">(7)</f>, we obtain"#,
             &["W", "(7)"],
         );
         let second = with_markers("the solution. We then stop.", &[]);
@@ -359,7 +393,7 @@ mod tests {
     #[test]
     fn a_split_explanation_keeps_only_the_adjacent_equation_and_its_own_references() {
         let first = with_markers(
-            "Where {1:P} is the power. Using Equation {2:(6)}, we obtain",
+            r#"Where <f id="1">P</f> is the power. Using Equation <f id="2">(6)</f>, we obtain"#,
             &["P", "(6)"],
         );
         let second = with_markers("the pressure.", &[]);
@@ -388,7 +422,7 @@ mod tests {
     #[test]
     fn a_linked_label_stays_with_its_sentence_when_the_paragraph_is_split() {
         let first = with_markers(
-            "Another result. The bound {1:(23)} also applies to",
+            r#"Another result. The bound <f id="1">(23)</f> also applies to"#,
             &["(23)"],
         );
         let next = with_markers("the solution. We then stop.", &[]);
@@ -410,7 +444,7 @@ mod tests {
     #[test]
     fn split_equation_prefix_and_number_keep_their_context_in_the_joined_sentence() {
         let first = with_markers("First stop. We solve Eq.", &[]);
-        let second = with_markers("{1:(9)} for the pressure. Another sentence.", &["(9)"]);
+        let second = with_markers(r#"<f id="1">(9)</f> for the pressure. Another sentence."#, &["(9)"]);
         let context = json!({"equations":[{"label":"(9)","lines":["F = pA"]}]});
         let items = plan_passage(&[&first, &second]);
         let requests = items

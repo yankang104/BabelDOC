@@ -761,6 +761,14 @@ struct DebugLabel {
 // Section 6: Layout Regions, Paragraph Sub-Components, Outcomes, and Paragraph
 // ============================================================================
 
+/// Original model coordinates (top-left, points) before expansion and rounding.
+/// Fallback lines and unions of multiple detections have no single source box.
+#[value(copy)]
+struct LayoutDetection {
+    pub xyxy: [f64; 4],
+    pub confidence: f64,
+}
+
 #[object(generated_at = LayoutParser)]
 struct LayoutRegion {
     #[stage(read = [ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting, Writer], write = [LayoutParser])]
@@ -772,8 +780,8 @@ struct LayoutRegion {
     #[stage(read = [StylesAndFormulas, Translation, AddDebugInformation, Typesetting], write = [LayoutParser, ParagraphFinder])]
     class_name: String,
 
-    #[diagnostic]
-    conf: Option<f64>,
+    #[stage(read = [ParagraphFinder], write = [LayoutParser])]
+    detection: Option<LayoutDetection>,
 }
 
 /// Replaces `PdfLine` (`render_order` deleted).

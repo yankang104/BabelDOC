@@ -4,7 +4,8 @@ use crate::stages::styles_and_formulas::{
     joins_vertical_bar, radical_range,
 };
 use babeldoc_ir::{
-    BoundingBox, Formula, FormulaProtectionReason, StylePool, StylesAndFormulasCharacter,
+    BoundingBox, FontPool, Formula, FormulaProtectionReason, ParagraphFinderIrPage, RenderScope,
+    StylePool, StylesAndFormulasCharacter,
     StylesAndFormulasCharacterPayload, StylesAndFormulasCurve, StylesAndFormulasFormInstance,
     UnicodeDecodeStatus,
 };
@@ -215,6 +216,22 @@ fn read_row(
             continue;
         }
         if matches!(text.as_ref(), "′" | "″" | "'") {
+            // A smaller prime at the upper right of a pending subscript belongs
+            // to that subscript. Its ink sits well below a prime on the base.
+            if let (Some((baseline_y, _)), Some(&lower)) = (baseline, scripts.lower.last()) {
+                let em = size(lower)?;
+                let gap = glyph.bounding_box().x - lower.bounding_box().x2;
+                if size(glyph)? < 0.92 * em
+                    && lower.char_unicode_cow()?.ends_with(char::is_alphanumeric)
+                    && (-0.1 * em..=0.4 * em).contains(&gap)
+                    && glyph.bounding_box().y > lower.bounding_box().y
+                    && glyph.bounding_box().y <= baseline_y
+                    && (glyph.char_visual_bbox()?.y2 - lower.char_visual_bbox()?.y2).abs() <= 0.2 * em
+                {
+                    scripts.lower.push(glyph);
+                    continue;
+                }
+            }
             if expression.ends_with('′') && text != "″" {
                 expression.pop();
                 expression.push('″');
@@ -374,6 +391,64 @@ fn append_line(
     append_run(expression, remaining, styles)
 }
 
+fn is_mt_extra(page: &ParagraphFinderIrPage, fonts: &FontPool, scope: &RenderScope, key: &str) -> bool {
+    let local = match scope {
+        RenderScope::PageMainStream => &[][..],
+        RenderScope::FormXobject { xobj_id } => {
+            let Some(form) = page.xobjects().iter().find(|form| form.xobj_id() == xobj_id) else {
+                return false;
+            };
+            form.fonts().as_slice()
+        }
+    };
+    // Form resources shadow matching page keys. Never infer the font from a key
+    // such as C2_0, which can refer to unrelated faces in different scopes.
+    for &id in local.iter().chain(page.fonts()) {
+        let Some(font) = fonts.try_get(id) else { return false };
+        if font.source_key == key {
+            return font.name == "MTExtra" || font.name.strip_suffix("+MTExtra").is_some_and(|tag| {
+                tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase())
+            });
+        }
+    }
+    false
+}
+
+/// Read legacy symbol codes only when the glyph's own font identifies their
+/// encoding. The original character pool, CID and PDF replay remain untouched.
+pub(crate) fn read_expression_with_fonts(
+    characters: &[StylesAndFormulasCharacter],
+    curves: &[StylesAndFormulasCurve],
+    forms: &[StylesAndFormulasFormInstance],
+    page: &ParagraphFinderIrPage,
+    fonts: &FontPool,
+) -> Option<String> {
+    let mut readable = std::borrow::Cow::Borrowed(characters);
+    for (index, glyph) in characters.iter().enumerate() {
+        let StylesAndFormulasCharacterPayload::SourceGlyph {
+            decode: UnicodeDecodeStatus::Decoded { text }, scope, ..
+        } = glyph.payload() else { continue };
+        let value = match text.as_str() {
+            "\u{f020}" => " ",
+            "\u{f03b}" => "≃", // MT Extra has a tilde above a single straight bar.
+            _ => continue,
+        };
+        let key = page.styles().get(*glyph.style()).font_key.as_deref()?;
+        if !is_mt_extra(page, fonts, scope, key) {
+            return None;
+        }
+        let mut payload = glyph.payload().clone();
+        let StylesAndFormulasCharacterPayload::SourceGlyph { decode, .. } = &mut payload else { unreachable!() };
+        *decode = UnicodeDecodeStatus::Decoded { text: value.into() };
+        readable.to_mut()[index] = StylesAndFormulasCharacter::new(
+            *glyph.link_anchor_id(), *glyph.horizontal_aspect(), *glyph.style(), *glyph.bounding_box(),
+            glyph.render_order().clone(), *glyph.advance(), *glyph.vertical(), *glyph.scale(),
+            *glyph.is_debug_overlay(), *glyph.formula_layout_id(), payload,
+        );
+    }
+    read_expression(&readable, curves, forms, page.styles())
+}
+
 pub fn read_expression(
     characters: &[StylesAndFormulasCharacter],
     curves: &[StylesAndFormulasCurve],
@@ -482,7 +557,7 @@ fn read_region(
         expression.push_str(&format!("({top})/({bottom})"));
     }
     append_line(&mut expression, &characters[cursor..], styles)?;
-    (!expression.trim().is_empty()).then(|| expression.trim().replace('{', "｛").replace('}', "｝"))
+    (!expression.trim().is_empty()).then(|| expression.trim().to_owned())
 }
 
 fn assembled_symbol(
@@ -778,11 +853,29 @@ pub(super) fn read_display_lines(
         return None;
     }
     if !prefix.is_empty() {
-        lines[0].insert_str(0, &format!("{}｛", read_region(&prefix, &[], styles)?));
-        lines.last_mut()?.push('｝');
+        lines[0].insert_str(0, &format!("{}{{", read_region(&prefix, &[], styles)?));
+        lines.last_mut()?.push('}');
     }
     Some(lines)
 }
+// Compact only numeric subscripts inferred from the glyph geometry. Literal
+// underscores and the internal grammar used to resolve definitions stay intact.
+fn inline_expression(expression: &str, source: &str) -> String {
+    if !expression.contains("_(") || source.contains('_') {
+        return expression.to_owned();
+    }
+    static INDEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([\p{L}\p{M}′″])_\(([0-9]+)\)").unwrap()
+    });
+    INDEX.replace_all(expression, |caps: &regex::Captures<'_>| {
+        let mut value = caps[1].to_owned();
+        value.extend(caps[2].bytes().map(|digit| {
+            char::from_u32(0x2080 + u32::from(digit - b'0')).unwrap()
+        }));
+        value
+    }).into_owned()
+}
+
 pub fn inline_value(formula: &Formula, source: &str) -> String {
     if formula.characters.is_empty() && (!formula.forms.is_empty() || !formula.curves.is_empty()) {
         return "formula image".into();
@@ -793,8 +886,8 @@ pub fn inline_value(formula: &Formula, source: &str) -> String {
         return source.trim().to_owned();
     }
     match &formula.expression {
-        Some(expression) => expression.clone(),
-        None => source.trim().replace('{', "｛").replace('}', "｝"),
+        Some(expression) => inline_expression(expression, source),
+        None => source.trim().to_owned(),
     }
 }
 
@@ -866,6 +959,148 @@ mod tests {
     fn read_expression(symbols: &[(&str, f64, f64, f64, f64, f64)]) -> String {
         let (characters, styles) = prepare_symbols(symbols);
         read_region(&characters, &[], &styles).unwrap()
+    }
+
+    fn legacy_math_input(
+        font_name: &str, local_font: Option<&str>, scope: RenderScope, text: &str,
+    ) -> (Vec<StylesAndFormulasCharacter>, ParagraphFinderIrPage, FontPool) {
+        use babeldoc_ir::{FontId, FontResource, FontStyleFlags, PageNumber, PageObjectId,
+            PageOcrSignals, ParagraphFinderFormXobject, XobjId, XrefId};
+        let mut fonts = FontPool::new();
+        let mut add_font = |name: &str, key: &str| {
+            fonts.push(FontResource {
+                id: FontId(fonts.len()), source_key: key.into(), name: name.into(),
+                encoding_length: 2, font_subtype: None, type3_em_height: None, xref_id: None,
+                style_flags: FontStyleFlags { bold: None, italic: None, monospace: None, serif: None },
+            })
+        };
+        let page_fonts = vec![add_font("TimesNewRoman", "body"), add_font(font_name, "math")];
+        let form_fonts = local_font.map(|name| add_font(name, "math")).into_iter().collect();
+        let form = ParagraphFinderFormXobject::new(XobjId(7), XrefId(9), None, form_fonts, None);
+        let mut styles = StylePool::new();
+        let mut characters = Vec::new();
+        for (index, ch) in text.chars().enumerate() {
+            let style = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_size: Some(8.),
+                font_key: Some(if ch.is_ascii() { "body" } else { "math" }.into()),
+            });
+            let x = 4. * index as f64;
+            let bounds = BoundingBox { x, y: 10., x2: x + 4., y2: 18. };
+            characters.push(StylesAndFormulasCharacter::new(
+                None, None, style, bounds, RenderOrder::Original { order: index as i64, sub: 0 },
+                4., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: index as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                    visual_bbox: bounds, scope: scope.clone(), render_mode: SourceRenderMode::Fill,
+                    visibility: SourceVisibilitySignals::default(),
+                },
+            ));
+        }
+        let page = ParagraphFinderIrPage::new(
+            PageNumber(0), PageObjectId(1), BoundingBox { x: 0., y: 0., x2: 100., y2: 100. },
+            PageOcrSignals::default(), vec![], vec![form], page_fonts, styles, vec![], vec![],
+            vec![], vec![], vec![], vec![], vec![],
+        );
+        (characters, page, fonts)
+    }
+
+    #[test]
+    fn mt_extra_is_readable_in_the_actual_inline_marker_without_changing_source_glyphs() {
+        use crate::translation::ordinary::{ParagraphPart, paragraph_parts};
+        use babeldoc_ir::{DebugId, FormulaPool, LayoutId, ParagraphId, ParagraphLayoutRole,
+            ParagraphOcrState, ParagraphOrigin, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent};
+        let source = "d/D\u{f020}\u{f03b} 0.68";
+        let (characters, page, fonts) = legacy_math_input("ABCDEF+MTExtra", None, RenderScope::PageMainStream, source);
+        let original = characters.clone();
+        assert_eq!(super::read_expression(&characters, &[], &[], page.styles()), None);
+        let expression = read_expression_with_fonts(&characters, &[], &[], &page, &fonts);
+        assert_eq!(expression.as_deref(), Some("d/D ≃ 0.68"));
+        assert_eq!(characters, original);
+        let mut formulas = FormulaPool::new();
+        let id = formulas.push(Formula {
+            expression, continues_previous: false, bounding_box: *page.cropbox(), characters,
+            curves: vec![], forms: vec![], x_offset: 0., y_offset: 0., x_advance: 40.,
+            protection_reasons: vec![FormulaProtectionReason::FormulaFont],
+        });
+        let paragraph = StylesAndFormulasParagraph::new(
+            vec![], ParagraphId(0), ParagraphOrigin::DocumentText {
+                debug_id: DebugId("test".into()), layout_id: LayoutId(1),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "text".into(),
+            }, Some(*page.cropbox()), None, vec![StylesAndFormulasParagraphContent::Formula { id }],
+            RenderScope::PageMainStream, Some(source.into()), false, false, None,
+            ParagraphOcrState::VisibleVector, None, None,
+        );
+        let (parts, _) = paragraph_parts(&paragraph, &formulas, 0);
+        let [ParagraphPart::Protected(marker)] = parts.as_slice() else { panic!() };
+        assert_eq!(marker.inline_value().as_deref(), Some("d/D ≃ 0.68"));
+        assert!(marker.has_readable_value());
+        assert_eq!(marker.source_chars, source);
+        assert_eq!(formulas.get(id).characters, original);
+    }
+
+    #[test]
+    fn mt_extra_requires_both_a_known_code_and_the_effective_font_in_the_glyph_scope() {
+        use babeldoc_ir::XobjId;
+        let form = RenderScope::FormXobject { xobj_id: XobjId(7) };
+        let read = |name, local, scope, text| {
+            let (characters, page, fonts) = legacy_math_input(name, local, scope, text);
+            read_expression_with_fonts(&characters, &[], &[], &page, &fonts)
+        };
+        let text = "x\u{f03b}y";
+        for name in ["Other", "FakeMTExtra", "MTExtraBold", "Wrong+MTExtra", "ABCDEF+NotMTExtra"] {
+            assert_eq!(read(name, None, RenderScope::PageMainStream, text), None, "{name}");
+        }
+        assert_eq!(read("MTExtra", Some("Symbol"), form.clone(), text), None);
+        assert_eq!(read("Symbol", Some("MTExtra"), form.clone(), text).as_deref(), Some("x≃y"));
+        assert_eq!(read("MTExtra", None, form, text).as_deref(), Some("x≃y"));
+        assert_eq!(read("MTExtra", None, RenderScope::FormXobject { xobj_id: XobjId(99) }, text), None);
+        assert_eq!(read("MTExtra", None, RenderScope::PageMainStream, "x\u{f020}\u{f03c}y"), None);
+        assert_eq!(read("Symbol", None, RenderScope::PageMainStream, "x\u{f020}y"), None);
+    }
+
+    #[test]
+    fn inline_indices_follow_the_lowered_glyphs_without_changing_math_context() {
+        let (characters, styles) = prepare_symbols(&[
+            ("R", 0., 10., 11., 10., 18.),
+            ("I", 4., 10., 11., 10., 18.),
+            ("1", 8., 8., 6.41, 8., 12.),
+        ]);
+        let mut formula = Formula {
+            expression: read_region(&characters, &[], &styles),
+            continues_previous: false,
+            bounding_box: BoundingBox { x: 0., y: 8., x2: 12., y2: 21. },
+            characters,
+            curves: vec![],
+            forms: vec![],
+            x_offset: 0.,
+            y_offset: 0.,
+            x_advance: 12.,
+            protection_reasons: vec![],
+        };
+        assert_eq!(inline_value(&formula, "RI1"), "RI₁");
+        assert_eq!(formula.expression.as_deref(), Some("RI_(1)"));
+        formula.expression = None;
+        assert_eq!(inline_value(&formula, " {RI_(1), f(2)} "), "{RI_(1), f(2)}");
+    }
+
+    #[test]
+    fn only_generated_decimal_indices_are_compacted() {
+        for (expression, source, expected) in [
+            ("LP_(01)", "LP01", "LP₀₁"),
+            ("I_(0)(x,y)", "I0(x,y)", "I₀(x,y)"),
+            ("[∆λ_(1), ∆λ_(2), ∆λ_(3)]^(T)", "[∆λ1, ∆λ2, ∆λ3]T", "[∆λ₁, ∆λ₂, ∆λ₃]^(T)"),
+            ("{x′_(0), x_(i)}", "{x′0, xi}", "{x′₀, x_(i)}"),
+            ("RI_(1)", "RI_(1)", "RI_(1)"),
+            ("RI(1) + a_((2))", "RI(1) + a(2)", "RI(1) + a_((2))"),
+            ("x_(i+1)^(2) + ∫_(0)^(∞)", "xi+12 + ∫0∞", "x_(i+1)^(2) + ∫_(0)^(∞)"),
+        ] {
+            assert_eq!(inline_expression(expression, source), expected);
+        }
+    }
+
+    #[test]
+    fn set_delimiters_keep_their_source_width() {
+        assert_layout(&[("{x : x>0}", 0., 10., 10.)], &[], "{x : x>0}");
+        assert_layout(&[("｛x｝", 0., 10., 10.)], &[], "｛x｝");
     }
 
     fn assert_layout(runs: &[(&str, f64, f64, f64)], bars: &[(f64, f64, f64)], expected: &str) {
@@ -1050,7 +1285,7 @@ mod tests {
             let (characters, styles) = prepare_symbols(&symbols);
             assert_eq!(
                 read_display_lines(characters, &[], &styles, &[]).unwrap(),
-                ["f(x)=｛x^(2),x≥0", "−x,x<0｝"]
+                ["f(x)={x^(2),x≥0", "−x,x<0}"]
             );
         }
     }
@@ -1130,6 +1365,26 @@ mod tests {
             ("q", 16., 8., 7., 8., 13.),
         ]);
         assert_eq!(expression, "p̂_(j)+w_(q̃)");
+    }
+
+    #[test]
+    fn a_prime_on_a_subscript_does_not_double_the_prime_on_the_base() {
+        let symbols = [
+            ("g", 0., 10., 10., 8., 14.4), ("(", 4., 10., 10., 7.5, 17.5),
+            ("x", 8., 10., 10., 9.9, 14.4), ("′", 12., 13.63, 7., 13.92, 17.54),
+            ("M", 12., 7.25, 7., 7.25, 12.03), ("′", 16.75, 9.25, 5., 9.44, 12.05),
+            (")", 21., 10., 10., 7.5, 17.5),
+        ];
+        assert_eq!(read_expression(&symbols), "g(x′_(M′))");
+        let mut reversed = symbols;
+        reversed.swap(3, 4);
+        assert_eq!(read_expression(&reversed), "g(x′_(M′))");
+        let mut same_level = symbols;
+        same_level[5] = ("′", 16.75, 13.63, 7., 13.92, 17.54);
+        assert_eq!(read_expression(&same_level), "g(x″_(M))");
+        let mut only_index = symbols.to_vec();
+        only_index.remove(3);
+        assert_eq!(read_expression(&only_index), "g(x_(M′))");
     }
 
     #[test]

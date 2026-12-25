@@ -2,7 +2,7 @@
 use crate::shared::layout_helper::{decode_status_text, Layout, is_text_layout};
 use crate::{ProgressReporter, StageError};
 use babeldoc_ir::{
-    BoundingBox, CharacterStyle, DebugRectangleGeometry, GraphicState, GraphicStateId, LayoutId,
+    BoundingBox, CharacterStyle, DebugRectangleGeometry, GraphicState, GraphicStateId, LayoutDetection, LayoutId,
     LayoutParserCharacterPayload, LayoutParserDebugLabel, LayoutParserDebugRectangle,
     LayoutParserIrDocument, LayoutParserIrPage, LayoutParserLayoutRegion,
     ParagraphFinderIrDocument, ParserIrDocument, RenderOrder, RenderScope, ScanDetectionIrDocument,
@@ -544,7 +544,7 @@ fn same_region(a: [f64; 4], b: [f64; 4]) -> bool {
 
 pub fn apply_model(document: &mut LayoutParserIrDocument, result: &PageResult) -> Result<(), StageError> {
     // Conversion is deliberately complete before publication, including foreign pages.
-    let mut regions = Vec::<(&str, [f64; 4], f64)>::new();
+    let mut regions = Vec::<(&str, [f64; 4], Option<LayoutDetection>)>::new();
     for b in &result.boxes {
         let bounds = convert_box(
             b.xyxy,
@@ -556,7 +556,7 @@ pub fn apply_model(document: &mut LayoutParserIrDocument, result: &PageResult) -
         // Duplicate detections need one owner for all glyphs, including the
         // narrow edges that only one of the two boxes covers.
         if is_text_layout(Some(&Layout::new(LayoutId(0), b.class_name.clone())))
-            && let Some((_, existing, confidence)) = regions
+            && let Some((_, existing, detection)) = regions
                 .iter_mut()
                 .find(|(name, r, _)| *name == b.class_name && same_region(*r, bounds))
         {
@@ -566,14 +566,22 @@ pub fn apply_model(document: &mut LayoutParserIrDocument, result: &PageResult) -
                 existing[2].max(bounds[2]),
                 existing[3].max(bounds[3]),
             ];
-            *confidence = confidence.max(b.conf);
+            // A union cannot establish that two classes came from one detection.
+            *detection = None;
         } else {
-            regions.push((&b.class_name, bounds, b.conf));
+            let detection = (0.0..=1.0).contains(&b.conf).then(|| LayoutDetection {
+                xyxy: b.xyxy.map(|v| match v {
+                    Coordinate::F32(x) => f64::from(x),
+                    Coordinate::F64(x) => x,
+                }),
+                confidence: b.conf,
+            });
+            regions.push((&b.class_name, bounds, detection));
         }
     }
     if let Some(index) = result.index {
-        let layouts = regions.into_iter().enumerate().map(|(i, (label, bounds, _confidence))| {
-            LayoutParserLayoutRegion::new(LayoutId(i as u32 + 1), box_value(bounds), label.to_owned())
+        let layouts = regions.into_iter().enumerate().map(|(i, (label, bounds, detection))| {
+            LayoutParserLayoutRegion::new(LayoutId(i as u32 + 1), box_value(bounds), label.to_owned(), detection)
         }).collect();
         let page = document.pages_mut().get_mut(index)
             .ok_or_else(|| StageError::failed("layout page index out of bounds"))?;
@@ -651,6 +659,7 @@ fn fallback_page(
             id,
             box_value(b),
             "fallback_line".into(),
+            None,
         ));
         layout_len += 1;
     }

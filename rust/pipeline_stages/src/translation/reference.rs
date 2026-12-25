@@ -41,10 +41,109 @@ pub fn inline_references(text: &str) -> impl Iterator<Item = InlineReference> + 
         Some(InlineReference { label: None, identifier: url.start()..url.start() + literal.len() })
     })
 }
+
+static REFERENCE_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|\d+[.)])\s*").unwrap());
+
+fn author_prefix(entry: &str) -> Option<&str> {
+    static AUTHORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        let name = r"\p{Lu}[\p{L}\p{M}’'–-]+";
+        let surname = format!(r"(?:\p{{Ll}}+[ ’'])*{name}");
+        let initials = r"(?:\p{Lu}\.(?:-\p{Lu}\.)?\s*)+";
+        let inverted = format!(r"{surname},\s*{initials}");
+        let first = format!(r"{initials}{surname}");
+        let compact = format!(r"{surname}\s+[A-Z]{{1,5}}");
+        let full = format!(r"(?:{name}\s+|\p{{Lu}}\.?\s+)+{name}");
+        let join = r"(?:\s*[,;]\s*(?:(?:&|and)\s+)?|\s+(?:and|&)\s+)";
+        let more = r"(?:,?\s*et\s+al)?";
+        [
+            format!(r"^{inverted}(?:{join}{inverted})*(?:,?\s*et\s+al\.)?"),
+            format!(r"^{first}(?:{join}{first})*{more}[.,]"),
+            // Parse full names first. In “Diederik P. Kingma and Jimmy Ba.”
+            // the first period is a middle initial, not the author boundary.
+            format!(r"^{full}(?:{join}{full})+{more}[.,]"),
+            format!(r"^{compact}(?:{join}{compact})+{more}\."),
+            format!(r"^{compact},?\s*et\s+al\.|^{surname}\s+[A-Z]{{2,5}}\."),
+        ].iter().map(|pattern| Regex::new(pattern).unwrap()).collect()
+    });
+    AUTHORS.iter().find_map(|pattern| pattern.find(entry).map(|m| m.as_str()))
+}
+
+/// Return just the title's UTF-8 byte range in one natural-text citation.
+/// Source punctuation, authors and publication fields stay with their glyphs.
+pub fn reference_title_range(text: &str) -> Option<Range<usize>> {
+    static ANOTHER_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\s\[\s*\d+\s*\]\s*\p{Lu}|(?:\.|\[CrossRef\]|\[PubMed\])\s+\d+[.)]\s+\p{Lu}").unwrap()
+    });
+    static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\((?:18|19|20)\d{2}[a-z]?\)\.\s*").unwrap());
+    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+").unwrap());
+    static AUTHOR_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\p{Lu}\.\s|\bet al\b|^\s*(?:;|&|and\s)").unwrap()
+    });
+    static COMMA_VENUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:in[:\s]|[^,]*\d|[^,]+,\s*(?:\(?\d|vol\.|no\.|pp?\.))").unwrap()
+    });
+    static DATED_CONFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:19|20)\d{2}\s+(?:\d{1,3}(?:st|nd|rd|th)\s+)?(?:[\p{L}-]+\s+){0,5}(?:conference|symposium|workshop|congress)\b").unwrap()
+    });
+    static METADATA: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)https?://|www\.|\b(?:doi\s*:|10\.\d{4,9}/|vol\.|pp?\.|no\.|isbn\b)").unwrap()
+    });
+    let number = REFERENCE_NUMBER.find(text);
+    let entry = number.map_or_else(|| text.trim_start(), |m| &text[m.end()..]);
+    if ANOTHER_ENTRY.is_match(entry) {
+        return None;
+    }
+    let mut quotes = entry.match_indices(['“', '”', '"']);
+    let (start, end) = if let Some((opening, left)) = quotes.next() {
+        let (closing, right) = quotes.next()?;
+        let prefix = entry[..opening].trim_end();
+        if !matches!((left, right), ("“", "”") | ("\"", "\"")) || quotes.next().is_some()
+            || !prefix.ends_with([',', '.', ':', '，']) || !prefix.chars().any(char::is_alphabetic)
+            || (number.is_none() && author_prefix(prefix).is_none())
+        {
+            return None;
+        }
+        (opening + left.len(), closing)
+    } else {
+        let authors = author_prefix(entry)?;
+        let mut rest = entry[authors.len()..].trim_start();
+        let comma = authors.trim_end().ends_with(',') || rest.starts_with(',');
+        rest = rest.trim_start_matches([':', ',']).trim_start();
+        if let Some(year) = YEAR.find(rest) {
+            rest = &rest[year.end()..];
+        }
+        let start = entry.len() - rest.len();
+        let boundary = if comma {
+            rest.find(',')?
+        } else {
+            SENTENCE.find(rest)?.start()
+        };
+        let venue = rest[boundary + 1..].trim_start();
+        if !(venue.starts_with(char::is_uppercase) || venue.starts_with("in ")
+            || venue.starts_with("in:") || venue.starts_with("arXiv") || DATED_CONFERENCE.is_match(venue))
+            || !venue.contains(|ch: char| ch.is_ascii_digit())
+            || METADATA.find(venue).is_some_and(|m| m.start() == 0)
+            || (comma && !COMMA_VENUE.is_match(venue))
+            || AUTHOR_FRAGMENT.is_match(&rest[..boundary])
+            || rest[..boundary].split_whitespace().count() < 2
+        {
+            return None;
+        }
+        let question = rest[boundary..].starts_with(['?', '!']);
+        (start, start + boundary + usize::from(question))
+    };
+    let title = entry[start..end].trim_start();
+    let start = text.len() - entry.len() + end - title.len();
+    let title = title.trim_end().trim_end_matches([',', '.', '，', '。']).trim_end();
+    if !title.chars().any(char::is_alphabetic) || METADATA.is_match(title) {
+        return None;
+    }
+    Some(start..start + title.len())
+}
+
 /// Source ranges to carry through a bibliography translation verbatim.
 pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
-    static NUMBER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*(?:\[\s*\d+\s*\]|\(\s*\d+\s*\)|\d+[.)])\s*").unwrap());
     static AUTHOR_FIRST: LazyLock<Regex> = LazyLock::new(|| {
         let surname = r"\p{L}[\p{L}’'–-]*(?:[- ]+\p{L}[\p{L}’'–-]*){0,4}";
         let initials = r"(?:\p{Lu}\.\s*){1,5}";
@@ -81,7 +180,7 @@ pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
         ))
         .unwrap()
     });
-    let start = NUMBER.find(text).map_or(0, |m| m.end());
+    let start = REFERENCE_NUMBER.find(text).map_or(0, |m| m.end());
     let after_number = &text[start..];
     let authors_end = if let Some(authors) = AUTHOR_FIRST.find(after_number)
         .or_else(|| INITIALS_FIRST.find(after_number))
@@ -127,6 +226,19 @@ pub fn join_spaced_reference_links_owned(text: String) -> String {
     rewrite_spaced_reference_links(&text).unwrap_or(text)
 }
 
+#[test]
+fn spaced_links_are_only_repaired_outside_inline_formulas() {
+    let protected = r#"<f id="1570">h t t p s : / / a . b / c &amp; λ</f>"#;
+    let plain = "h t t p s : / / a . b / c";
+    let source = format!("{plain} {protected} {plain}");
+    assert_eq!(join_spaced_reference_links(&source), format!("https://a.b/c {protected} https://a.b/c"));
+    let unchanged = protected.to_owned();
+    let ptr = unchanged.as_ptr();
+    let result = join_spaced_reference_links_owned(unchanged);
+    assert_eq!(result, protected);
+    assert_eq!(result.as_ptr(), ptr);
+}
+
 fn rewrite_spaced_reference_links(text: &str) -> Option<String> {
     static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -137,8 +249,17 @@ fn rewrite_spaced_reference_links(text: &str) -> Option<String> {
     let gap = |ch: char| ch.is_whitespace() || ch == '\u{200b}';
     let mut output = None;
     let mut copied = 0;
+    let mut formulas = super::paragraph_helpers::INLINE_FORMULA.find_iter(text).peekable();
     for scheme in SCHEME.find_iter(text) {
         if scheme.start() < copied {
+            continue;
+        }
+        // This repair runs after marker serialization. A protected URL must be
+        // copied byte-for-byte so the formula can still be found during replay.
+        while formulas.peek().is_some_and(|span| span.end() <= scheme.start()) {
+            formulas.next();
+        }
+        if formulas.peek().is_some_and(|span| span.start() <= scheme.start()) {
             continue;
         }
         let mut end = scheme.end();

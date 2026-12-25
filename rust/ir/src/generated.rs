@@ -315,6 +315,11 @@ pub enum DebugRectangleGeometry {
     TrackParagraphY { paragraph_id: ParagraphId },
 }
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayoutDetection {
+    pub xyxy: [f64; 4],
+    pub confidence: f64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParagraphSourceArtwork {
     AmbiguousInline,
 }
@@ -7360,13 +7365,20 @@ pub struct LayoutParserLayoutRegion {
     id: LayoutId,
     bounding_box: BoundingBox,
     class_name: String,
+    detection: Option<LayoutDetection>,
 }
 impl LayoutParserLayoutRegion {
-    pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
+    pub fn new(
+        id: LayoutId,
+        bounding_box: BoundingBox,
+        class_name: String,
+        detection: Option<LayoutDetection>,
+    ) -> Self {
         Self {
             id,
             bounding_box,
             class_name,
+            detection,
         }
     }
     pub fn id(&self) -> &LayoutId {
@@ -7396,11 +7408,21 @@ impl LayoutParserLayoutRegion {
     pub fn set_class_name(&mut self, value: String) {
         self.class_name = value;
     }
+    pub fn detection(&self) -> &Option<LayoutDetection> {
+        &self.detection
+    }
+    pub fn detection_mut(&mut self) -> &mut Option<LayoutDetection> {
+        &mut self.detection
+    }
+    pub fn set_detection(&mut self, value: Option<LayoutDetection>) {
+        self.detection = value;
+    }
     pub fn into_paragraph_finder(self) -> ParagraphFinderLayoutRegion {
         ParagraphFinderLayoutRegion {
             id: self.id,
             bounding_box: self.bounding_box,
             class_name: self.class_name,
+            detection: self.detection,
         }
     }
 }
@@ -7409,15 +7431,23 @@ pub struct ParagraphFinderLayoutRegion {
     id: LayoutId,
     bounding_box: BoundingBox,
     class_name: String,
+    detection: Option<LayoutDetection>,
 }
 impl ParagraphFinderLayoutRegion {
     // [READ-ONLY in ParagraphFinder] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in ParagraphFinder] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
-    pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
+    // [READ-ONLY in ParagraphFinder] no set_detection / detection_mut — write: allowed in LayoutParser (dsl: LayoutRegion.detection)
+    pub fn new(
+        id: LayoutId,
+        bounding_box: BoundingBox,
+        class_name: String,
+        detection: Option<LayoutDetection>,
+    ) -> Self {
         Self {
             id,
             bounding_box,
             class_name,
+            detection,
         }
     }
     pub fn id(&self) -> &LayoutId {
@@ -7434,6 +7464,9 @@ impl ParagraphFinderLayoutRegion {
     }
     pub fn set_class_name(&mut self, value: String) {
         self.class_name = value;
+    }
+    pub fn detection(&self) -> &Option<LayoutDetection> {
+        &self.detection
     }
     pub fn into_styles_and_formulas(self) -> StylesAndFormulasLayoutRegion {
         StylesAndFormulasLayoutRegion {
@@ -7453,6 +7486,7 @@ impl StylesAndFormulasLayoutRegion {
     // [READ-ONLY in StylesAndFormulas] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in StylesAndFormulas] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
     // [READ-ONLY in StylesAndFormulas] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in StylesAndFormulas] no detection / set_detection / detection_mut — read: allowed in LayoutParser, ParagraphFinder; write: allowed in LayoutParser (dsl: LayoutRegion.detection)
     pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
         Self {
             id,
@@ -7501,6 +7535,7 @@ impl TranslationLayoutRegion {
     // [READ-ONLY in Translation] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Translation] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
     // [READ-ONLY in Translation] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in Translation] no detection / set_detection / detection_mut — read: allowed in LayoutParser, ParagraphFinder; write: allowed in LayoutParser (dsl: LayoutRegion.detection)
     pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
         Self {
             id,
@@ -7542,6 +7577,7 @@ impl AddDebugInformationLayoutRegion {
     // [READ-ONLY in AddDebugInformation] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in AddDebugInformation] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
     // [READ-ONLY in AddDebugInformation] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in AddDebugInformation] no detection / set_detection / detection_mut — read: allowed in LayoutParser, ParagraphFinder; write: allowed in LayoutParser (dsl: LayoutRegion.detection)
     pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
         Self {
             id,
@@ -7576,6 +7612,7 @@ impl TypesettingLayoutRegion {
     // [READ-ONLY in Typesetting] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Typesetting] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
     // [READ-ONLY in Typesetting] no set_class_name / class_name_mut — write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in Typesetting] no detection / set_detection / detection_mut — read: allowed in LayoutParser, ParagraphFinder; write: allowed in LayoutParser (dsl: LayoutRegion.detection)
     pub fn new(id: LayoutId, bounding_box: BoundingBox, class_name: String) -> Self {
         Self {
             id,
@@ -7608,6 +7645,7 @@ impl WriterLayoutRegion {
     // [READ-ONLY in Writer] no set_id / id_mut — write: allowed in LayoutParser (dsl: LayoutRegion.id)
     // [READ-ONLY in Writer] no set_bounding_box / bounding_box_mut — write: allowed in LayoutParser (dsl: LayoutRegion.bounding_box)
     // [INVISIBLE in Writer] no class_name / set_class_name / class_name_mut — read: allowed in LayoutParser, ParagraphFinder, StylesAndFormulas, Translation, AddDebugInformation, Typesetting; write: allowed in LayoutParser, ParagraphFinder (dsl: LayoutRegion.class_name)
+    // [INVISIBLE in Writer] no detection / set_detection / detection_mut — read: allowed in LayoutParser, ParagraphFinder; write: allowed in LayoutParser (dsl: LayoutRegion.detection)
     pub fn new(id: LayoutId, bounding_box: BoundingBox) -> Self {
         Self { id, bounding_box }
     }

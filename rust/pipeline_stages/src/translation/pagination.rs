@@ -18,6 +18,9 @@ pub struct FragmentSpace {
 #[derive(Clone, Debug)]
 pub struct ProtectedSpan {
     pub translated: bool,
+    /// A display marker is a paragraph boundary even when both sides were
+    /// translated together for context.
+    pub ends_paragraph: bool,
     pub range: Range<usize>,
     pub owner: usize,
     pub width: f64,
@@ -51,6 +54,7 @@ struct Glyph {
     character: char,
     protected_width: Option<f64>,
     translated: bool,
+    ends_paragraph: bool,
 }
 
 fn collect_glyphs(text: &str, spans: &[ProtectedSpan]) -> Vec<Glyph> {
@@ -63,6 +67,7 @@ fn collect_glyphs(text: &str, spans: &[ProtectedSpan]) -> Vec<Glyph> {
                 character,
                 protected_width: None,
                 translated: !character.is_whitespace(),
+                ends_paragraph: false,
             })
     };
     let mut glyphs = Vec::new();
@@ -74,6 +79,7 @@ fn collect_glyphs(text: &str, spans: &[ProtectedSpan]) -> Vec<Glyph> {
             character: '\u{fffc}',
             protected_width: Some(span.width),
             translated: span.translated,
+            ends_paragraph: span.ends_paragraph,
         });
         start = span.range.end;
     }
@@ -138,6 +144,12 @@ fn legal_breaks(text: &str, glyphs: &[Glyph]) -> Vec<Break> {
         let left = &glyphs[previous];
         let gap = &text[glyphs[previous + 1].offset..glyph.offset];
         previous = index;
+        // Restore the source boundary before applying word or unit rules.
+        // The next clause need not start with whitespace or a CJK character.
+        if left.ends_paragraph {
+            breaks.push(Break { offset: glyph.offset, glyph: index, penalty: 0 });
+            continue;
+        }
         if left.protected_width.is_some()
             && let Some(unit) = UNIT.find(&text[glyph.offset..])
         {
@@ -272,7 +284,10 @@ impl<'space> Flow<'space> {
 
     fn orphan_penalty(&self) -> usize {
         if self.space.prefix_width > 0. || self.space.suffix_width > 0. {
-            return 0;
+            // A paragraph can keep just its context when the sentence has
+            // no legal split or does not fit. Otherwise prefer using both
+            // source areas over cutting at the start or end of the sentence.
+            return usize::from(!self.has_text && !self.has_object);
         }
         usize::from(self.letters == 0 || (self.letters == 1 && !self.has_object))
     }
@@ -307,6 +322,11 @@ fn allowed_ends(
     let mut latest = breaks.len();
     if let Some(required) = spans[..assigned].last() {
         earliest = breaks.partition_point(|cut| cut.offset < required.range.end);
+        if required.owner == fragment && required.ends_paragraph {
+            // No width, orphan or source-length preference may pull text
+            // from below a display into the paragraph above it.
+            latest = earliest + 1;
+        }
     }
     if assigned < spans.len() {
         latest =
@@ -431,6 +451,7 @@ mod tests {
         let start = text.find(object).unwrap();
         ProtectedSpan {
             translated: false,
+            ends_paragraph: object == "<eq/>",
             range: start..start + object.len(),
             owner,
             width,
@@ -454,6 +475,34 @@ mod tests {
             split("甲乙丙丁", &[space(2.), space(2.)], &[]).unwrap(),
             ["甲乙", "丙丁"]
         );
+    }
+
+    #[test]
+    fn display_boundary_keeps_the_explanation_in_its_source_paragraph() {
+        // Even if the first box has lots of spare space, the explanation
+        // belongs below the displayed equation, including its first word.
+        for (left, right) in [
+            ("可得<eq/>", "其中功率保持恒定。"),
+            ("可得 <eq/> ", "其中功率保持恒定。"),
+            ("We obtain<eq/>", "where power is constant."),
+        ] {
+            let text = format!("{left}{right}");
+            let display = protect(&text, "<eq/>", 0, 0.);
+            assert_eq!(
+                split(&text, &[space(60.), space(3.)], &[display]).unwrap(),
+                [left, right]
+            );
+        }
+    }
+
+    #[test]
+    fn display_boundary_locks_only_its_own_cut_in_a_longer_passage() {
+        let text = "甲乙丙丁可得<eq/>其中系数如下。";
+        let display = protect(text, "<eq/>", 1, 0.);
+        let pieces = split(text, &[space(3.), space(20.), space(2.)], &[display]).unwrap();
+        assert_eq!(pieces[2], "其中系数如下。");
+        assert!(!pieces[0].is_empty());
+        assert!(pieces[1].ends_with("<eq/>"));
     }
 
     #[test]
@@ -501,9 +550,9 @@ mod tests {
 
     #[test]
     fn formula_width_counts_once_and_rich_text_stays_on_its_page() {
-        let text = "甲{f1}乙<style>加粗</style>丙";
+        let text = r#"甲<f id="1">x &lt; y &amp; z</f>乙<style>加粗</style>丙"#;
         let protected = [
-            protect(text, "{f1}", 0, 3.),
+            protect(text, r#"<f id="1">x &lt; y &amp; z</f>"#, 0, 3.),
             protect(text, "<style>加粗</style>", 1, 2.),
         ];
         let ranges = paginate(text, &[space(4.), space(4.)], &protected, |_, glyph| {
@@ -511,18 +560,28 @@ mod tests {
             1.
         })
         .unwrap();
-        assert_eq!(&text[ranges[0].clone()], "甲{f1}");
+        assert_eq!(&text[ranges[0].clone()], r#"甲<f id="1">x &lt; y &amp; z</f>"#);
         assert_eq!(&text[ranges[1].clone()], "乙<style>加粗</style>丙");
     }
 
     #[test]
     fn sentence_ending_in_an_inline_formula_stays_before_the_next_sentence() {
-        let text = "结果为{7:x}。";
-        let protected = [protect(text, "{7:x}", 0, 2.)];
+        let text = r#"结果为<f id="7">x</f>。"#;
+        let protected = [protect(text, r#"<f id="7">x</f>"#, 0, 2.)];
         let following = FragmentSpace { suffix_width: 3., ..space(8.) };
         assert_eq!(split(text, &[space(8.), following], &protected).unwrap(), [text, ""]);
         let standalone = FragmentSpace { requires_text: true, ..following };
         assert_eq!(split(text, &[space(8.), standalone], &protected), Err(PaginationError::NoLegalBreak));
+    }
+
+    #[test]
+    fn surrounding_sentences_do_not_pull_a_splittable_sentence_to_one_page() {
+        let preceding = FragmentSpace { prefix_width: 4., ..space(15.) };
+        let following = FragmentSpace { suffix_width: 4., ..space(15.) };
+        let pieces = split("光穿过一层薄膜。", &[preceding, following], &[]).unwrap();
+        assert!(pieces.iter().all(|piece| !piece.is_empty()));
+        let unbreakable = split("（光）", &[preceding, following], &[]).unwrap();
+        assert!(unbreakable.iter().any(|piece| piece.is_empty()));
     }
 
     #[test]
@@ -543,13 +602,13 @@ mod tests {
 
     #[test]
     fn ownership_conflict_points_to_the_first_span_of_the_first_reversed_pair() {
-        let text = "甲{f1}乙{f2}丙{f3}丁{f4}戊{f5}";
+        let text = r#"甲<f id="1">1</f>乙<f id="2">1</f>丙<f id="3">1</f>丁<f id="4">1</f>戊<f id="5">1</f>"#;
         let protected = [
-            protect(text, "{f1}", 0, 1.),
-            protect(text, "{f2}", 1, 1.),
-            protect(text, "{f3}", 0, 1.),
-            protect(text, "{f4}", 1, 1.),
-            protect(text, "{f5}", 0, 1.),
+            protect(text, r#"<f id="1">1</f>"#, 0, 1.),
+            protect(text, r#"<f id="2">1</f>"#, 1, 1.),
+            protect(text, r#"<f id="3">1</f>"#, 0, 1.),
+            protect(text, r#"<f id="4">1</f>"#, 1, 1.),
+            protect(text, r#"<f id="5">1</f>"#, 0, 1.),
         ];
         assert_eq!(
             split(text, &[space(10.), space(10.)], &protected),
@@ -559,8 +618,11 @@ mod tests {
 
     #[test]
     fn ordered_objects_with_no_break_between_them_have_no_legal_break() {
-        let text = "甲{f1}word{f2}乙";
-        let protected = [protect(text, "{f1}", 0, 1.), protect(text, "{f2}", 1, 1.)];
+        let text = r#"甲<f id="1">x</f>word<f id="2">y</f>乙"#;
+        let protected = [
+            protect(text, r#"<f id="1">x</f>"#, 0, 1.),
+            protect(text, r#"<f id="2">y</f>"#, 1, 1.),
+        ];
         assert_eq!(
             split(text, &[space(10.), space(10.)], &protected),
             Err(PaginationError::NoLegalBreak)
@@ -606,17 +668,19 @@ mod tests {
 
     #[test]
     fn keep_a_protected_measurement_with_its_trailing_unit() {
-        for text in ["{7:35} GHz", "{7:35} nm/RIU", "{7:35} °C"] {
-            let protected = [protect(text, "{7:35}", 0, 2.)];
+        let marker = r#"<f id="7">35</f>"#;
+        for unit in ["GHz", "nm/RIU", "°C"] {
+            let text = format!("{marker} {unit}");
+            let protected = [protect(&text, marker, 0, 2.)];
             assert_eq!(
-                split(text, &[space(3.), space(6.)], &protected),
+                split(&text, &[space(3.), space(6.)], &protected),
                 Err(PaginationError::NoLegalBreak)
             );
         }
-        let text = "频率为{7:35} GHz，测量结束。";
-        let protected = [protect(text, "{7:35}", 0, 2.)];
-        let slices = split(text, &[space(5.), space(12.)], &protected).unwrap();
-        assert!(slices[0].contains("{7:35} GHz"));
+        let text = format!("频率为{marker} GHz，测量结束。");
+        let protected = [protect(&text, marker, 0, 2.)];
+        let slices = split(&text, &[space(5.), space(12.)], &protected).unwrap();
+        assert!(slices[0].contains(&format!("{marker} GHz")));
     }
 
     #[test]
@@ -634,28 +698,28 @@ mod tests {
             split("甲乙丙丁，戊。", &[space(10.), narrow_source], &[]).unwrap(),
             ["甲乙丙", "丁，戊。"]
         );
-        let text = "{f1}甲乙丙丁";
-        let protected = [protect(text, "{f1}", 0, 1.)];
+        let text = r#"<f id="1">x</f>甲乙丙丁"#;
+        let protected = [protect(text, r#"<f id="1">x</f>"#, 0, 1.)];
         let slices = split(text, &fragments, &protected).unwrap();
-        assert!(slices[0].starts_with("{f1}甲"));
+        assert!(slices[0].starts_with(r#"<f id="1">x</f>甲"#));
         assert_eq!(
             split(text, &[space(1.), space(4.)], &protected).unwrap(),
-            ["{f1}", "甲乙丙丁"]
+            [r#"<f id="1">x</f>"#, "甲乙丙丁"]
         );
     }
 
     #[test]
     fn standalone_paragraph_needs_text_even_when_the_formula_fills_the_line() {
-        let text = "{f1}甲乙丙丁";
-        let mut protected = [protect(text, "{f1}", 0, 1.)];
+        let text = r#"<f id="1">x</f>甲乙丙丁"#;
+        let mut protected = [protect(text, r#"<f id="1">x</f>"#, 0, 1.)];
         let standalone = FragmentSpace {
             requires_text: true,
             ..space(1.)
         };
         let fragments = [standalone, space(4.)];
-        assert_eq!(split(text, &fragments, &protected).unwrap()[0], "{f1}甲");
+        assert_eq!(split(text, &fragments, &protected).unwrap()[0], r#"<f id="1">x</f>甲"#);
         protected[0].translated = true;
-        assert_eq!(split(text, &fragments, &protected).unwrap()[0], "{f1}");
+        assert_eq!(split(text, &fragments, &protected).unwrap()[0], r#"<f id="1">x</f>"#);
     }
 
     #[test]

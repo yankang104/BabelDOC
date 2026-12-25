@@ -43,6 +43,8 @@ os_name = platform.system()
 
 
 class OnnxModel(DocLayoutModel):
+    # Wrappers that already supply reference regions own their own grouping.
+    group_bibliography = True
     _FIXED_IMGSZ = 1024  # fixed input size for static-shape CoreML
 
     def __init__(self, model_path: str):

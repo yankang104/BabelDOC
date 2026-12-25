@@ -72,7 +72,7 @@ pub fn reassemble_fragment<'source>(
 ) -> Reassembly {
     let mut text = String::new();
     let mut first_id = None;
-    let mut translated = false;
+    let mut has_accepted_item = false;
     let mut partial = false;
     for (id, item) in items.iter().enumerate() {
         let Some(owner) = item
@@ -84,10 +84,12 @@ pub fn reassemble_fragment<'source>(
         };
         first_id.get_or_insert(id);
         let piece = if let Some(reply) = &accepted[id] {
+            // An empty slice is an accepted move to another page. Restoring
+            // this entire paragraph would repeat the moved source text.
+            has_accepted_item = true;
             if reply.pieces[owner].is_empty() {
                 continue;
             }
-            translated = true;
             &reply.text[reply.pieces[owner].clone()]
         } else {
             partial = true;
@@ -102,7 +104,7 @@ pub fn reassemble_fragment<'source>(
     }
     match first_id {
         None => Reassembly::Unassigned,
-        Some(_) if !translated => Reassembly::Original,
+        Some(_) if !has_accepted_item => Reassembly::Original,
         Some(first_id) => Reassembly::Translated {
             first_id,
             text,
@@ -395,7 +397,7 @@ pub fn submitted_selected_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translation::ordinary::{RichInput, measurement_placeholder};
+    use crate::translation::ordinary::{RichInput, inline_placeholder, measurement_placeholder};
 
     fn plain(text: &str) -> TranslateInput {
         TranslateInput {
@@ -439,16 +441,9 @@ mod tests {
 
     #[test]
     fn selected_page_does_not_submit_formula_ending_without_sentence_punctuation() {
-        let marker = InputPlaceholder::Formula(super::super::ordinary::FormulaInput {
-            id: 1,
-            composition_range: 0..1,
-            token: "<formula-1/>".into(),
-            pattern: String::new(),
-            source_chars: "x = y".into(),
-            is_list_marker: false,
-        });
+        let marker = InputPlaceholder::Formula(inline_placeholder("", 1, 0, "x = y", "x = y"));
         let input = TranslateInput {
-            text: "The results depend on <formula-1/>".into(),
+            text: r#"The results depend on <f id="1">x = y</f>"#.into(),
             placeholders: vec![marker],
             original_tokens: Vec::new(),
         };
@@ -459,16 +454,9 @@ mod tests {
 
     #[test]
     fn selected_page_submits_a_colon_introduction_with_its_final_formula() {
-        let marker = InputPlaceholder::Formula(super::super::ordinary::FormulaInput {
-            id: 1,
-            composition_range: 0..1,
-            token: "<formula-1/>".into(),
-            pattern: String::new(),
-            source_chars: "x = y".into(),
-            is_list_marker: false,
-        });
+        let marker = InputPlaceholder::Formula(inline_placeholder("", 1, 0, "x = y", "x = y"));
         let input = TranslateInput {
-            text: "The results are as follows: <formula-1/>".into(),
+            text: r#"The results are as follows: <f id="1">x = y</f>"#.into(),
             placeholders: vec![marker],
             original_tokens: Vec::new(),
         };
@@ -523,14 +511,32 @@ mod tests {
     #[test]
     fn foreign_marker_locates_the_source_item_and_respects_literals() {
         let marker = measurement_placeholder("", 43, 0, "3 nm").unwrap();
-        let mut left = plain("Measure {43:3 nm}. Continue");
+        let mut left = plain(r#"Measure <f id="43">3 nm</f>. Continue"#);
         left.placeholders.push(InputPlaceholder::Formula(marker));
-        let right = plain("here. Enter {43:3 nm} as literal text.");
+        let right = plain(r#"here. Enter <f id="43">3 nm</f> as literal text."#);
         let items = plan_passage(&[&left, &right]);
-        let (owner, index) = foreign_marker(&items, 1, "继续 {43:3 nm}").unwrap();
+        let (owner, index) = foreign_marker(&items, 1, r#"继续 <f id="43">3 nm</f>"#).unwrap();
         assert_eq!(owner.input.placeholders[index].marker_id(), 43);
         assert_eq!(owner.sources[0].fragment, 0);
-        assert!(foreign_marker(&items, 2, "输入 {43:3 nm} 文本。").is_none());
+        assert!(foreign_marker(&items, 2, r#"输入 <f id="43">3 nm</f> 文本。"#).is_none());
+    }
+
+    #[test]
+    fn identical_escaped_values_keep_distinct_owners_across_pages() {
+        let value = "x < y. A & B";
+        let mut left = plain(r#"Start. Compare <f id="41">x &lt; y. A &amp; B</f> with"#);
+        let mut right = plain(r#"<f id="42">x &lt; y. A &amp; B</f>. End."#);
+        for (part, id) in [(&mut left, 41), (&mut right, 42)] {
+            part.placeholders.push(InputPlaceholder::Formula(inline_placeholder("", id, 0, value, value)));
+        }
+        let items = plan_passage(&[&left, &right]);
+        assert_eq!(items.len(), 3);
+        let joined = &items[1];
+        assert_eq!(joined.input.text, r#"Compare <f id="41">x &lt; y. A &amp; B</f> with <f id="42">x &lt; y. A &amp; B</f>."#);
+        assert_eq!(joined.input.placeholders.len(), 2);
+        assert_eq!((joined.owner(0), joined.owner(1)), (0, 1));
+        assert_eq!(joined.source_input(0, &left).placeholders, left.placeholders);
+        assert_eq!(joined.source_input(1, &right).placeholders, right.placeholders);
     }
 
     #[test]
@@ -559,6 +565,27 @@ mod tests {
                 partial: true
             }
         );
+    }
+
+    #[test]
+    fn moving_a_whole_sentence_does_not_restore_its_source_with_failed_context() {
+        let left = plain("First. Continue");
+        let right = plain("here. Last.");
+        let items = plan_passage(&[&left, &right]);
+        for (fragment, pieces, original, remaining) in [
+            (0, ["", "译文。"], &left.text, "First."),
+            (1, ["译文。", ""], &right.text, "Last."),
+        ] {
+            let replies = [None, accepted_pieces(&pieces), None];
+            assert_eq!(
+                reassemble_fragment(fragment, &items, &replies, || original),
+                Reassembly::Translated {
+                    first_id: fragment,
+                    text: remaining.into(),
+                    partial: true,
+                }
+            );
+        }
     }
 
     #[test]
@@ -687,7 +714,7 @@ mod tests {
     fn over_budget_groups_only_break_between_complete_sentences() {
         let mut paragraph = plain("");
         for index in 0..43 {
-            let marker = measurement_placeholder("", index, index as usize, "3.2 nm").unwrap();
+            let marker = measurement_placeholder("", index + 1, index as usize, "3.2 nm").unwrap();
             paragraph.text.push_str(&format!("Sample {}", marker.token));
             paragraph
                 .text
@@ -704,7 +731,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [25, 18]
         );
-        paragraph.text = paragraph.text.replace("}. ", "} ");
+        paragraph.text = paragraph.text.replace("</f>. ", "</f> ");
         let items = plan_passage(&[&paragraph]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].input.placeholders.len(), 43);

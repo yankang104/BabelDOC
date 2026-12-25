@@ -528,7 +528,8 @@ fn only_prose_counts_when_distinguishing_titles_from_markup_and_acronyms() {
         assert_eq!(unchanged_output(source, &format!("{source}。")), unchanged);
         assert_eq!(unchanged_output(source, "研究方法"), None);
     }
-    for source in ["LIDAR", "<style id='3'>DNA</style>", "{v7}", "{7:2.5 mm}", "<b3>0.5</b3>", "x = y", "DNA 序列"] {
+    for source in ["LIDAR", "<style id='3'>DNA</style>", "{v7}", r#"<f id="7">2.5 mm</f>"#,
+                   r#"<f id="8">formula image</f>"#, "<b3>0.5</b3>", "x = y", "DNA 序列"] {
         assert_eq!(unchanged_output(source, source), Some(OutputError::Unchanged { has_words: false }));
         assert_eq!(unchanged_output(source, &format!("{source}。")), None);
     }
@@ -536,7 +537,7 @@ fn only_prose_counts_when_distinguishing_titles_from_markup_and_acronyms() {
 
 #[test]
 fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
-    let values = vec![row("{v1} x {2:99.63%} {v3} {v4}", Some("list_item"))];
+    let values = vec![row(r#"{v1} x <f id="2">99.63%</f> {v3} {v4}"#, Some("list_item"))];
     let json = batch_json(&values);
     let items: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(items[0], serde_json::json!({"id": 0, "input": values[0].input, "layout_label": "list_item"}));
@@ -547,28 +548,63 @@ fn list_item_keeps_its_marker_and_shows_only_the_quantity() {
 
 #[test]
 fn plain_prose_does_not_carry_formula_instructions() {
-    let source = "Preserve complete sentences.";
-    let json = batch_json(&[row(source, Some("plain text"))]);
-    for prompt in [render_batch_prompt("", "zh", &json, source, None, None, &[], false),
-                   render_prompt("", "zh", "", "", source)] {
-        assert!(!prompt.contains("math_context"));
-        assert!(!prompt.contains("{id:original value}"));
+    for source in ["Preserve complete sentences.", "Enter the literal {7:4}."] {
+        let json = batch_json(&[row(source, Some("plain text"))]);
+        for prompt in [render_batch_prompt("", "zh", &json, source, None, None, &[], false),
+                       render_prompt("", "zh", "", "", source)] {
+            assert!(!prompt.contains("math_context"));
+            assert!(!prompt.contains("{id:original value}"));
+            assert!(!prompt.contains(r#"<f id="2">RI₁</f>"#));
+            assert_eq!(prompt.matches(source).count(), 1);
+        }
     }
 }
 
 #[test]
 fn batch_and_single_send_only_one_marked_sentence() {
-    let input = "<style id='1'>An input layer</style> ({1:9} nodes), {2:4} hidden layers ({3:50} nodes in each layer) and an output layer ({4:4} nodes).";
+    let input = concat!(
+        r#"<style id='1'>An input layer</style> (<f id="1">9</f> nodes), <f id="2">4</f> hidden layers "#,
+        r#"(<f id="3">50</f> nodes in each layer) and an output layer (<f id="4">4</f> nodes)."#,
+    );
     let json = batch_json(&[row(input, Some("figure_caption"))]);
     let batch = render_batch_prompt("", "zh-CN", &json, input, None, None, &[], false);
     let single = render_prompt("", "zh-CN", "", "", input);
+    let (_, payload) = batch.rsplit_once("## Here is the input:").unwrap();
+    let rows: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(rows[0]["input"], input);
+    assert!(payload.contains(r#"<f id=\"1\">9</f>"#));
+    assert_eq!(single.matches(input).count(), 1);
     for prompt in [batch, single] {
-        assert!(prompt.contains("{id:original value}"));
+        assert!(!prompt.contains(r#"<f id="2">RI₁</f>"#), "id 2 is already in the source");
+        assert!(prompt.contains("Read each inline <f> block for meaning"));
+        assert!(!prompt.contains("{id:original value}"));
         assert!(!prompt.contains("source_text"));
         assert!(!prompt.contains("\"values\""));
-        assert_eq!(prompt.matches(input).count(), 1);
         assert_eq!(prompt.matches("an output layer").count(), 1);
     }
+}
+
+#[test]
+fn json_round_trip_keeps_xml_entities_and_binds_the_original_formula() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, inline_placeholder};
+    let marker = inline_placeholder("", 35, 6, "x < y & z > t", "x < y & z > t");
+    let input = TranslateInput {
+        text: format!("Use {}.", marker.token),
+        placeholders: vec![InputPlaceholder::Formula(marker)],
+        original_tokens: vec![],
+    };
+    let payload = batch_json(&[row(&input.text, None)]);
+    let records: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(records[0]["input"], r#"Use <f id="35">x &lt; y &amp; z &gt; t</f>."#);
+    let response = r#"[{"id":0,"output":"采用<f id=\"35\">x &lt; y &amp; z &gt; t</f>。"}]"#;
+    let replies = interpret_response(response, 1);
+    let reply = replies[0].as_deref().unwrap();
+    assert_eq!(reply, r#"采用<f id="35">x &lt; y &amp; z &gt; t</f>。"#);
+    assert_eq!(parse_output(&input, reply), Some(vec![
+        ParsedPart::Text("采用".into()),
+        ParsedPart::Formula { composition_index: 6 },
+        ParsedPart::Text("。".into()),
+    ]));
 }
 
 #[test]
@@ -576,35 +612,41 @@ fn only_complete_measurements_get_inline_values() {
     use babeldoc_pipeline_stages::translation::ordinary::measurement_placeholder;
     for value in ["4", "99.63%", "−2.5 mm", "1.2 × 10^−3", "50 μm", "3 nm/RIU"] {
         let marker = measurement_placeholder("", 17, 3, value).unwrap();
-        assert_eq!(marker.token, format!("{{17:{value}}}"));
+        assert_eq!(marker.token, format!(r#"<f id="17">{value}</f>"#));
     }
     for value in ["x(cid:6)", "[22],", "2.", "x² + 4", "1{2}", "10.1234/5678", "2\nmm"] {
         assert!(measurement_placeholder("", 17, 3, value).is_none(), "{value}");
     }
-    assert_eq!(measurement_placeholder("Use {17:4}", 17, 3, "4").unwrap().token, "{18:4}");
+    let literal = measurement_placeholder("Use {7:4}", 7, 3, "4").unwrap();
+    assert_eq!(literal.token, r#"<f id="7">4</f>"#);
+    let reserved = measurement_placeholder(r#"Use <f id="7">4</f>"#, 7, 3, "4").unwrap();
+    assert_eq!(reserved.token, r#"<f id="8">4</f>"#);
 }
 
 #[test]
 fn formulas_move_with_their_clauses_and_keep_the_original_pdf_object() {
     use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, inline_placeholder};
-    let positive = inline_placeholder("{17:U}", 17, 3, "x > 0", "x > 0");
-    assert_eq!(positive.token, "{18:x > 0}");
+    let positive = inline_placeholder(r#"<f id="17">U</f>"#, 17, 3, "x > 0", "x > 0");
+    assert_eq!(positive.token, r#"<f id="18">x &gt; 0</f>"#);
     let threshold = inline_placeholder("", 19, 6, "∆neff,min ≤ 10−3", "∆n_(eff,min) ≤ 10^(−3)");
     let input = TranslateInput {
         text: format!("{} and {}", positive.token, threshold.token),
         placeholders: vec![InputPlaceholder::Formula(positive), InputPlaceholder::Formula(threshold)],
         original_tokens: vec![],
     };
-    let reply = "{19:∆n_(eff,min) ≤ 10^(−3)} 且 {18:x > 0}";
+    let reply = r#"<f id="19">∆n_(eff,min) ≤ 10^(−3)</f> 且 <f id="18">x &gt; 0</f>"#;
     let parts = parse_output(&input, reply).unwrap();
     assert_eq!(parts[0], ParsedPart::Formula { composition_index: 6 });
     assert_eq!(parts[2], ParsedPart::Formula { composition_index: 3 });
-    for rewritten_value in [reply.replace('≤', "≥"), reply.replace('−', "")] {
-        assert!(parse_output(&input, &rewritten_value).is_some(), "{rewritten_value}");
-    }
-    for wrong in [reply.replace("19:", "18:"),
-                  reply.replace("{18:x > 0}", ""), format!("{reply}{{18:x > 0}}"), format!("{reply}{{20:U}}")]
-    {
+    for wrong in [
+        reply.replace('≤', "≥"),
+        reply.replace('−', ""),
+        reply.replace("&gt;", ">"),
+        reply.replace(r#"id="19""#, r#"id="18""#),
+        reply.replace(r#"<f id="18">x &gt; 0</f>"#, ""),
+        format!(r#"{reply}<f id="18">x &gt; 0</f>"#),
+        format!(r#"{reply}<f id="20">U</f>"#),
+    ] {
         assert!(parse_output(&input, &wrong).is_none(), "{wrong}");
     }
 }
@@ -620,41 +662,63 @@ fn one_multiline_marker_restores_each_source_row_in_order_after_reordering() {
         placeholders: vec![InputPlaceholder::Formula(wrapped), InputPlaceholder::Formula(independent)],
         original_tokens: vec![],
     };
-    let reply = "{22:v} 和 {21:F(x,y) = z+1}";
+    let reply = r#"<f id="22">v</f> 和 <f id="21">F(x,y) = z+1</f>"#;
     assert_eq!(parse_output(&input, reply).unwrap(), [
         ParsedPart::Formula { composition_index: 5 },
         ParsedPart::Text(" 和 ".into()),
         ParsedPart::Formula { composition_index: 2 },
         ParsedPart::Formula { composition_index: 3 },
     ]);
-    assert!(parse_output(&input, "{22:v} 和 {21:F(x,y) =}").is_some());
-    for altered in ["{22:v}", "{22:v} {21:F(x,y) = z+1} {21:F(x,y) = z+1}"] {
-        assert!(parse_output(&input, altered).is_none());
+    for altered in [
+        r#"<f id="22">v</f> 和 <f id="21">F(x,y) =</f>"#,
+        r#"<f id="22">v</f>"#,
+        r#"<f id="22">v</f> <f id="21">F(x,y) = z+1</f> <f id="21">F(x,y) = z+1</f>"#,
+    ] {
+        assert!(parse_output(&input, altered).is_none(), "{altered}");
     }
 }
 
 #[test]
-fn identical_values_bind_distinct_pdf_objects_and_restore_changed_marker_values() {
-    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder, try_parse_output};
+fn identical_values_bind_distinct_pdf_objects_and_reject_changed_marker_values() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder};
     let input = TranslateInput {
-        text: "{2:4} hidden layers, output layer ({4:4} nodes)".into(),
+        text: r#"<f id="2">4</f> hidden layers, output layer (<f id="4">4</f> nodes)"#.into(),
         placeholders: [(2, 7), (4, 9)].into_iter().map(|(id, index)| {
             InputPlaceholder::Formula(measurement_placeholder("", id, index, "4").unwrap())
         }).collect(),
         original_tokens: vec![],
     };
-    let parts = parse_output(&input, "输出层有{4:4}个节点，共{2:4}个隐藏层").unwrap();
+    let parts = parse_output(&input, r#"输出层有<f id="4">4</f>个节点，共<f id="2">4</f>个隐藏层"#).unwrap();
     assert_eq!(parts[1], ParsedPart::Formula { composition_index: 9 });
     assert_eq!(parts[3], ParsedPart::Formula { composition_index: 7 });
-    let (restored, changed_parts) = try_parse_output(&input, "{2:4}层，{4:5}个").unwrap();
-    assert_eq!(restored, "{2:4}层，{4:4}个");
-    assert_eq!(changed_parts[2], ParsedPart::Formula { composition_index: 9 });
-    for reply in ["{2:4}层，4个", "{2:4}层，{2:4}{4:4}个", "{2:4}层，{4:4}个{9:5}", "{v2}层，{4:4}个"] {
+    for reply in [
+        r#"<f id="2">4</f>层，<f id="4">5</f>个"#,
+        r#"<f id="2">4</f>层，4个"#,
+        r#"<f id="2">4</f>层，<f id="2">4</f><f id="4">4</f>个"#,
+        r#"<f id="2">4</f>层，<f id="4">4</f>个<f id="9">5</f>"#,
+        r#"{v2}层，<f id="4">4</f>个"#,
+        r#"{2:4}层，<f id="4">4</f>个"#,
+    ] {
         assert!(parse_output(&input, reply).is_none(), "{reply}");
     }
-    let literal = TranslateInput { text: "Enter {7:4}".into(), placeholders: vec![], original_tokens: vec![] };
-    assert!(parse_output(&literal, "输入 {7:4}").is_some());
-    assert!(parse_output(&literal, "输入 {7:4} {8:4}").is_none());
+}
+
+#[test]
+fn literal_braces_do_not_reserve_or_replace_a_real_formula_id() {
+    use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, ParsedPart, measurement_placeholder};
+    let marker = measurement_placeholder("Enter {7:4} before 4.", 7, 3, "4").unwrap();
+    let input = TranslateInput {
+        text: format!("Enter {{7:4}} before {}.", marker.token),
+        placeholders: vec![InputPlaceholder::Formula(marker)],
+        original_tokens: vec![],
+    };
+    let reply = r#"在<f id="7">4</f>前输入 {7:4}。"#;
+    assert_eq!(parse_output(&input, reply), Some(vec![
+        ParsedPart::Text("在".into()),
+        ParsedPart::Formula { composition_index: 3 },
+        ParsedPart::Text("前输入 {7:4}。".into()),
+    ]));
+    assert!(parse_output(&input, "输入 {7:4}。").is_none());
 }
 
 #[test]
@@ -686,38 +750,38 @@ fn inline_values_can_move_next_to_original_literals_words_or_units() {
         InputPlaceholder, OutputFailure, checked_output, inline_placeholder, try_parse_output,
     };
     let mut input = TranslateInput {
-        text: "Use {9:U} and {10:m} then {11:U}.".into(),
+        text: r#"Use <f id="9">U</f> and <f id="10">m</f> then <f id="11">U</f>."#.into(),
         placeholders: [(9, "U"), (10, "m"), (11, "U")].into_iter().enumerate().map(|(index, (id, value))| {
             InputPlaceholder::Formula(inline_placeholder("", id, index, value, value))
         }).collect(),
         original_tokens: vec![],
     };
     for reply in [
-        "{11:U}{9:U} and {10:m}",
-        "GPU{9:U} with {11:U} Units and {10:m} m/s.",
-        "{11:U} U0 with {10:m} mm and {9:U} U_test.",
+        r#"<f id="11">U</f><f id="9">U</f> and <f id="10">m</f>"#,
+        r#"GPU<f id="9">U</f> with <f id="11">U</f> Units and <f id="10">m</f> m/s."#,
+        r#"<f id="11">U</f> U0 with <f id="10">m</f> mm and <f id="9">U</f> U_test."#,
     ] {
         assert_eq!(try_parse_output(&input, reply).unwrap().0, reply);
     }
-    let repeated = "{11:U}U与{9:U}以及{10:m}";
+    let repeated = r#"<f id="11">U</f>U与<f id="9">U</f>以及<f id="10">m</f>"#;
     let failure = checked_output(&input, repeated, false).unwrap_err();
     assert!(matches!(failure, OutputFailure::Marker { issue, index: 2 } if issue.code() == "duplicate_inline_value"));
     input.text.push_str(" See U.");
-    let reordered = "先用{11:U}，后用{10:m}，再用{9:U} U。";
+    let reordered = r#"先用<f id="11">U</f>，后用<f id="10">m</f>，再用<f id="9">U</f> U。"#;
     assert_eq!(try_parse_output(&input, reordered).unwrap().0, reordered);
-    assert!(parse_output(&input, "{9:U}U与{11:U}U以及{10:m}").is_none());
+    assert!(parse_output(&input, r#"<f id="9">U</f>U与<f id="11">U</f>U以及<f id="10">m</f>"#).is_none());
 }
 
 #[test]
 fn a_single_exact_quantity_echo_is_still_repaired_next_to_an_inline_marker() {
     use babeldoc_pipeline_stages::translation::ordinary::{InputPlaceholder, inline_placeholder, try_parse_output};
     let input = TranslateInput {
-        text: "Spacing: {7:3 nm}.".into(),
+        text: r#"Spacing: <f id="7">3 nm</f>."#.into(),
         placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "3 nm", "3 nm"))],
         original_tokens: vec![],
     };
-    let expected = try_parse_output(&input, "间距为{7:3 nm}。").unwrap();
-    for reply in ["间距为{7:3 nm} 3 nm。", "间距为3 nm{7:3 nm}。"] {
+    let expected = try_parse_output(&input, r#"间距为<f id="7">3 nm</f>。"#).unwrap();
+    for reply in [r#"间距为<f id="7">3 nm</f> 3 nm。"#, r#"间距为3 nm<f id="7">3 nm</f>。"#] {
         assert_eq!(try_parse_output(&input, reply).unwrap(), expected);
     }
 }

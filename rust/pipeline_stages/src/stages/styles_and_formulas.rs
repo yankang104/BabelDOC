@@ -611,6 +611,37 @@ pub fn is_named_identifier(text: &str) -> bool {
     named_identifiers(text).any(|range| range.len() == text.len())
 }
 
+// An underscore can join ordinary words. Only independent evidence of an
+// identifier warrants replaying the complete run instead of translating it.
+fn literal_identifier(left: &str, name: &str, right: &str) -> bool {
+    static CODE_CONTEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:file\s*name|parameter|variable|attribute|field|function|argument|identifier|key|flag|constant|directory|path)\s*(?:\(\s*)?(?:e\.g\.,?\s*)?$").unwrap()
+    });
+    static NUMBERED_COMPONENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:layer|module|block|node|port|channel|sensor|device|unit)\s*\(?\s*$").unwrap()
+    });
+    static SET_VERB: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:set|setting|sets)\s+$").unwrap()
+    });
+    static TO_NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s+to\s+[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?\b").unwrap()
+    });
+    let before = left.trim_end();
+    let after = right.trim_start();
+    let indexed = name.rsplit_once('_').is_some_and(|(_, tail)| tail.bytes().all(|b| b.is_ascii_digit()));
+    let parts = name.split('_');
+    let serial = parts.clone().count() >= 3 && parts.skip(1).all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    let attached = left.ends_with(['/', '\\', '@']) || right.starts_with(['/', '\\', '@', '('])
+        || right.strip_prefix('.').is_some_and(|s| s.starts_with(char::is_alphanumeric))
+        || (before.ends_with('`') && after.starts_with('`'));
+    attached || name.starts_with("--") || name.contains('.')
+        || (SET_VERB.is_match(left) && TO_NUMBER.is_match(right))
+        || after.starts_with(['=', '≔']) || after.starts_with(":=") || CODE_CONTEXT.is_match(left)
+        || serial || (indexed && (NUMBERED_COMPONENT.is_match(left)
+            || (before.ends_with('(') && after.starts_with(')'))
+            || name.split('_').next().unwrap().contains(|c: char| c.is_ascii_digit())))
+}
+
 fn extend_inline_protection(
     characters: &[ParagraphFinderCharacter],
     is_formula: &mut [bool],
@@ -628,6 +659,68 @@ fn extend_inline_protection(
         text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
     }
     offsets.push(text.len());
+    // A low ink box on a literal '_' is normal. It alone is not math evidence.
+    // Inspect source glyphs here, before '_' can also denote a rendered script.
+    if text.contains('_') && !bibliography {
+        static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+            // Match the printed option prefix and file suffixes before checking
+            // the geometry of the entire run. A sentence-final dot stays prose.
+            regex::Regex::new(r"(?:--)?\b[A-Za-z][A-Za-z0-9]*(?:_+[A-Za-z0-9]+)+\b(?:\.[A-Za-z][A-Za-z0-9]*\b)*").unwrap()
+        });
+        for name in IDENTIFIER.find_iter(&text) {
+            let start = offsets.partition_point(|offset| *offset < name.start());
+            let end = offsets.partition_point(|offset| *offset < name.end());
+            if offsets[start] != name.start() || offsets[end] != name.end()
+                || is_corner_mark[start..end].contains(&true) || end - start != name.len()
+            { continue; }
+            let glyphs = &characters[start..end];
+            let first = &glyphs[0];
+            let Some(size) = styles.get(*first.style()).font_size.filter(|size| *size > 0.) else { continue; };
+            let ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } = first.payload() else { continue; };
+            if glyphs.iter().all(|ch| {
+                ch.style() == first.style() && ch.link_anchor_id() == first.link_anchor_id()
+                    && !*ch.vertical() && ch.formula_layout_id().is_none()
+                    && matches!(ch.payload(), ParagraphFinderCharacterPayload::SourceGlyph { scope: s, .. } if s == scope)
+                    && (ch.bounding_box().y - first.bounding_box().y).abs() <= 0.05 * size
+            }) && glyphs.windows(2).all(|w| (w[1].bounding_box().x - w[0].bounding_box().x2).abs() < 0.12 * size) {
+                if literal_identifier(&text[..name.start()], name.as_str(), &text[name.end()..]) {
+                    is_formula[start..end].fill(true);
+                    static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+                        regex::Regex::new(r"^\s*(?:=|:=|≔)\s*[+−-]?\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?\b").unwrap()
+                    });
+                    if let Some(value) = ASSIGNMENT.find(&text[name.end()..]) {
+                        let stop = offsets.partition_point(|o| *o < name.end() + value.end());
+                        if offsets[stop] == name.end() + value.end() && !is_corner_mark[end..stop].contains(&true) {
+                            is_formula[end..stop].fill(true);
+                        }
+                    }
+                } else {
+                    for (offset, byte) in name.as_str().bytes().enumerate() {
+                        let i = start + offset;
+                        if byte == b'_' && reasons[i].iter().all(|r| *r == FormulaProtectionReason::BboxMismatch) {
+                            is_formula[i] = false;
+                            reasons[i].clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Multi-level theorem numbers are a single reference. The last period
+    // separates the heading from the statement and stays in the source text.
+    if !bibliography && text.contains('.') {
+        static NUMBERED_STATEMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i)^\s*(?:corollary|theorem|lemma|proposition|definition)\s+([0-9]+(?:\.[0-9]+){2,})\b").unwrap()
+        });
+        if let Some(number) = NUMBERED_STATEMENT.captures(&text).and_then(|c| c.get(1)) {
+            let start = offsets.partition_point(|offset| *offset < number.start());
+            let end = offsets.partition_point(|offset| *offset < number.end());
+            if offsets[start] == number.start() && offsets[end] == number.end()
+                && !is_corner_mark[start..end].contains(&true) {
+                is_formula[start..end].fill(true);
+            }
+        }
+    }
     for range in named_identifiers(&text) {
         if text.as_bytes()[range.start].is_ascii_digit() {
             if !bibliography { continue; }
@@ -683,7 +776,15 @@ fn extend_inline_protection(
     }
     let mut math_text = std::borrow::Cow::Borrowed(text.as_str());
     for reference in crate::translation::reference::inline_references(&text) {
-        let range = reference.identifier;
+        let mut range = reference.identifier;
+        // A physical line can start with a body reference as well as a caption.
+        // Keep the printed label grammar, but do not freeze its separator in <f>.
+        if reference.label.as_ref().is_some_and(|r| {
+            let label = text[r.clone()].trim_end_matches('.').to_ascii_lowercase();
+            matches!(label.as_str(), "fig" | "figs" | "figure" | "figures" | "table" | "tables")
+        }) && text[range.clone()].ends_with('.') {
+            range.end -= 1;
+        }
         let start = offsets.partition_point(|offset| *offset < range.start);
         let end = offsets.partition_point(|offset| *offset < range.end);
         is_formula[start..end].fill(true);
@@ -695,6 +796,25 @@ fn extend_inline_protection(
         }
     }
     protect_inline_math(&math_text, &offsets, characters, is_corner_mark, regions, is_formula);
+    // A named method followed by its orders is not a function application.
+    // Preserve the parenthesized tuple and leave both surnames in the prose.
+    if text.contains(['–', '‐', '-']) && text.contains('(') {
+        static METHOD: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\b[A-Z][a-z]{2,}[–‐-]([A-Z][a-z]{2,})(\(\s*\d+(?:\s*,\s*\d+)+\s*\))").unwrap()
+        });
+        for m in METHOD.captures_iter(&text) {
+            let word = m.get(1).unwrap();
+            let start = offsets.partition_point(|o| *o < word.start());
+            let end = offsets.partition_point(|o| *o < word.end());
+            if offsets[start] == word.start() && offsets[end] == word.end()
+                && reasons[start..end].iter().all(Vec::is_empty) && !is_corner_mark[start..end].contains(&true)
+                && !regions.iter().any(|r| r.start < end && start < r.end) {
+                is_formula[start..end].fill(false);
+                let stop = offsets.partition_point(|o| *o < m.get(2).unwrap().end());
+                is_formula[end..stop].fill(true);
+            }
+        }
+    }
     static SUBSCRIPT_FORMULA: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b(?:[A-Z][a-z]?)+[₀-₉0-9]+(?:[A-Z][a-z]?[₀-₉0-9]*)*").unwrap()
     });
@@ -714,6 +834,24 @@ fn extend_inline_protection(
         }
         is_formula[start..end].fill(true);
         previous_compound_end = Some(end);
+    }
+    // A mathematical arrow followed by a tuple of indexed variables has a
+    // stable scope. Include its delimiters only when every member has a script.
+    static INDEXED_TUPLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[→↦]\s*(\(\s*(?:[A-Za-z]{1,3}[0-9₀-₉]+\s*,\s*)+[A-Za-z]{1,3}[0-9₀-₉]+\s*\))").unwrap()
+    });
+    for captures in INDEXED_TUPLE.captures_iter(&text) {
+        let tuple = captures.get(1).unwrap();
+        let start = offsets.partition_point(|o| *o < tuple.start());
+        let end = offsets.partition_point(|o| *o < tuple.end());
+        if offsets[start] == tuple.start() && offsets[end] == tuple.end()
+            && (start..end).all(|i| {
+                let value = &text[offsets[i]..offsets[i + 1]];
+                !value.starts_with(|c: char| c.is_ascii_digit()) || is_corner_mark[i] && is_formula[i]
+            })
+        {
+            is_formula[start..end].fill(true);
+        }
     }
     let mut measurement_text = std::borrow::Cow::Borrowed(text.as_str());
     for (index, &script) in is_corner_mark.iter().enumerate().skip(1) {
@@ -749,9 +887,38 @@ fn extend_inline_protection(
             continue;
         }
         if index >= 2 && alphanumeric(index - 2) && !is_formula[index - 2] {
-            continue;
+            // Some PDFs omit the space before an italic variable. A real
+            // inter-word gap plus a distinct base and lowered script separate
+            // it from the last letter of the preceding prose word.
+            let prev = &characters[index - 2];
+            let size = styles.get(*base.style()).font_size.unwrap_or(0.);
+            if size <= 0. || prev.style() == base.style()
+                || base.bounding_box().x - prev.bounding_box().x2 < 0.2 * size
+                || base.bounding_box().y - characters[index].bounding_box().y < 0.08 * size
+                || (characters[index].bounding_box().x - base.bounding_box().x2).abs() > 0.2 * size {
+                continue;
+            }
         }
         is_formula[index - 1] = true;
+    }
+    // A list can switch to a math font for its conjunction as well as its
+    // numbers. A glued conjunction is still prose, even with no encoded space.
+    if text.contains(',') && (text.contains("and") || text.contains("or")) {
+        static JOIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\d\s*,\s*(and|or)\s*[+−-]?\d").unwrap()
+        });
+        for m in JOIN.captures_iter(&text) {
+            let word = m.get(1).unwrap();
+            let start = offsets.partition_point(|o| *o < word.start());
+            let end = offsets.partition_point(|o| *o < word.end());
+            if offsets[start] == word.start() && offsets[end] == word.end()
+                && !is_corner_mark[start..end].contains(&true)
+                && !regions.iter().any(|r| r.start < end && start < r.end)
+                && reasons[start..end].iter().flatten().all(|r| *r == FormulaProtectionReason::FormulaFont) {
+                is_formula[start..end].fill(false);
+                for r in &mut reasons[start..end] { r.clear(); }
+            }
+        }
     }
 }
 
@@ -1451,6 +1618,18 @@ fn classify(
             )?;
             for range in &protected_ranges[index] {
                 for tag in &mut tags[range.clone()] { tag.0 = true; }
+                if caption && range.start > 0 && !range.is_empty()
+                    && characters[range.start].char_unicode_cow().as_deref() == Some("(")
+                    && let panel = formula_text(&characters[range.clone()])?
+                    && caption_panel_labels(&panel).contains(&(0..panel.len())) {
+                    // A subscript before a panel label can mark the following
+                    // whitespace as math. Keep the two movable objects separate.
+                    for j in (0..range.start).rev() {
+                        if !characters[j].char_unicode_cow().is_some_and(|t| t.trim().is_empty())
+                            || has_formula_layout(&characters[j]) || regions.iter().any(|r| r.contains(&j)) { break; }
+                        tags[j] = (false, false, Vec::new());
+                    }
+                }
             }
             first_bullet = bullet;
             if tags.is_empty() {
@@ -1976,7 +2155,8 @@ fn run_styles(
         let mut current_style: Option<StyleId> = None;
         let mut current_literal = false;
         let mut current_link = None;
-        for comp in existing {
+        let mut existing = existing.into_iter().peekable();
+        while let Some(comp) = existing.next() {
             match comp {
                 StylesAndFormulasParagraphContent::Formula { id } => {
                     if !current.is_empty() {
@@ -1995,7 +2175,24 @@ fn run_styles(
                     for (i, ch) in value.characters().iter().cloned().enumerate() {
                         // Only the translated run inherits the body style. The
                         // source glyph retains its own size for exact replay.
-                        let style = if i == 0 && current.is_empty() && out.is_empty()
+                        let line_break_style = (|| {
+                            let left = current.last()?;
+                            let right = if let Some(right) = value.characters().get(i + 1) {
+                                right
+                            } else if let Some(StylesAndFormulasParagraphContent::StyledSourceText { value }) = existing.peek() {
+                                value.characters().first()?
+                            } else { return None; };
+                            let (a, b, c) = (left.bounding_box(), ch.bounding_box(), right.bounding_box());
+                            let em = a.y2 - a.y;
+                            if em <= 0. || (a.y - b.y).abs() >= 0.15 * em || c.y2 >= a.y
+                                || c.x >= b.x || current_style != Some(*right.style())
+                                || left.link_anchor_id() != ch.link_anchor_id() || ch.link_anchor_id() != right.link_anchor_id()
+                                || !lh::split_word_at_line_end(&left.char_unicode_cow()?, &ch.char_unicode_cow()?, &right.char_unicode_cow()?) {
+                                return None;
+                            }
+                            current_style
+                        })();
+                        let style = if let Some(style) = line_break_style { style } else if i == 0 && current.is_empty() && out.is_empty()
                             && let Some(next) = value.characters().get(1)
                             && lh::drop_cap_pair(&ch, next)
                         { *next.style() } else { *ch.style() };
@@ -2156,7 +2353,9 @@ pub fn process(
                         let characters = f.characters.into_iter().map(to_sf_character).collect::<Vec<_>>();
                         let curves = f.curves.into_iter().map(to_sf_curve).collect::<Vec<_>>();
                         let forms = f.forms.into_iter().map(to_sf_form).collect::<Vec<_>>();
-                        let expression = crate::translation::formula_text::read_expression(&characters, &curves, &forms, pf_page.styles());
+                        let expression = crate::translation::formula_text::read_expression_with_fonts(
+                            &characters, &curves, &forms, &pf_page, document.fonts(),
+                        );
                         let formula = Formula {
                             bounding_box: f.bounding_box,
                             characters,
@@ -2417,6 +2616,98 @@ mod layout_regression_tests {
             assert_eq!(super::linked_url_ranges(&full, &uris)[0], [0..uri.len()]);
             let different = [line("doi:10.45678/", 87), line("alpha.41-B", 103)];
             assert!(super::linked_url_ranges(&different, &uris).iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn underscore_names_require_code_or_numbered_component_context() {
+        for (text, expected) in [
+            ("The CNN Model and dense layer with Softmax activation.", vec![]),
+            ("Results_and_discussion. The output_layer.", vec![]),
+            ("The CNN_Model.", vec![]),
+            ("A layer (Dense_3) with Softmax.", vec!["Dense_3"]),
+            ("The file name (e.g., IMG_1550_9) is a label.", vec!["IMG_1550_9"]),
+            ("Use random_state = 42 for the split.", vec!["random_state = 42"]),
+            ("A method termed CNN_Model. Compare CNN_Model with the CNN model.", vec![]),
+            ("The RNN_Architecture uses a second block (Conv_7).", vec!["Conv_7"]),
+            ("Use the parameter batch_size and the identifier user_name.", vec!["batch_size", "user_name"]),
+            ("Use `output_layer` and `attention_head`.", vec!["`output_layer`", "`attention_head`"]),
+            ("A caption with Sample_2 and Results_summary.", vec!["2"]),
+            ("The feature x_i is an input.", vec!["x_i"]),
+            ("Open raw_data.csv or log_45_6.tar.gz.", vec!["raw_data.csv", "log_45_6.tar.gz"]),
+            ("Pass --max_depth and --batch_size=16 to the program.", vec!["--max_depth", "--batch_size=16"]),
+            ("Set learning_rate to 0.01.", vec!["learning_rate", "0.01"]),
+            ("Set learning_rate to a suitable value.", vec![]),
+            ("Use the identifier data__value.", vec!["data__value"]),
+        ] {
+            let (styles, chars) = make_line(text);
+            assert_eq!(protected_objects(styles, chars), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn low_ink_alone_does_not_turn_prose_into_math_or_freeze_connectives() {
+        let (styles, mut chars) = make_line("Review the training_data and ABC_Network.");
+        for c in &mut chars {
+            if matches!(c.payload(), ParagraphFinderCharacterPayload::SourceGlyph { decode: UnicodeDecodeStatus::Decoded { text }, .. } if text == "_")
+                && let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = c.payload_mut() {
+                visual_bbox.y = -2.; visual_bbox.y2 = -1.;
+            }
+        }
+        assert!(protected_objects(styles, chars).is_empty());
+        let (styles, chars) = make_line("1.5, and12.4");
+        let mut protect = vec![true; chars.len()];
+        let mut reasons = vec![vec![super::FormulaProtectionReason::FormulaFont]; chars.len()];
+        extend_inline_protection(&chars, &mut protect, &vec![false; chars.len()], &styles, false, false, &[], &mut reasons);
+        assert_eq!(&protect[5..8], &[false; 3]);
+        assert!(protect[8..].iter().all(|p| *p));
+        assert!(reasons[5..8].iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn prose_between_numbers_and_method_names_stays_translatable() {
+        for (text, expected) in [
+            ("Use Runge–Kutta(4, 5) to solve it.", vec!["(4, 5)"]),
+            ("A solution of f(x, y) with sin(x).", vec!["f(x, y)", "sin(x)"]),
+            ("Values are 24.2598, and12.4486 for each group.", vec!["24.2598", "12.4486"]),
+        ] {
+            let (styles, chars) = make_line(text);
+            assert_eq!(protected_objects(styles, chars), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn underscore_protection_requires_contiguous_baseline_glyphs() {
+        for text in ["Alpha _ Beta", "Alpha__Beta", "Alpha_", "_Beta", "x_(i)"] {
+            let (styles, chars) = make_line(text);
+            let kept = protected_objects(styles, chars);
+            assert!(!kept.iter().any(|s| s.contains("Alpha") || s.contains("Beta")), "{text}");
+        }
+        let (styles, chars) = make_line("Alpha_Beta = 5");
+        assert_eq!(protected_objects(styles, chars), ["Alpha_Beta = 5"]);
+        for change in 0..3 {
+            let (styles, mut chars) = make_line("Alpha_Beta = 5");
+            match change {
+                0 => { let b = *chars[6].bounding_box(); chars[6].set_bounding_box(BoundingBox { y: -2., y2: 8., ..b }); },
+                1 => { let b = *chars[5].bounding_box(); chars[5].set_bounding_box(BoundingBox { x: 12., x2: 13., ..b }); },
+                _ => chars[6].set_link_anchor_id(Some(42)),
+            }
+            assert!(!protected_objects(styles, chars).iter().any(|s| s.contains("Alpha_Beta")), "case {change}");
+        }
+    }
+
+    #[test]
+    fn caption_and_line_initial_references_leave_sentence_punctuation_in_prose() {
+        for (text, role, value) in [
+            ("Table 1. The model.", "table_caption", "1"),
+            ("Figure 3.", "plain text", "3"),
+            ("Fig. 2.4. A sample", "figure_caption", "2.4"),
+            ("Table IV. Results", "table_caption", "IV"),
+            ("Figure 3(c). Example", "figure_caption", "3(c)"),
+            ("Corollary 3.7.1. A statement", "plain text", "3.7.1"),
+        ] {
+            let (styles, chars) = make_line(text);
+            assert_eq!(protected_in_paragraph(styles, vec![chars], role), [value], "{text}");
         }
     }
 

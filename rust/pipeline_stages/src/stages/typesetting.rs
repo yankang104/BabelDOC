@@ -3556,6 +3556,23 @@ mod tests {
     use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
 
     #[test]
+    fn short_abbreviation_keeps_both_parentheses_after_reordering() {
+        use super::*;
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        for value in ["习（SciML）领", "程(PDEs)中"] {
+            let mut units: Vec<_> = value.chars().map(|ch| TypesettingUnit::from_unicode(
+                ch.to_string(), face.clone(), 10., style.clone(), RenderScope::PageMainStream, false,
+            )).collect();
+            mark_short_spans(&mut units, false);
+            let end = units.len() - 1;
+            assert!(units[1..end].iter().all(|u| u.keep_together_end == Some(end)));
+            assert!(units[0].keep_together_end.is_none() && units[end].keep_together_end.is_none());
+        }
+    }
+
+    #[test]
     fn title_rechecks_last_line_after_shrinking_to_fit_height() {
         use super::*;
         use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
@@ -4129,6 +4146,9 @@ fn mark_short_spans(units: &mut [TypesettingUnit], bibliography: bool) {
     if bibliography {
         for found in YEAR.find_iter(&text) { mark(found); }
         return;
+    }
+    for found in abbreviations(&text) {
+        mark(found.parentheses);
     }
     for found in QUANTITY.find_iter(&text) {
         let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';

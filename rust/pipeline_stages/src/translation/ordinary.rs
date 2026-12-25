@@ -59,8 +59,39 @@ pub struct FormulaInput {
 }
 
 impl FormulaInput {
-    pub(super) fn inline_value(&self) -> Option<&str> {
-        self.token.split_once(':')?.1.strip_suffix('}')
+    /// Only tokens created for the LLM have an inline, readable value.
+    pub(super) fn encoded_inline_value(&self) -> Option<&str> {
+        self.token.strip_prefix(&format!(r#"<f id="{}">"#, self.id))?.strip_suffix("</f>")
+    }
+
+    pub fn inline_value(&self) -> Option<Cow<'_, str>> {
+        let value = self.encoded_inline_value()?;
+        // Decode ampersands last so a literal `&lt;` survives exactly one pass.
+        Some(if value.contains('&') {
+            Cow::Owned(value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+        } else {
+            Cow::Borrowed(value)
+        })
+    }
+
+    pub fn has_readable_value(&self) -> bool {
+        static UNREADABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i:\(cid:\s*\d+\)|\bformula image\b)").unwrap()
+        });
+        self.inline_value().is_some_and(|value| {
+            !value.trim().is_empty() && !UNREADABLE.is_match(&value)
+                && !value.chars().any(|ch| ch.is_control() || matches!(ch,
+                    '\u{fffd}' | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'
+                    | '\u{100000}'..='\u{10fffd}'))
+        })
+    }
+
+    /// Bind a source occurrence before any request splitting or retries.
+    pub fn assign_inline_id(&mut self, id: i64) {
+        let value = self.encoded_inline_value().expect("only inline objects have registered ids");
+        self.token = format!(r#"<f id="{id}">{value}</f>"#);
+        self.pattern = regex::escape(&self.token);
+        self.id = id;
     }
 }
 
@@ -98,6 +129,12 @@ pub enum InputPlaceholder {
 }
 
 impl InputPlaceholder {
+    /// A displayed equation is replayed in its own PDF region. Its marker
+    /// terminates the introducing paragraph and owns no inline glyphs.
+    pub fn is_display(&self) -> bool {
+        matches!(self, Self::Formula(f) if f.composition_range.is_empty() && f.token == "<eq/>")
+    }
+
     pub fn opening(&self) -> &str {
         match self {
             Self::Formula(formula) => &formula.token,
@@ -282,7 +319,7 @@ pub(crate) fn quantity_pattern() -> &'static regex::Regex {
 
 pub fn measurement_offset(text: &str, normalized: &str) -> Option<usize> {
     static PROTECTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]").unwrap()
+        regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>|\{(?:v\d+|\d+:[^{}\r\n]*)\}|</?[a-zA-Z][^>]*>|\[[\d\s,–—-]+\]"#).unwrap()
     });
     let mut start = 0;
     let protected = PROTECTED.find_iter(text).map(|marker| marker.range());
@@ -343,6 +380,52 @@ pub fn character_fragments(characters: &[StylesAndFormulasCharacter]) -> Vec<Inp
             }
         })
         .collect()
+}
+
+/// Only for prose after formula classification. Never apply this to a whole
+/// prompt, formula value, linked run, or the glyphs retained for PDF replay.
+pub fn readable_prose(text: &str) -> Cow<'_, str> {
+    if !text.contains('_') { return Cow::Borrowed(text); }
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b[A-Za-z]{2,}(?:_[A-Za-z]{2,})+\b").unwrap()
+    });
+    let mut out = Cow::Borrowed(text);
+    for name in WORDS.find_iter(text) {
+        let left = &text[..name.start()];
+        let right = &text[name.end()..];
+        if left.ends_with(['/', '\\', '@', '.', '`']) || left.ends_with("--") || right.starts_with(['/', '\\', '@', '`', '('])
+            || right.strip_prefix('.').is_some_and(|tail| tail.starts_with(char::is_alphanumeric))
+            || right.trim_start().starts_with(['=', '≔']) || right.trim_start().starts_with(":=") { continue; }
+        for (pos, _) in name.as_str().match_indices('_') {
+            let i = name.start() + pos;
+            out.to_mut().replace_range(i..i+1, " ");
+        }
+    }
+    out
+}
+
+pub fn prose_fragments(characters: &[StylesAndFormulasCharacter], before_number: bool) -> Vec<InputTextPart> {
+    let mut parts = character_fragments(characters);
+    if !parts.iter().any(|p| matches!(p, InputTextPart::Character { text, .. } if text == "_"))
+        || characters.iter().any(|c| c.link_anchor_id().is_some_and(|link| link > 0)) { return parts; }
+    let source = raw_character_text(characters);
+    let mut readable = readable_prose(&source);
+    // The number already belongs to the following object. Only a word's final
+    // delimiter may turn into a space here, never a protected name or script.
+    if before_number && let Some(left) = source.strip_suffix('_') {
+        let word = left.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default();
+        if word.len() >= 2 && word.bytes().all(|c| c.is_ascii_alphabetic()) {
+            readable.to_mut().replace_range(left.len().., " ");
+        }
+    }
+    let mut offset = 0;
+    for part in &mut parts {
+        if let InputTextPart::Character { text, .. } = part {
+            if text == "_" && readable.as_bytes()[offset] == b' ' { *text = " ".into(); }
+            offset += text.len();
+        }
+    }
+    parts
 }
 
 fn python_whitespace(ch: char) -> bool {
@@ -427,7 +510,7 @@ pub fn compose_input_text(parts: &[InputTextPart]) -> String {
 pub enum ParagraphPart<'source> {
     Space,
     Protected(FormulaInput),
-    Prose(usize, &'source babeldoc_ir::StylesAndFormulasStyledSourceText),
+    Prose(usize, &'source babeldoc_ir::StylesAndFormulasStyledSourceText, bool),
 }
 
 pub fn first_marker_id(paragraph: &StylesAndFormulasParagraph, absolute_page: usize) -> i64 {
@@ -465,7 +548,10 @@ pub fn paragraph_parts<'source>(
         }
         let mut marker = match &group[0] {
             StyledSourceText { value } if !*value.literal_reference() => {
-                parts.push(ParagraphPart::Prose(index, value));
+                let before_number = value.characters().last().is_some_and(|c| sf_char_text(c) == "_")
+                    && matches!(content.get(next_index), Some(Formula { .. }))
+                    && glyphs(next_index).first().is_some_and(|c| sf_char_text(c).starts_with(|v: char| v.is_ascii_digit()));
+                parts.push(ParagraphPart::Prose(index, value, before_number));
                 continue;
             }
             StyledSourceText { value } => {
@@ -521,10 +607,12 @@ pub fn inline_placeholder(
     source_chars: &str,
     value: &str,
 ) -> FormulaInput {
-    while paragraph.contains(&format!("{{{id}:")) || paragraph.contains(&format!("{{v{id}}}")) {
+    id = id.max(1);
+    while paragraph.contains(&format!(r#"<f id="{id}">"#)) {
         id += 1;
     }
-    let token = format!("{{{id}:{value}}}");
+    let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let token = format!(r#"<f id="{id}">{escaped}</f>"#);
     FormulaInput {
         id,
         composition_range: composition_index..composition_index + 1,
@@ -767,6 +855,7 @@ pub enum OutputError {
     CopiedMathContext,
     UnknownMarker,
     InvalidBreak,
+    InvalidDisplayPosition,
     MeasurementMismatch,
     InvalidReference,
     Unassigned,
@@ -786,6 +875,7 @@ impl OutputError {
             Self::CopiedMathContext => "copied_math_context",
             Self::UnknownMarker => "unknown_marker",
             Self::InvalidBreak => "invalid_passage_break",
+            Self::InvalidDisplayPosition => "invalid_display_position",
             Self::MeasurementMismatch => "measurement_mismatch",
             Self::InvalidReference => "invalid_reference",
             Self::Unassigned => "unassigned_id",
@@ -847,6 +937,7 @@ fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a
         _ => None,
     });
     if let (Some(f), None) = (formulas.next(), formulas.next())
+        && f.encoded_inline_value().is_none()
         && !text.contains(&f.token) && !text.contains("{v")
         && let Some((a, b)) = f.source_chars.split_once('.')
         && !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
@@ -930,30 +1021,6 @@ pub enum OutputFailure {
     Measurement(MeasurementDifference),
 }
 
-pub(super) fn normalize_formula_markers<'text>(
-    input: &TranslateInput,
-    text: &'text str,
-) -> Cow<'text, str> {
-    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{(?P<id>\d+):[^{}\r\n]*\}").unwrap()
-    });
-    let formulas = input
-        .placeholders
-        .iter()
-        .filter_map(|placeholder| match placeholder {
-            InputPlaceholder::Formula(formula) if formula.inline_value().is_some() => {
-                Some((formula.id.to_string(), formula.token.as_str()))
-            }
-            InputPlaceholder::Formula(_) | InputPlaceholder::Rich(_) => None,
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    MARKER.replace_all(text, |marker: &regex::Captures<'_>| {
-        formulas
-            .get(marker.name("id").unwrap().as_str())
-            .map_or_else(|| marker[0].to_owned(), |token| (*token).to_owned())
-    })
-}
-
 pub fn checked_output<'a>(
     input: &TranslateInput,
     output: &'a str,
@@ -962,11 +1029,10 @@ pub fn checked_output<'a>(
     if output.trim().is_empty() {
         return Err(OutputFailure::Reply(OutputError::Empty));
     }
-    let normalized = normalize_formula_markers(input, output);
-    let restored = restore_output_markers(input, &normalized);
-    let mut output: Cow<'a, str> =
-        Cow::Owned(restored.into_owned());
+    let mut output = restore_output_markers(input, output);
     if output.contains("<r>") && !input.text.contains("<r>") {
+        // Removing a spurious term wrapper must never repair a modified formula.
+        marker_ranges(input, &output)?;
         static TERM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"<r>(\p{Han}+)</r>").unwrap()
         });
@@ -977,6 +1043,7 @@ pub fn checked_output<'a>(
         output.to_mut().replace_range(range.clone(), "");
     }
     let markers = marker_ranges(input, &output)?;
+    check_display_positions(input, &output, &markers)?;
     resolution.map_err(OutputFailure::Measurement)?;
     if !has_repeated_chinese_particle(&input.unmarked_text(&input.text))
         && has_repeated_chinese_particle(&input.unmarked_text(&output))
@@ -986,12 +1053,51 @@ pub fn checked_output<'a>(
     for (range, index) in &markers {
         let InputPlaceholder::Formula(formula) = &input.placeholders[*index] else { continue };
         if let Some(value) = formula.inline_value()
-            && repeated_inline_value(&input.text, &output, range, value)
+            && (repeated_inline_value(&input.text, &output, range, &value)
+                || formula.encoded_inline_value().is_some_and(|encoded| {
+                    encoded != value && repeated_inline_value(&input.text, &output, range, encoded)
+                }))
         {
             return Err(OutputFailure::Marker { issue: OutputError::DuplicateInlineValue, index: *index });
         }
     }
     Ok((output, markers))
+}
+
+/// Keep each display between the same source clauses. Markers may be reordered
+/// within a clause, but may not trade places across a displayed equation.
+fn check_display_positions(
+    input: &TranslateInput,
+    output: &str,
+    markers: &MarkerRanges,
+) -> Result<(), OutputFailure> {
+    let mut source = input.text.as_str();
+    let mut start = 0;
+    let mut first_marker = 0;
+    for (index, marker) in input.placeholders.iter().enumerate() {
+        if !marker.is_display() {
+            continue;
+        }
+        let invalid = || OutputFailure::Marker { issue: OutputError::InvalidDisplayPosition, index };
+        let (before, after) = source.split_once(marker.opening()).ok_or_else(invalid)?;
+        let (range, actual) = &markers[index];
+        if *actual != index
+            || markers[first_marker..index].iter().any(|(_, id)| *id > index)
+            || before.trim().is_empty() != output[start..range.start].trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        source = after;
+        start = range.end;
+        first_marker = index + 1;
+    }
+    if first_marker > 0 && source.trim().is_empty() != output[start..].trim().is_empty() {
+        return Err(OutputFailure::Marker {
+            issue: OutputError::InvalidDisplayPosition,
+            index: first_marker - 1,
+        });
+    }
+    Ok(())
 }
 
 fn has_repeated_chinese_particle(text: &str) -> bool {
@@ -1045,7 +1151,7 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
         return Err(OutputFailure::Marker { issue: OutputError::DuplicateMarker, index });
     }
     static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:eq/|style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)").unwrap()
+        regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>|(?i:<\s*/?\s*f(?:[\s/][^<>]*>?|>|$))|\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:eq/|style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)"#).unwrap()
     });
     let mut literal_counts = std::collections::HashMap::<&str, usize>::new();
     for token in MARKER.find_iter(&input.text).map(|matched| matched.as_str()) {
@@ -1069,7 +1175,7 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
             return Err(OutputFailure::Reply(issue));
         }
     }
-    if literal_counts.iter().any(|(token, count)| token.starts_with('{') && *count > 0) {
+    if literal_counts.iter().any(|(token, count)| (token.starts_with('{') || token.starts_with("<f id=")) && *count > 0) {
         return Err(OutputFailure::Reply(OutputError::UnknownMarker));
     }
     markers.sort_unstable_by_key(|(range, _)| range.start);
@@ -1208,14 +1314,12 @@ pub fn context_block(
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
 pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> String {
-    static VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\{\d+:").unwrap()
-    });
     let mut rules = vec!["Translate each complete sentence in context."];
-    if VALUE.is_match(input) {
-        rules.push("Each {id:original value} is a fixed protected object. Use its meaning, but do not repeat its value outside the marker.");
-        rules.push("Copy every complete marker exactly once. Keep its id, colon, and value unchanged. Never translate, modify or exchange marker ids. Move complete markers with their meaning when changing word order.");
-        rules.push("Keep each marker with its clause in the same item and style span.");
+    if input.contains("<f id=") {
+        // Only real occurrences in the source should carry an id in the prompt.
+        rules.push("Read each inline <f> block for meaning. Translate only the text outside it.");
+        rules.push("Copy each complete formula block exactly once with its original id, text, spaces and entities. Equal values with different ids are separate occurrences. Never merge them or repeat their values outside the blocks.");
+        rules.push("Move whole blocks with their clauses when reordering. Keep each in the same input item and style span.");
     }
     if input.contains("<eq/>") {
         rules.push("Each <eq/> stands for a displayed equation. Keep it once between the same clauses.");
@@ -1229,7 +1333,7 @@ pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> S
     rules.join(" ")
 }
 
-pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. $marker_rule\n2. Use each style pair exactly once around its translated text. Do not split, nest or repeat style spans. Keep bibliography boundaries in order. Translate text inside tags except <code>…</code>.\n3. Preserve formulas, citations and placeholders such as {1:original value}, {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate ALL human-readable content into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate the titles and publication venues using the complete entry for context. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
+pub const PROMPT_TEMPLATE: &str = "$role_block\n\n## Rules\n\n1. $marker_rule\n2. Use each style pair exactly once around its translated text. Do not split, nest or repeat style spans. Keep bibliography boundaries in order. Translate the prose inside style pairs and preserve code verbatim.\n3. Preserve protected objects, citations and placeholders such as {name}, %s, %d, [[...]], %%...%%.\n4. If the entire input is pure code/identifiers, return it unchanged.\n5. Translate all unprotected prose into $lang_out.\n6. If the input contains <ref-part-N>…</ref-part-N> spans, they form one bibliography entry. Translate only the work title inside these spans. Never translate or add authors, publication venues, years, volumes, pages or identifiers. Keep every <ref-N/> field and each span boundary exactly as supplied, and write nothing outside the spans.\n\n$glossary_block\n\n$context_block\n\n## Output\n\nOutput ONLY the translated $lang_out text. No explanations, no backticks, no extra text.\n\nNow translate the following text:\n\n$text_to_translate";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceholderRecord {
@@ -1622,7 +1726,7 @@ pub fn build_translated_outcome(
 
 fn prose_words(text: &str) -> impl Iterator<Item = &str> {
     static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"</?[a-zA-Z][^>]*>|\{(?:v\d+|\d+:[^{}\r\n]*)\}|([\p{L}\p{N}]+)").unwrap()
+        regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>|</?[a-zA-Z][^>]*>|\{(?:v\d+|\d+:[^{}\r\n]*)\}|([\p{L}\p{N}]+)"#).unwrap()
     });
     WORDS.captures_iter(text).filter_map(|matched| matched.get(1).map(|word| word.as_str()))
 }
@@ -2048,12 +2152,12 @@ mod tests {
     #[test]
     fn rejects_a_repeated_chinese_particle_and_accepts_a_corrected_reply() {
         let input = TranslateInput {
-            text: "ci is the angle of the center of bin {7:i}".into(),
+            text: r#"ci is the angle of the center of bin <f id="7">i</f>"#.into(),
             placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "i", "i"))],
             original_tokens: Vec::new(),
         };
-        let rejected = "分箱{7:i}中心的的角度";
-        let accepted = "分箱{7:i}中心的角度";
+        let rejected = r#"分箱<f id="7">i</f>中心的的角度"#;
+        let accepted = r#"分箱<f id="7">i</f>中心的角度"#;
         assert_eq!(try_parse_output(&input, rejected), Err(OutputError::DuplicateChineseParticle));
         assert!(try_parse_output(&input, accepted).is_ok());
     }
@@ -2071,11 +2175,75 @@ mod tests {
     }
 
     #[test]
+    fn prose_separators_are_readable_without_rewriting_code_or_math() {
+        for (source, expected) in [
+            ("The CNN_Model.", "The CNN Model."),
+            ("Results_and_discussion of the RNN_Architecture", "Results and discussion of the RNN Architecture"),
+            ("A_1, a_b, x_i, Dense_3, a__b, __name__", "A_1, a_b, x_i, Dense_3, a__b, __name__"),
+            ("`sample_data` or random_state = 42", "`sample_data` or random_state = 42"),
+            ("use --max_depth for validation_set", "use --max_depth for validation set"),
+            ("https://a.org/word_list.pdf or a_b@example.org", "https://a.org/word_list.pdf or a_b@example.org"),
+        ] { assert_eq!(readable_prose(source), expected); }
+    }
+
+    #[test]
     fn prompt_keeps_formula_marker_identity_and_value_unchanged() {
-        let prompt = render_prompt("", "zh", "", "", "Use {7:2D}.");
-        assert!(prompt.contains("fixed protected object"));
-        assert!(prompt.contains("Keep its id, colon, and value unchanged"));
-        assert!(prompt.contains("Move complete markers with their meaning when changing word order"));
+        let source = r#"Use <f id="7">2D</f>."#;
+        let prompt = render_prompt("", "zh", "", "", source);
+        let rules = prompt.strip_suffix(source).unwrap();
+        assert!(rules.contains("inline <f> block") && !rules.contains("<f id="));
+        assert!(!rules.contains("{id:") && !rules.contains("{1:") && !rules.contains("id, colon"));
+    }
+
+    #[test]
+    fn inline_value_is_xml_escaped_once_and_decoded_without_losing_literal_entities() {
+        let value = "a < b & c > d: &lt; {x} </f>";
+        let token = r#"<f id="71">a &lt; b &amp; c &gt; d: &amp;lt; {x} &lt;/f&gt;</f>"#;
+        let marker = inline_placeholder("", 71, 3, "source glyphs", value);
+        assert_eq!(marker.token, token);
+        assert_eq!(marker.inline_value().as_deref(), Some(value));
+        let input = TranslateInput {
+            text: format!("Use {token}."),
+            placeholders: vec![InputPlaceholder::Formula(marker)],
+            original_tokens: vec![],
+        };
+        assert_eq!(parse_output(&input, &format!("采用{token}。")), Some(vec![
+            ParsedPart::Text("采用".into()),
+            ParsedPart::Formula { composition_index: 3 },
+            ParsedPart::Text("。".into()),
+        ]));
+    }
+
+    #[test]
+    fn reorder_complete_formula_groups_but_never_exchange_or_repair_their_values_by_id() {
+        let mut first = inline_placeholder("", 7, 1, "ab", "a b");
+        first.composition_range = 1..3;
+        let input = TranslateInput {
+            text: r#"Compare <f id="7">a b</f> with <f id="8">c</f>."#.into(),
+            placeholders: vec![
+                InputPlaceholder::Formula(first),
+                InputPlaceholder::Formula(inline_placeholder("", 8, 4, "c", "c")),
+            ],
+            original_tokens: vec![],
+        };
+        let reply = r#"将<f id="8">c</f>与<f id="7">a b</f>比较。"#;
+        assert_eq!(parse_output(&input, reply), Some(vec![
+            ParsedPart::Text("将".into()),
+            ParsedPart::Formula { composition_index: 4 },
+            ParsedPart::Text("与".into()),
+            ParsedPart::Formula { composition_index: 1 },
+            ParsedPart::Formula { composition_index: 2 },
+            ParsedPart::Text("比较。".into()),
+        ]));
+        for changed in [
+            r#"将<f id="8">d</f>与<f id="7">a b</f>比较。"#,
+            r#"将<f id="8">a b</f>与<f id="7">c</f>比较。"#,
+            r#"将<f id="8">c</f>与<f id="7">ab</f>比较。"#,
+            r#"将<f id="8">c</f>与<f id="07">a b</f>比较。"#,
+            r#"将<f id="8">c</f>与{7:a b}比较。"#,
+        ] {
+            assert!(try_parse_output(&input, changed).is_err(), "{changed}");
+        }
     }
 
     #[test]
@@ -2087,9 +2255,9 @@ mod tests {
             InputTextPart::Text(" ".into()),
             InputTextPart::Text(formula.token.clone()),
         ]);
-        assert_eq!(text, format!("Use {{7:{original}}}"));
+        assert_eq!(text, format!(r#"Use <f id="7">{original}</f>"#));
         let input = prepare_translated_text(&[text], vec![InputPlaceholder::Formula(formula)], Vec::new());
-        assert!(parse_output(&input, &format!("采用 {{7:{original}}}")).is_some());
+        assert!(parse_output(&input, &format!(r#"采用 <f id="7">{original}</f>"#)).is_some());
     }
 
     fn styled_input(source: &str) -> TranslateInput {
@@ -2121,20 +2289,22 @@ mod tests {
     #[test]
     fn numeric_unity_is_local_to_a_quantitative_comparison() {
         let mut input = TranslateInput {
-            text: "The correlation is approximately unity {7:C ≈ 1} at 20 nm.".into(),
+            text: r#"The correlation is approximately unity <f id="7">C ≈ 1</f> at 20 nm."#.into(),
             placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 0, "C ≈ 1", "C ≈ 1"))],
             original_tokens: vec![],
         };
         for valid in ["约为1", "接近 1", "近似等于１", "约为一"] {
-            assert!(parse_output(&input, &format!("20 nm 时，相关系数{valid}（{{7:C ≈ 1}}）。")).is_some(), "{valid}");
+            let reply = format!(r#"20 nm 时，相关系数{valid}（<f id="7">C ≈ 1</f>）。"#);
+            assert!(parse_output(&input, &reply).is_some(), "{valid}");
         }
         for changed in ["约为2", "约为1%", "约为1 nm", "约为-1", "约为1.0", "约为1，约为1", "见图1", "约为1/2"] {
-            assert!(parse_output(&input, &format!("20 nm 时，相关系数{changed} {{7:C ≈ 1}}。")).is_none(), "{changed}");
+            let reply = format!(r#"20 nm 时，相关系数{changed} <f id="7">C ≈ 1</f>。"#);
+            assert!(parse_output(&input, &reply).is_none(), "{changed}");
         }
-        assert!(parse_output(&input, "相关系数约为1 {7:C ≈ 1}。").is_none());
+        assert!(parse_output(&input, r#"相关系数约为1 <f id="7">C ≈ 1</f>。"#).is_none());
         assert!(parse_output(&input, "20 nm 时，相关系数约为1。").is_none());
-        input.text = "The unity of the groups {7:C ≈ 1}.".into();
-        assert!(parse_output(&input, "组数约为1 {7:C ≈ 1}。").is_none());
+        input.text = r#"The unity of the groups <f id="7">C ≈ 1</f>."#.into();
+        assert!(parse_output(&input, r#"组数约为1 <f id="7">C ≈ 1</f>。"#).is_none());
     }
 
     #[test]
@@ -2145,9 +2315,9 @@ mod tests {
         input.placeholders.push(InputPlaceholder::Formula(value));
         for (reply, expected, position) in [
             ("<style id='7'>结果</style>", OutputError::MissingFormula, 1),
-            ("{43:3 nm}<style id='7'>结果</style>{43:3 nm}", OutputError::DuplicateMarker, 1),
-            ("{43:3 nm}<style id='7'>结果", OutputError::InvalidStyle, 0),
-            ("{43:3 nm}<style id='7'> </style>", OutputError::InvalidStyle, 0),
+            (r#"<f id="43">3 nm</f><style id='7'>结果</style><f id="43">3 nm</f>"#, OutputError::DuplicateMarker, 1),
+            (r#"<f id="43">3 nm</f><style id='7'>结果"#, OutputError::InvalidStyle, 0),
+            (r#"<f id="43">3 nm</f><style id='7'> </style>"#, OutputError::InvalidStyle, 0),
         ] {
             let failure = checked_output(&input, reply, true).unwrap_err();
             assert!(matches!(failure, OutputFailure::Marker { issue, index } if (issue, index) == (expected, position)));
@@ -2155,27 +2325,23 @@ mod tests {
     }
 
     #[test]
-    fn restore_changed_formula_values_before_recovering_list_position() {
+    fn restore_list_position_only_if_the_marker_value_is_intact() {
+        let mut marker = inline_placeholder("", 1, 0, "(iv)", "(iv)");
+        marker.is_list_marker = true;
         let input = TranslateInput {
-            text: "{1:(iv)} Inspect the sample".into(),
-            placeholders: vec![InputPlaceholder::Formula(FormulaInput {
-                id: 1,
-                composition_range: 0..1,
-                token: "{1:(iv)}".into(),
-                pattern: String::new(),
-                source_chars: "(iv)".into(),
-                is_list_marker: true,
-            })],
+            text: r#"<f id="1">(iv)</f> Inspect the sample"#.into(),
+            placeholders: vec![InputPlaceholder::Formula(marker)],
             original_tokens: vec![],
         };
-        let (output, _) = checked_output(&input, "检查{1:（四）}样品", false).unwrap();
-        assert_eq!(output, "{1:(iv)} 检查样品");
+        assert!(checked_output(&input, r#"检查<f id="1">（四）</f>样品"#, false).is_err());
+        let (output, _) = checked_output(&input, r#"检查<f id="1">(iv)</f>样品"#, false).unwrap();
+        assert_eq!(output, r#"<f id="1">(iv)</f> 检查样品"#);
     }
 
     #[test]
     fn independent_formula_position_is_not_an_inline_formula_value() {
         let input = TranslateInput {
-            text: "Use {1:x} <eq/>".into(),
+            text: r#"Use <f id="1">x</f> <eq/>"#.into(),
             placeholders: vec![
                 InputPlaceholder::Formula(inline_placeholder("", 1, 0, "x", "x")),
                 InputPlaceholder::Formula(FormulaInput {
@@ -2189,9 +2355,45 @@ mod tests {
             ],
             original_tokens: vec![],
         };
-        let (output, _) = checked_output(&input, "用{1:变量}<eq/>", false).unwrap();
-        assert_eq!(output, "用{1:x}<eq/>");
-        assert!(checked_output(&input, "用{1:变量}{2:文字}", false).is_err());
+        let reply = r#"用<f id="1">x</f><eq/>"#;
+        assert_eq!(checked_output(&input, reply, false).unwrap().0, reply);
+        assert!(checked_output(&input, r#"用<f id="1">变量</f><eq/>"#, false).is_err());
+        assert!(checked_output(&input, r#"用<f id="1">x</f><f id="2">文字</f>"#, false).is_err());
+    }
+
+    #[test]
+    fn display_boundary_rejects_a_moved_or_emptied_clause() {
+        let mut input = TranslateInput {
+            text: "This gives".into(),
+            placeholders: Vec::new(),
+            original_tokens: Vec::new(),
+        };
+        input.append_display();
+        assert!(checked_output(&input, "可得 <eq/>  ", false).is_ok());
+        assert!(checked_output(&input, "<eq/>可得", false).is_err());
+        assert!(checked_output(&input, "可得<eq/>多出的说明", false).is_err());
+
+        input.text.push_str(" where power is fixed.");
+        assert!(checked_output(&input, "可得<eq/>其中功率恒定。", false).is_ok());
+        for invalid in ["<eq/>可得其中功率恒定。", "可得其中功率恒定。<eq/>"] {
+            assert!(checked_output(&input, invalid, false).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn display_boundary_rejects_exchanged_inline_values_even_with_equal_counts() {
+        let mut input = TranslateInput {
+            text: r#"For <f id="1">x</f> we have"#.into(),
+            placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 1, 0, "x", "x"))],
+            original_tokens: Vec::new(),
+        };
+        input.append_display();
+        input.text.push_str(r#" where <f id="3">y</f> is fixed."#);
+        input.placeholders.push(InputPlaceholder::Formula(inline_placeholder("", 3, 0, "y", "y")));
+        let valid = r#"由<f id="1">x</f>可得<eq/>其中<f id="3">y</f>恒定。"#;
+        let exchanged = r#"由<f id="3">y</f>可得<eq/>其中<f id="1">x</f>恒定。"#;
+        assert!(checked_output(&input, valid, false).is_ok());
+        assert!(checked_output(&input, exchanged, false).is_err());
     }
 
     #[test]
@@ -2209,9 +2411,42 @@ mod tests {
     }
 
     #[test]
+    fn old_literal_with_the_same_digits_as_a_formula_stays_prose() {
+        let input = TranslateInput {
+            text: r#"Label {7:4} refers to <f id="7">x</f>."#.into(),
+            placeholders: vec![InputPlaceholder::Formula(inline_placeholder("", 7, 2, "x", "x"))],
+            original_tokens: vec![],
+        };
+        let reply = r#"<f id="7">x</f>对应标签 {7:4}。"#;
+        assert_eq!(parse_output(&input, reply), Some(vec![
+            ParsedPart::Formula { composition_index: 2 },
+            ParsedPart::Text("对应标签 {7:4}。".into()),
+        ]));
+        assert!(parse_output(&input, "对应标签 {7:4}。").is_none());
+    }
+
+    #[test]
+    fn choose_a_fresh_formula_id_when_the_source_already_contains_that_opening() {
+        let source = r#"Example <f id="7">literal</f>"#;
+        let marker = inline_placeholder(source, 7, 1, "x", "x");
+        assert_eq!(marker.id, 8);
+        assert_eq!(marker.token, r#"<f id="8">x</f>"#);
+        let input = TranslateInput {
+            text: format!("{source} and {}", marker.token),
+            placeholders: vec![InputPlaceholder::Formula(marker)],
+            original_tokens: vec![],
+        };
+        let reply = r#"示例 <f id="7">literal</f> 与<f id="8">x</f>"#;
+        assert_eq!(parse_output(&input, reply), Some(vec![
+            ParsedPart::Text(r#"示例 <f id="7">literal</f> 与"#.into()),
+            ParsedPart::Formula { composition_index: 1 },
+        ]));
+    }
+
+    #[test]
     fn keep_style_order_when_equal_variables_change_places() {
         let mut input = styled_input("Increase");
-        input.text.push_str(" {8:U} and <style id='9'>record the result</style> when {10:U} changes.");
+        input.text.push_str(r#" <f id="8">U</f> and <style id='9'>record the result</style> when <f id="10">U</f> changes."#);
         input.placeholders.extend([
             InputPlaceholder::Formula(inline_placeholder("", 8, 1, "U", "U")),
             InputPlaceholder::Rich(RichInput {
@@ -2225,10 +2460,10 @@ mod tests {
             }),
             InputPlaceholder::Formula(inline_placeholder("", 10, 3, "U", "U")),
         ]);
-        let reply = "当{10:U}变化时，<style id='7'>增大</style>{8:U}并<style id='9'>记录结果</style>。";
+        let reply = r#"当<f id="10">U</f>变化时，<style id='7'>增大</style><f id="8">U</f>并<style id='9'>记录结果</style>。"#;
         let (_, markers) = checked_output(&input, reply, false).unwrap();
         assert_eq!(markers.into_iter().map(|(_, index)| index).collect::<Vec<_>>(), [3, 0, 1, 2]);
-        let reordered = "当{10:U}变化时，<style id='9'>记录结果</style>并<style id='7'>增大</style>{8:U}。";
+        let reordered = r#"当<f id="10">U</f>变化时，<style id='9'>记录结果</style>并<style id='7'>增大</style><f id="8">U</f>。"#;
         assert!(matches!(checked_output(&input, reordered, false),
             Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: 0 })));
     }
@@ -2245,6 +2480,8 @@ mod tests {
     fn reject_invented_styles_and_keep_literal_source_tags() {
         let mut input = prepare_translated_text(&["Result".into()], Vec::new(), Vec::new());
         for reply in [
+            r#"结果为<f id="99">x</f>。"#,
+            "结果为正常</f>。",
             "结果为<style id='999'>正常</style>。",
             "结果为<STYLE id=\"42\">正常</STYLE>。",
             "结果为<b12>正常</b12>。",
@@ -2326,12 +2563,13 @@ mod tests {
 
     #[test]
     fn locate_literal_quantities_at_their_original_byte_offsets() {
-        let prefix = "首次{125:89.63%}，再次{1000001:900 nm}，差值为";
+        let prefix = r#"首次<f id="125">89.63%</f>，再次<f id="1000001">900 nm</f>，差值为"#;
         for quantity in ["89.63％", "89.63 %", "８９.６３\u{202f}％"] {
             let text = format!("{prefix}{quantity}。");
             assert_eq!(measurement_offset(&text, "89.63%"), Some(prefix.len()));
         }
         assert_eq!(measurement_offset(prefix, "89.63%"), None);
+        assert_eq!(measurement_offset(prefix, "900nm"), None);
         assert_eq!(measurement_offset(prefix, "125"), None);
         assert_eq!(measurement_offset("文献[12]和<style id='12'>120</style>", "12"), None);
         assert_eq!(measurement_offset("温度−２ °C", "-2°C"), Some("温度".len()));

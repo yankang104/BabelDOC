@@ -1,8 +1,8 @@
 use babeldoc_ir::StylesAndFormulasIrDocument;
-use super::{author_names, llm_only, paragraph_helpers::{preserve_source_text, preserve_symbol_paragraph}};
+use super::{author_names, llm_only, paragraph_helpers::caption_heading};
 use super::{
     math_context::MathIndex,
-    ordinary::{InputPlaceholder, InputTextPart, ParagraphPart, TranslateInput, character_fragments, compose_input_text, paragraph_parts},
+    ordinary::{InputPlaceholder, InputTextPart, ParagraphPart, TranslateInput, prose_fragments, compose_input_text, paragraph_parts},
     passage::{append_source, submitted_selected_text},
 };
 use crate::translation::{
@@ -23,7 +23,7 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 3. Use minimal noun phrases (≤5 words unless a named entity). No generic academic nouns (e.g., model, case, property) unless part of a standard term.
 4. No mathematical items: variables (X1, a, ε), symbols (=, +, →, ⊥⊥, ∈), subscripts/superscripts, formula fragments, mappings (T: H1→H2), etc. Keep only natural-language concepts.
 5. Extract each term once. Keep order of first appearance.
-6. Ignore protected markers such as {{1:original value}} and <eq/>. Never return them as terms.
+6. Read protected values inside the supplied <f> spans for context only. Each occurrence has its own ID, even when values match. Never extract the tags, their contents or <eq/> as terms.
 
 ### Translation Rules
 1. Use exact reference glossary translations when available.
@@ -218,6 +218,108 @@ fn reject_lone_variable_or_list_marker_as_glossary_input() {
     }
 }
 
+#[test]
+fn term_prompt_keeps_readable_formula_contents_for_context_only() {
+    let source = r#"The detection threshold is <f id="89">x &lt; y</f> near <eq/>."#;
+    let batch = make_batch(0, vec![source.into()], 0, "zh", &[], &mut TrackingPage::default());
+    let (rules, input) = batch.prompt.split_once("Input Text:\n```\n").unwrap();
+    assert!(rules.contains("<f> spans") && !rules.contains("<f id="));
+    assert!(rules.contains("for context only"));
+    assert!(rules.contains("<eq/>"));
+    assert!(!rules.contains("{1:"));
+    assert_eq!(input.split_once("\n```").unwrap().0, source);
+    assert_eq!(batch.prompt.matches("x &lt; y").count(), 1);
+}
+
+#[test]
+fn one_unreadable_protected_value_excludes_the_whole_term_paragraph() {
+    use super::ordinary::inline_placeholder;
+    let parts = |last| vec![
+        ParagraphPart::Protected(inline_placeholder("", 41, 0, "RI₂", "RI₂")),
+        ParagraphPart::Space,
+        ParagraphPart::Protected(inline_placeholder("", 87, 1, last, last)),
+    ];
+    assert!(term_input(parts("")).is_none());
+    assert_eq!(term_input(parts("RI₂")).unwrap().text, r#"<f id="41">RI₂</f> <f id="87">RI₂</f>"#);
+}
+
+#[test]
+fn protected_body_still_separates_term_extraction_passages() {
+    use babeldoc_ir::{
+        BoundingBox, DebugId, Formula, FormulaPool, LayoutId, PageNumber, PageObjectId,
+        PageOcrSignals, ParagraphId, ParagraphLayoutRole, ParagraphOcrState, ParagraphOrigin,
+        RenderOrder, RenderScope, SourceRenderMode, SourceVisibilitySignals, StyleId,
+        StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload, StylesAndFormulasIrPage,
+        StylesAndFormulasParagraph, StylesAndFormulasParagraphContent as Part,
+        StylesAndFormulasStyledSourceText, UnicodeDecodeStatus,
+    };
+    let bounds = BoundingBox { x: 20., y: 10., x2: 280., y2: 30. };
+    let page = |number, lines: &[(&str, bool)]| {
+        let mut formulas = FormulaPool::new();
+        let paragraphs = lines.iter().enumerate().map(|(index, &(text, unreadable))| {
+            let characters = text.chars().map(|ch| StylesAndFormulasCharacter::new(
+                None, None, StyleId(0), bounds, RenderOrder::Original { order: 0, sub: 0 },
+                1., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: ch as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                    visual_bbox: bounds, scope: RenderScope::PageMainStream,
+                    render_mode: SourceRenderMode::Fill, visibility: SourceVisibilitySignals::default(),
+                },
+            )).collect();
+            let mut content = vec![Part::StyledSourceText {
+                value: StylesAndFormulasStyledSourceText::new(false, bounds, StyleId(0), characters),
+            }];
+            if unreadable {
+                content.push(Part::Formula { id: formulas.push(Formula {
+                    expression: None, continues_previous: false, bounding_box: bounds,
+                    characters: vec![], curves: vec![], forms: vec![], x_offset: 0., y_offset: 0.,
+                    x_advance: 0., protection_reasons: vec![],
+                }) });
+            }
+            StylesAndFormulasParagraph::new(
+                vec![], ParagraphId(index as u32), ParagraphOrigin::DocumentText {
+                    debug_id: DebugId(index.to_string()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+                }, Some(bounds), Some(StyleId(0)), content, RenderScope::PageMainStream,
+                Some(text.into()), false, false, None, ParagraphOcrState::VisibleVector, None, None,
+            )
+        }).collect();
+        StylesAndFormulasIrPage::new(
+            PageNumber(number), PageObjectId(number), bounds, PageOcrSignals::default(), vec![], vec![],
+            Default::default(), formulas, vec![], vec![], vec![], paragraphs, vec![], vec![], vec![],
+        )
+    };
+    let left = "To find out the re-";
+    let right = "neglect the small amount of radiation.";
+    let document = StylesAndFormulasIrDocument::new(
+        vec![page(1, &[(left, false)]), page(2, &[("flectance at the interface.", true), (right, false)])],
+        vec![PageObjectId(1), PageObjectId(2)], Default::default(), Default::default(),
+        Default::default(), Default::default(), Default::default(),
+    );
+    let facts = extract_document_facts(&document, &MathIndex::default(), 0, |_| true);
+    assert_eq!(facts[0][0].unicode.as_deref(), Some(left));
+    assert_eq!(facts[1][0].unicode, None);
+    assert!(!facts[1][0].non_prose);
+    assert_eq!(facts[1][1].unicode.as_deref(), Some(right));
+}
+
+#[test]
+fn term_request_keeps_assigned_ids_without_repeating_protected_values_in_hints() {
+    use super::{glossary::GlossaryEntry, ordinary::inline_placeholder};
+    let mut first = inline_placeholder("", 41, 0, "RI₁", "RI₁");
+    first.composition_range.end = 2;
+    first.assign_inline_id(2);
+    let input = term_input(vec![
+        ParagraphPart::Protected(first),
+        ParagraphPart::Space,
+        ParagraphPart::Protected(inline_placeholder("", 87, 2, "RI₁", "RI₁")),
+    ]).unwrap();
+    let glossary = Glossary::new("manual", vec![GlossaryEntry::new("RI₁", "不应出现")]).unwrap();
+    let batch = make_batch(0, vec![input.text], 0, "zh", &[glossary], &mut TrackingPage::default());
+    let (rules, text) = batch.prompt.split_once("Input Text:\n```\n").unwrap();
+    assert!(!rules.contains("RI₁") && !rules.contains("不应出现"));
+    assert_eq!(text.split_once("\n```").unwrap().0, r#"<f id="2">RI₁</f> <f id="87">RI₁</f>"#);
+}
+
 fn make_batch(
     page_index: usize,
     paragraphs: Vec<String>,
@@ -400,6 +502,29 @@ pub fn frequency_json(raw_terms: &[(String, String)]) -> String {
     json_dumps(&PythonJsonValue::Array(values))
 }
 
+fn term_input(parts: Vec<ParagraphPart<'_>>) -> Option<TranslateInput> {
+    let mut fragments = Vec::new();
+    let mut placeholders = Vec::new();
+    for part in parts {
+        match part {
+            ParagraphPart::Space => fragments.push(InputTextPart::Text(" ".into())),
+            ParagraphPart::Prose(_, prose, before_number) => fragments.extend(prose_fragments(prose.characters(), before_number)),
+            ParagraphPart::Protected(marker) => {
+                if !marker.has_readable_value() {
+                    return None;
+                }
+                fragments.push(InputTextPart::Text(marker.token.clone()));
+                placeholders.push(InputPlaceholder::Formula(marker));
+            }
+        }
+    }
+    Some(TranslateInput {
+        text: compose_input_text(&fragments),
+        placeholders,
+        original_tokens: Vec::new(),
+    })
+}
+
 /// Strictly read-only TermExtraction input extraction from `&StylesAndFormulasIrDocument` (`J1`).
 pub fn extract_document_facts(
     doc: &StylesAndFormulasIrDocument,
@@ -417,32 +542,29 @@ pub fn extract_document_facts(
         let unselected_page_after = !selected_page(selection_page_number + 1);
         llm_only::mark_selection_edges(facts, unselected_page_before, unselected_page_after);
         for (index, (row, paragraph)) in facts.iter_mut().zip(page.paragraphs()).enumerate() {
+            if row.non_prose { continue; }
+            let non_prose = llm_only::non_prose_source(paragraph, math.is_display_part(number, index));
+            row.non_prose = non_prose || row.unicode.as_deref().is_some_and(caption_heading);
             if paragraph.source_artwork().is_some() || row.invisible_metadata
-                || llm_only::preserve_source_layout(row.layout_label.as_deref())
-                || row.unicode.as_deref().is_none_or(preserve_source_text)
-                || preserve_symbol_paragraph(paragraph) || math.is_display_part(number, index) {
+                || llm_only::preserve_source_layout(row.layout_label.as_deref()) || non_prose {
                 row.unicode = None;
                 continue;
             }
             row.source_page = Some(number);
             (row.display_above, row.display_below) = math.adjacent_displays(number, index);
-            let (parts, _) = paragraph_parts(paragraph, page.formulas(), number);
-            let mut fragments = Vec::new();
-            let mut placeholders = Vec::new();
-            for part in parts {
-                match part {
-                    ParagraphPart::Space => fragments.push(InputTextPart::Text(" ".into())),
-                    ParagraphPart::Prose(_, prose) => fragments.extend(character_fragments(prose.characters())),
-                    ParagraphPart::Protected(marker) => {
-                        fragments.push(InputTextPart::Text(marker.token.clone()));
-                        placeholders.push(InputPlaceholder::Formula(marker));
-                    }
+            let (mut parts, _) = paragraph_parts(paragraph, page.formulas(), number);
+            for part in &mut parts {
+                if let ParagraphPart::Protected(marker) = part
+                    && let Some(id) = math.inline_id(
+                        number, index, marker.composition_range.start, marker.composition_range.end,
+                    )
+                {
+                    marker.assign_inline_id(id);
                 }
             }
-            let mut input = TranslateInput {
-                text: compose_input_text(&fragments),
-                placeholders,
-                original_tokens: Vec::new(),
+            let Some(mut input) = term_input(parts) else {
+                row.unicode = None;
+                continue;
             };
             if row.display_below.is_some() {
                 input.append_display();
@@ -456,12 +578,9 @@ pub fn extract_document_facts(
     }
     if let Some(first) = pages.first_mut().filter(|_| page_offset == 0 && doc.pages()[0].page_number().0 == 0) {
         let page = &doc.pages()[0];
-        for (facts, p) in first.iter_mut().zip(page.paragraphs()) {
-            (facts.font_size, facts.has_superscript) = llm_only::byline_typography(p.content(), page.styles());
-        }
-        let mut context = first.clone();
+        let mut context = llm_only::page_paragraph_facts(page);
         for (facts, p) in context.iter_mut().zip(page.paragraphs()) {
-            facts.unicode = p.unicode().clone();
+            (facts.font_size, facts.has_superscript) = llm_only::byline_typography(p.content(), page.styles());
         }
         if let Some(byline) = author_names::reading_byline(&context, |_| None) {
             for (index, _) in byline.rows { first[index].unicode = None; }

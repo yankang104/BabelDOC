@@ -3,8 +3,66 @@ use babeldoc_pipeline_stages::translation::{
     paragraph_helpers as legacy,
     reference::{
         join_spaced_reference_links_owned, reference_metadata_ranges, reference_parts,
+        reference_title_range,
     },
 };
+
+#[test]
+fn quoted_reference_titles_exclude_both_quotes_and_the_bibliographic_comma() {
+    for (prefix, title, suffix) in [
+        ("1. R. F. Cregan, B. J. Mangan, J. C. Knight, T. A. Birks, P. S. J. Russell, P. J. Roberts, and D. C. Allan, “", "Single- Mode Photonic Band Gap Guidance of Light in Air", ",” Science 285(5433), 1537–1539 (1999)."),
+        ("6. ( F2 . 0 P1 o4 l) e. t ti, “", "Nested antiresonant nodeless hollow core fiber", ",” Opt. Express 22(20), 23807–23828 (2014)."),
+        ("8. F5 20 2. (4 Y 2– u )5 , 6 a 1n1 4d 6( 2 –J0 . 1 1 C 57 5. ) K (. 2n 0i 1g 6h )t, . “", "Negative curvature hollow-core optical fiber", ",” IEEE J. Sel. Top. Quantum Electron."),
+        ("14. F. Gérôme, K. Cook, A. K. George, W. J. Wadsworth, and J. C. Knight, “", "Delivery of sub-100fs pulses through 8m of hollow-core fiber using soliton compression", ",” Opt. Express 15(12), 7126–7131 (2007)."),
+        ("[5] A. Müller et al., \"", "Measurements of μ, λ and RI₁ at 2.94 μm", "\", Opt. Lett., vol. 4, pp. 2–5, 2024. doi: 10.1234/example."),
+        ("J. Zhang, “  ", "Optical fibers: How low can loss go?", "  ”, Journal 12 (2024)."),
+    ] {
+        let entry = format!("{prefix}{title}{suffix}");
+        assert_eq!(reference_title_range(&entry), Some(prefix.len()..prefix.len() + title.len()), "{entry}");
+    }
+}
+
+#[test]
+fn unquoted_titles_need_an_author_boundary_and_a_publication_field() {
+    for (entry, title) in [
+        ("9. Su C, Liu D, Li Z, Tai Y, Huang Z, Bao W, et al. Ring-in-ring beam shaping based on a 3D nanoprinted microlens on fiber tip. 2024 14th International Symposium on Communication Systems, 2024, p. 351–3. https://doi.org/10.1109/ CSNDSP60683.2024.10636389", "Ring-in-ring beam shaping based on a 3D nanoprinted microlens on fiber tip"),
+        ("[27] Lars Mescheder, Michael Oechsle, Michael Niemeyer, Sebastian Nowozin, and Andreas Geiger. Occupancy networks: Learning 3D reconstruction in function space. CVPR, 2019.", "Occupancy networks: Learning 3D reconstruction in function space"),
+        ("[1] A. Chen, High-repetition-rate lasers, Optics 12 (2022).", "High-repetition-rate lasers"),
+        ("[2] J. P. Brown and L. Campos. Measuring waves in shallow water. Journal, 2020.", "Measuring waves in shallow water"),
+        ("3. Puttnam, P. B. J. et al. Data transmission. Optics 12, 14–21 https://doi.org/10.1234/a8 (2024).", "Data transmission"),
+        ("[4] Kimura, R.: Numerical weather prediction. Journal of Wind Engineering 90(12), 1403–1414 (2002)", "Numerical weather prediction"),
+        ("Smith, J., & Jones, R. (2020). Fiber loss at 1.55 μm. Optics Letters, 45(7), 1–8.", "Fiber loss at 1.55 μm"),
+        ("1. Güemes, A.; Fernández-López, A.; Soller, B. Optical Fiber Distributed Sensing—Physical Principles and Applications. Struct. Health Monit. 2010, 9, 233–245.", "Optical Fiber Distributed Sensing—Physical Principles and Applications"),
+        ("2. Yan Q, Yingjie Z, Jing Z, et al. Research progress of laser beam shaping technology. Laser & Optoelectronics Progress 2024;61.", "Research progress of laser beam shaping technology"),
+        ("[1] Eirikur Agustsson and Radu Timofte. NTIRE 2017 challenge: Dataset and study. CVPR Workshops, 2017.", "NTIRE 2017 challenge: Dataset and study"),
+        ("[1] Kurt Hornik, Maxwell Stinchcombe, Halbert White, Multilayer feedforward networks are universal approximators, Neural Netw. 2 (5) (1989) 359–366.", "Multilayer feedforward networks are universal approximators"),
+        ("[21] Diederik P. Kingma and Jimmy Ba. Adam: A method for stochastic optimization. ICLR, 2015.", "Adam: A method for stochastic optimization"),
+        ("[42] Yaqing Wang, Quanming Yao, James T. Kwok, Lionel M. Ni, Generalizing from a few examples: A survey on few-shot learning, ACM Comput. Surv. 53 (3) (2020) 1–34.", "Generalizing from a few examples: A survey on few-shot learning"),
+    ] {
+        assert_eq!(reference_title_range(entry).map(|range| &entry[range]), Some(title), "{entry}");
+    }
+}
+
+#[test]
+fn uncertain_or_combined_references_send_no_text() {
+    for entry in [
+        "[28] Michael Dawson-Haggerty et al. trimesh, 2019. https://trimsh.org/.",
+        "[2] A. Brown. Paper title. 2024 12:50–80.",
+        "", "References", "[1]", "[1] Smith, A.", "Supplementary materials. Research notes.",
+        "[2] A. Chen, Optics 12 (2022).", "[3] A. Chen, Optics Letters, vol. 4, pp. 1–2, 2021.",
+        "[4] A. Chen, “Unfinished title, Journal, 2020.", "[5] A. Chen, “”, Optics 12 (2022).",
+        "[6] A. Chen, “https://doi.org/10.1234/example,” Optics 12 (2022).",
+        "[7] A. Chen, “One title,” Optics 12 (2022). [8] B. Li, “Another title,” Nature, 2023.",
+        "[9] A. Chen. One title. Optics 12 (2022). [10] B. Li. Another title. Nature, 2023.",
+        "[11] A. Chen, “A paper,” “An ambiguous second field,” 2024.",
+        "1. A. Chen. One title. Optics 2021. 2. B. Li. Another title. Nature 2023.",
+        "[12] A. Chen, Optical methods, Part II, Journal 9 (2024).",
+        "[13] A. Chen, P. van der Meer Jr., Measuring optical power, Science 12 (2024).",
+        "[14] A. Chen. Journal of Optical Science, vol. 2, 2024.",
+    ] {
+        assert_eq!(reference_title_range(entry), None, "{entry}");
+    }
+}
 
 #[test]
 fn inline_identifiers_keep_panel_and_citation_digits_without_freezing_the_label() {

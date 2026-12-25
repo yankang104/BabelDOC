@@ -1,11 +1,17 @@
 use babeldoc_ir::{
     FormulaPool, IneligibleReason, ParagraphOrigin, StylesAndFormulasCharacterPayload,
-    StylesAndFormulasParagraph, StylesAndFormulasParagraphContent, TranslationCharacterPayload,
+    StylesAndFormulasIrPage, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent, TranslationCharacterPayload,
     TranslationParagraph, TranslationParagraphContent, UnicodeDecodeStatus,
 };
 
 use crate::shared::layout_helper::unicode::is_python_strip_whitespace;
 use std::sync::LazyLock;
+
+/// Whole serialized source markers for text-only helpers without a TranslateInput.
+/// Literal angle brackets in the value are XML-escaped by inline_placeholder.
+pub(super) static INLINE_FORMULA: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>"#).unwrap()
+});
 
 /// A paragraph's glyphs can all be copied locally when removing protected
 /// runs leaves no prose. A single Latin or Greek letter beside such a run is
@@ -83,7 +89,7 @@ fn preserve_formula_fragments_without_hiding_prose() {
     }
 }
 
-pub(super) fn period_ends_sentence(before: &str, after: &str) -> bool {
+pub(crate) fn period_ends_sentence(before: &str, after: &str) -> bool {
     if after
         .trim_start_matches('.')
         .starts_with([',', ';', '，', '；'])
@@ -177,14 +183,79 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
     (needs_object || acronym) && start.chars().any(char::is_lowercase)
 }
 
+fn publication_notice(text: &str) -> bool {
+    static ANCHOR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?i)^\s*(?:©\s*\d{4}(?:\D|$)|copyright\s*:?\s*(?:©|\(c\)|\d{4}(?:\D|$))",
+        r"|authorized licensed use limited to:|this (?:work|article) is licensed under\b",
+        r"|\d{4}-\d{3}[\dX].{0,60}©)",
+    )).unwrap());
+    ANCHOR.is_match(text) && !has_abstract(text)
+}
+
+fn has_abstract(text: &str) -> bool {
+    static ABSTRACT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|\s)(?:abstract\b|摘要)\s*(?:[:：.—–-]|\s+\p{L})").unwrap()
+    });
+    ABSTRACT.is_match(text)
+}
+
+/// A link or a layout boundary can split a single notice into several paragraphs.
+/// Follow the physical line without merging or rewriting the source glyphs.
+pub fn publication_notice_fragments(page: &StylesAndFormulasIrPage) -> Vec<bool> {
+    let rows = page.paragraphs();
+    let mut protected = vec![false; rows.len()];
+    let geometry = |p: &StylesAndFormulasParagraph| {
+        let bounds = (*p.bounding_box())?;
+        let style = (*p.style())?;
+        if *p.vertical() || style.0 >= page.styles().len()
+            || *p.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip
+        {
+            return None;
+        }
+        let size = page.styles().get(style).font_size?;
+        let text = p.unicode().as_deref()?.trim();
+        if size <= 0. || bounds.y2 - bounds.y > 1.5 * size || text.is_empty()
+            || text.contains(['\n', '\r']) || has_abstract(text) || caption_heading(text)
+        {
+            return None;
+        }
+        Some((bounds, size))
+    };
+    for (index, anchor) in rows.iter().enumerate() {
+        let Some(text) = anchor.unicode().as_deref() else { continue };
+        if !publication_notice(text) && text.trim() != "©" { continue; }
+        let Some((start, size)) = geometry(anchor) else { continue };
+        let mut next = rows.iter().enumerate().filter_map(|(i, candidate)| {
+            let bounds = (*candidate.bounding_box())?;
+            if bounds.x <= start.x || (bounds.y - start.y).abs() > 0.3 * size
+                || candidate.scope() != anchor.scope() { return None; }
+            Some((i, bounds.x))
+        }).collect::<Vec<_>>();
+        next.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut end = start.x2;
+        let mut line = vec![index];
+        for (i, x) in next {
+            if !(-0.2 * size..=0.8 * size).contains(&(x - end)) { break; }
+            let Some((bounds, other_size)) = geometry(&rows[i]) else { break };
+            if (other_size - size).abs() > 0.15 * size { break; }
+            line.push(i);
+            end = bounds.x2;
+        }
+        if text.trim() == "©" && !line.get(1).is_some_and(|&i| {
+            publication_notice(&format!("© {}", rows[i].unicode().as_deref().unwrap()))
+        }) { continue; }
+        for i in line { protected[i] = true; }
+    }
+    protected
+}
+
 /// Text-only fallback for unlabelled publication furniture and bibliographies.
 /// Keep prose that merely mentions a URL, an institution or a funding agency.
 pub fn preserve_source_text(text: &str) -> bool {
     static METADATA: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
         r"(?i)^(?:(?:doi\s*:?\s*|digital object identifier\s*:?[ ]*)?(?:https?://\S+|www\.\S+|10\.\d{4,9}/\S+)",
         r"|(?:e-?mail\s*:?\s*)?[^\s@]+@[^\s@]+\.[^\s@]+|references|bibliography)$",
-        r"|^(?:©\s*\d{4}|copyright\s*(?:©|\(c\)|\d{4})|authorized licensed use limited to:|this work is licensed under)",
-        r"|\bUTC from IEEE Xplore\. Restrictions apply\.?$|^\d{4}-\d{3}[\dX].{0,60}©",
+        r"|\bUTC from IEEE Xplore\. Restrictions apply\.?$",
         r"|^\[\s*\d+\s*\].{0,360}(?:\bvol\.\s*\d|\bpp\.\s*\d|\bdoi:\s*10\.|\[\s*\d+\s*\]\s*[A-Z]\.)",
         r"|^(?:page\s+)?\d+\s+of\s+\d+$|^peer review$|\bfor peer review$",
         r"|^(?:received\s*:.+\b(?:revised|accepted)\s*:|manuscript received .+\b(?:revised|accepted)\b|academic editor:)",
@@ -204,7 +275,7 @@ pub fn preserve_source_text(text: &str) -> bool {
     let without_format = text.contains(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'])
         .then(|| text.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], ""));
     let text = without_format.as_deref().unwrap_or(text).trim();
-    symbols_only(text) || METADATA.is_match(text) || is_bibliography_block(text)
+    symbols_only(text) || publication_notice(text) || METADATA.is_match(text) || is_bibliography_block(text)
         || (text.contains(',') && AFFILIATION.is_match(text)
             && !text.contains("received the ") && !text.contains("research interests"))
 }
@@ -249,6 +320,139 @@ fn keep_metadata_without_suppressing_explanations_or_biographies() {
         "This work was funded by Yale University, project 1234.", "[21] shows the results.",
         "The reviewers asked to revise the figures.", "A is the input parameter.", "文", "−ΔT measures temperature."] {
         assert!(!preserve_source_text(text), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod publication_notice_tests {
+    use super::*;
+    use crate::translation::{llm_only, math_context::MathIndex, term_extraction};
+    use babeldoc_ir::{
+        BoundingBox, CharacterStyle, DebugId, GraphicStateId, LayoutId, PageNumber, PageObjectId,
+        PageOcrSignals, ParagraphId, ParagraphLayoutRole, ParagraphOcrState, RenderOrder,
+        RenderScope, SourceRenderMode, SourceVisibilitySignals, StylePool, StylesAndFormulasCharacter,
+        StylesAndFormulasIrDocument, StylesAndFormulasIrPage, StylesAndFormulasStyledSourceText,
+    };
+
+    fn document(rows: &[(&str, &str, f64, f64, f64, f64)]) -> StylesAndFormulasIrDocument {
+        let mut styles = StylePool::new();
+        let paragraphs = rows.iter().enumerate().map(|(index, &(label, text, x, x2, y, size))| {
+            let bounds = BoundingBox { x, x2, y, y2: y + size };
+            let style = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: None, font_size: Some(size),
+            });
+            let glyphs = text.chars().map(|ch| StylesAndFormulasCharacter::new(
+                (index >= 2).then_some(1), None, style, bounds, RenderOrder::Original { order: 0, sub: 0 },
+                1., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: ch as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                    visual_bbox: bounds, scope: RenderScope::PageMainStream,
+                    render_mode: SourceRenderMode::Fill, visibility: SourceVisibilitySignals::default(),
+                },
+            )).collect();
+            let layout_role = match label {
+                "plain text" => ParagraphLayoutRole::LlmBody,
+                "title" => ParagraphLayoutRole::Title,
+                _ => ParagraphLayoutRole::OtherText { label: label.into() },
+            };
+            StylesAndFormulasParagraph::new(
+                vec![], ParagraphId(index as u32), ParagraphOrigin::DocumentText {
+                    debug_id: DebugId(index.to_string()), layout_id: LayoutId(index as u32),
+                    layout_role, raw_layout_label: label.into(),
+                }, Some(bounds), Some(style), vec![StylesAndFormulasParagraphContent::StyledSourceText {
+                    value: StylesAndFormulasStyledSourceText::new(false, bounds, style, glyphs),
+                }], RenderScope::PageMainStream, Some(text.into()), false, false, None,
+                ParagraphOcrState::VisibleVector, None, None,
+            )
+        }).collect();
+        let page = StylesAndFormulasIrPage::new(
+            PageNumber(0), PageObjectId(1), BoundingBox { x: 0., y: 0., x2: 612., y2: 792. },
+            PageOcrSignals::default(), vec![], vec![], styles, Default::default(), vec![], vec![], vec![],
+            paragraphs, vec![], vec![], vec![],
+        );
+        StylesAndFormulasIrDocument::new(vec![page], vec![PageObjectId(1)], Default::default(),
+            Default::default(), Default::default(), Default::default(), Default::default())
+    }
+
+    #[test]
+    fn split_copyright_is_absent_from_body_terms_and_context_without_changing_links() {
+        let abstract_text = "Abstract: We investigate hollow-core fibers.";
+        let doc = document(&[
+            ("plain text", abstract_text, 117., 495., 437., 10.02),
+            ("fallback_line", "© 2019 Optical Society", 117.372, 198.758, 415.916, 7.98),
+            ("plain text", "of America under the terms of the OSA Open Access", 201.225, 388.462, 415.916, 7.98),
+            ("fallback_line", "Publishing Agreement", 391.628, 469.104, 415.916, 7.98),
+            ("title", "1. Introduction", 118., 186., 394., 10.02),
+            ("plain text", "Hollow-core fibers have been studied.", 117., 494., 374., 10.02),
+        ]);
+        let original = doc.clone();
+        let mut math = MathIndex::default();
+        math.add_document(&doc, 0);
+        assert_eq!((0..6).filter(|&i| math.is_publication_notice(0, i)).collect::<Vec<_>>(), [1, 2, 3]);
+        let terms = term_extraction::extract_document_facts(&doc, &math, 0, |_| true);
+        let submitted = |page: &[llm_only::ParagraphFacts]| page.iter().enumerate()
+            .filter_map(|(i, row)| row.unicode.as_ref().map(|_| i)).collect::<Vec<_>>();
+        assert_eq!(submitted(&terms[0]), [0, 4, 5]);
+        let facts = llm_only::extract_paragraph_facts(&doc);
+        let mut ids = llm_only::plan_batches(&facts, 1).into_iter()
+            .flat_map(|batch| batch.paragraphs.into_iter().map(|p| p.index)).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 4, 5]);
+        assert_eq!(doc, original);
+    }
+
+    #[test]
+    fn split_copyright_does_not_become_the_previous_pages_body() {
+        let doc = document(&[
+            ("plain text", "We measure the light from", 20., 155., 70., 10.),
+            ("fallback_line", "© 2023 Optical Society", 20., 100., 45., 8.),
+            ("plain text", "of America", 103., 150., 45.2, 8.1),
+        ]);
+        let mut math = MathIndex::default();
+        math.add_document(&doc, 0);
+        assert_eq!(math.previous_page_body(1), Some("We measure the light from"));
+    }
+
+    #[test]
+    fn compact_year_and_out_of_order_notice_fragments_keep_their_source() {
+        let doc = document(&[
+            ("plain text", "Publishing Agreement", 159., 224., 410., 8.),
+            ("fallback_line", "©2019Optical Society", 20., 100., 410., 8.),
+            ("plain text", "of America", 103., 156., 410., 8.),
+        ]);
+        assert_eq!(publication_notice_fragments(&doc.pages()[0]), [true, true, true]);
+        assert!(preserve_source_text("Copyright 2024Elsevier"));
+        assert!(!preserve_source_text("Copyright 123456 is a field identifier."));
+    }
+
+    #[test]
+    fn notice_chain_requires_a_strong_anchor_and_a_continuous_physical_line() {
+        let doc = document(&[
+            ("fallback_line", "©", 20., 26., 410., 8.),
+            ("plain text", "2019 Optical Society", 29., 100., 410., 8.),
+            ("title", "Publishing Agreement", 103., 180., 410., 8.),
+            ("plain text", "Other column", 203., 280., 410., 8.),
+            ("plain text", "Other baseline", 182., 270., 399., 8.),
+            ("plain text", "This work is licensed under", 20., 124., 350., 8.),
+            ("fallback_line", "Creative Commons", 127., 188., 350., 8.),
+            ("plain text", "Different size", 190., 248., 350., 11.),
+            ("plain text", "After a break", 251., 307., 350., 8.),
+            ("plain text", "Society in 2019", 20., 100., 310., 8.),
+            ("plain text", "reached a strong agreement.", 102., 220., 310., 8.),
+            ("plain text", "© 2025 The Authors", 20., 100., 250., 8.),
+            ("plain text", "Abstract: We describe a new method.", 102., 270., 250., 8.),
+        ]);
+        let mut math = MathIndex::default();
+        math.add_document(&doc, 20);
+        let ids = (0..13).filter(|&i| math.is_publication_notice(20, i)).collect::<Vec<_>>();
+        assert_eq!(ids, [0, 1, 2, 5, 6, 11]);
+        assert!(!math.is_publication_notice(0, 2));
+        let facts = llm_only::extract_paragraph_facts(&doc);
+        assert!(!facts[0][2].title && facts[0][2].unicode.is_none());
+        for text in ["© 2019 Optical Society. Abstract: We report new results.",
+            "Abstract: The 2019 copyright agreement was examined.",
+            "The Society published this in 2019.", "Publishing Agreement", "Copyright law in 2019"] {
+            assert!(!preserve_source_text(text), "{text}");
+        }
     }
 }
 

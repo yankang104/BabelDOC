@@ -40,11 +40,22 @@ pub(super) struct PassageBatch {
 
 fn relocate_marker(input: &mut TranslateInput, marker: InputPlaceholder, incoming: bool) {
     if incoming {
-        input.text.push_str(marker.opening());
-        input.placeholders.push(marker);
+        // An inline value may follow its translated clause onto the next
+        // page. It still belongs before that paragraph's final display.
+        if let Some(display) = input.placeholders.last().filter(|m| m.is_display())
+            && let Some(at) = input.text.rfind(display.opening())
+        {
+            input.text.insert_str(at, marker.opening());
+            input.placeholders.insert(input.placeholders.len() - 1, marker);
+        } else {
+            input.text.push_str(marker.opening());
+            input.placeholders.push(marker);
+        }
     } else {
         input.text = input.text.replacen(marker.opening(), "", 1);
-        input.placeholders.retain(|existing| existing.marker_id() != marker.marker_id());
+        // Formula and style ids are allocated independently. Move only the
+        // matching source block, even when a style has the same numeric id.
+        input.placeholders.retain(|existing| existing.opening() != marker.opening());
     }
 }
 
@@ -133,10 +144,12 @@ impl Rejection {
     }
 
     fn at_marker(item: &PassageItem, index: usize, cause: BatchFailure) -> Self {
+        let marker = &item.input.placeholders[index];
         Self {
             cause,
             fragment: item.sources[item.owner(index)].fragment,
-            marker_id: Some(item.input.placeholders[index].marker_id()),
+            // <eq/> has no ID in the translated text.
+            marker_id: (!marker.is_display()).then(|| marker.marker_id()),
         }
     }
 }
@@ -777,7 +790,7 @@ impl PassageBatch {
                         return Rejection::at_marker(
                             item,
                             item.input.placeholders.iter().position(|marker| {
-                                marker.marker_id() == input.placeholders[index].marker_id()
+                                marker.opening() == input.placeholders[index].opening()
                             }).expect("passage marker"),
                             BatchFailure::Reply(issue),
                         );

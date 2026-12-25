@@ -4,6 +4,7 @@ use super::{
         parenthesized_labels, reference_boundary,
     },
     formula_text::{math_rules, read_display_lines},
+    ordinary::{ParagraphPart, paragraph_parts},
 };
 use crate::shared::formula_helper::FUNCTION_SUFFIX;
 use crate::shared::layout_helper::{
@@ -18,20 +19,58 @@ use babeldoc_ir::{
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
 
 type Location = (usize, usize);
 
+/// Absolute source page, paragraph ordinal on that page and half-open composition range.
+pub type InlineFormulaKey = (usize, usize, usize, usize);
+
+pub fn inline_formula_keys(
+    document: &StylesAndFormulasIrDocument,
+    page_offset: usize,
+) -> Vec<InlineFormulaKey> {
+    use StylesAndFormulasParagraphContent::{Formula, StyledSourceText};
+
+    let mut keys = Vec::new();
+    for page in document.pages() {
+        let absolute_page = page_offset + page.page_number().0 as usize;
+        for (ordinal, paragraph) in page.paragraphs().iter().enumerate() {
+            if paragraph.unicode().is_none()
+                || !paragraph.content().iter().any(|part| match part {
+                    Formula { .. } => true,
+                    StyledSourceText { value } => *value.literal_reference(),
+                })
+            {
+                continue;
+            }
+            // Use exactly the grouping used by both request builders, including
+            // continuations spanning multiple source compositions.
+            for part in paragraph_parts(paragraph, page.formulas(), absolute_page).0 {
+                if let ParagraphPart::Protected(marker) = part {
+                    let range = marker.composition_range;
+                    keys.push((absolute_page, ordinal, range.start, range.end));
+                }
+            }
+        }
+    }
+    keys
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MathIndex {
+    inline_ids: HashMap<InlineFormulaKey, i64>,
+    assigned_inline_ids: HashSet<i64>,
+    literal_inline_ids: BTreeSet<i64>,
     section: usize,
     final_body_paragraphs: HashSet<Location>,
-    body_tail: Option<(usize, String)>,
+    body_tail: Option<(Location, String)>,
     pending_introduction: Option<Location>,
     equations: Vec<Equation>,
     display_parts: HashSet<Location>,
+    publication_notices: HashSet<Location>,
     paragraphs: HashMap<Location, ParagraphMath>,
     destinations: HashMap<i64, (Option<i64>, usize)>,
     definitions: HashMap<String, Vec<Definition>>,
@@ -87,16 +126,78 @@ pub fn explains_equation(text: &str) -> bool {
     EXPLANATION.is_match(text)
 }
 
+// An unfinished clause can introduce a nearby display without one of the
+// conventional lead-ins. This alone never predicts a display on another page.
+fn unfinished_clause(text: &str) -> bool {
+    let end = text.trim_end().trim_end_matches(['\'', '"', '’', '”', ')', '）', ']', '}', '»', '」', '』']).trim_end();
+    !end.ends_with(['.', '!', '?', ';', '。', '！', '？', '；', '…'])
+        && end.chars().any(char::is_alphabetic)
+}
+
 impl MathIndex {
+    pub fn inline_id(&self, page: usize, paragraph: usize, start: usize, end: usize) -> Option<i64> {
+        self.inline_ids.get(&(page, paragraph, start, end)).copied()
+    }
+
+    pub fn reserved_inline_ids(&self) -> Vec<i64> {
+        self.literal_inline_ids.iter().copied().collect()
+    }
+
+    fn reserve_literal_inline_ids(&mut self, text: &str) {
+        if !text.contains("<f id=\"") {
+            return;
+        }
+        static OPENING: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"<f id="([1-9][0-9]*)">"#).unwrap());
+        self.literal_inline_ids.extend(
+            OPENING.captures_iter(text).filter_map(|cap| cap[1].parse::<i64>().ok()),
+        );
+    }
+
+    pub(crate) fn register_inline_formulas(
+        &mut self,
+        keys: &[InlineFormulaKey],
+        ids: &[i64],
+    ) -> Result<(), String> {
+        if ids.len() != keys.len() {
+            return Err(format!(
+                "register_inline_formulas returned {} IDs for {} sources",
+                ids.len(), keys.len()
+            ));
+        }
+        // Validate the entire reply before exposing any of it to later stages.
+        let mut sources = HashMap::with_capacity(keys.len());
+        let mut assigned = HashSet::with_capacity(ids.len());
+        for (&key, &id) in keys.iter().zip(ids) {
+            if id <= 0 || self.literal_inline_ids.contains(&id) {
+                return Err(format!("register_inline_formulas returned invalid or reserved ID {id}"));
+            }
+            let previous = self.inline_ids.get(&key).copied();
+            if previous.is_some_and(|old| old != id) || sources.insert(key, id).is_some() {
+                return Err(format!("register_inline_formulas returned conflicting IDs for {key:?}"));
+            }
+            if !assigned.insert(id) || (previous.is_none() && self.assigned_inline_ids.contains(&id)) {
+                return Err(format!("register_inline_formulas returned duplicate ID {id}"));
+            }
+        }
+        self.inline_ids.extend(sources);
+        self.assigned_inline_ids.extend(assigned);
+        Ok(())
+    }
+
     pub fn previous_page_body(&self, next_page: usize) -> Option<&str> {
         self.body_tail
             .as_ref()
-            .filter(|(previous, _)| *previous + 1 == next_page)
+            .filter(|((previous, _), _)| *previous + 1 == next_page)
             .map(|(_, text)| text.as_str())
     }
 
     pub fn is_display_part(&self, page_index: usize, paragraph_index: usize) -> bool {
         self.display_parts.contains(&(page_index, paragraph_index))
+    }
+
+    pub fn is_publication_notice(&self, page_index: usize, paragraph_index: usize) -> bool {
+        self.publication_notices.contains(&(page_index, paragraph_index))
     }
 
     pub fn set_destinations(&mut self, destinations: HashMap<i64, (Option<i64>, usize)>) {
@@ -122,7 +223,17 @@ impl MathIndex {
             let mut last_body = None;
             let mut headings = Vec::new();
             let initial_section = self.section;
+            let notices = super::paragraph_helpers::publication_notice_fragments(page);
             for (index, paragraph) in page.paragraphs().iter().enumerate() {
+                // All split parts are indexed before any is translated. Reserve
+                // literal source tags even on later pages or in plain prose.
+                if let Some(text) = paragraph.unicode().as_deref() {
+                    self.reserve_literal_inline_ids(text);
+                }
+                if notices[index] {
+                    self.publication_notices.insert((page_index, index));
+                    continue;
+                }
                 if paragraph.source_artwork().is_some() {
                     last_body = None;
                     prior_page = None;
@@ -157,6 +268,7 @@ impl MathIndex {
                 }
                 let location = (page_index, index);
                 let mut item = read_paragraph(page, paragraph, text, continuation);
+                let follows_page_end = prior_page.is_some() && last_body.is_some();
                 if last_body.is_some() {
                     prior_page = None;
                 }
@@ -173,11 +285,19 @@ impl MathIndex {
                             meaning,
                         });
                 }
-                let introduces = is_body(paragraph.origin()) && introduces_equation(text);
-                for (applies, above) in [(explains, true), (introduces, false)] {
+                let body = is_body(paragraph.origin());
+                let introduces = body && introduces_equation(text);
+                let check_below = introduces || (body && unfinished_clause(text));
+                for (applies, above) in [(explains, true), (check_below, false)] {
                     if applies
                         && let Some(equation) = adjacent_equation(page, &equations, bounds, above)
                     {
+                        // An empty detector box must not break a real continuation.
+                        if !above && !introduces && equations[equation].lines.is_none()
+                            && region_glyphs(page, equations[equation].bounds).is_empty()
+                        {
+                            continue;
+                        }
                         let group = if above { &mut item.above } else { &mut item.below };
                         group.extend(
                             equation_group(page, &equations, equation, above)
@@ -185,6 +305,16 @@ impl MathIndex {
                                 .map(|index| page_start + index),
                         );
                     }
+                }
+                // The last equation may be on the preceding page. Link its
+                // explanation to the same display, keeping the break at <eq/>.
+                if follows_page_end && explains && item.above.is_empty()
+                    && let Some((previous, _)) = &self.body_tail
+                    && let Some(lead) = self.paragraphs.get(previous)
+                    && !lead.below.is_empty()
+                    && !equations.iter().any(|eq| eq.bounds.y >= bounds.y2 && same_column(eq.bounds, bounds))
+                {
+                    item.above.clone_from(&lead.below);
                 }
                 if introduces
                     || !item.mentions.is_empty()
@@ -205,7 +335,7 @@ impl MathIndex {
                         self.pending_introduction = Some((page_index, index));
                     }
                 }
-                (page_index, text.to_owned())
+                ((page_index, index), text.to_owned())
             });
             for equation in &mut equations {
                 self.display_parts
@@ -780,6 +910,58 @@ fn paragraph_fraction(
     })
 }
 
+// A short relation can be identified as prose by layout detection when its
+// left-hand side is printed in the body font. Require independent evidence
+// from the equation number and the nearby text column before preserving it.
+fn numbered_short_relation(
+    page: &StylesAndFormulasIrPage,
+    bounds: BoundingBox,
+    caption: BoundingBox,
+) -> bool {
+    let em = caption.y2 - caption.y;
+    let gap = caption.x - bounds.x2;
+    em > 0.
+        && bounds.x2 - bounds.x <= 9. * em
+        && bounds.y2 - bounds.y <= 2. * em
+        && gap >= em * 0.5
+        && ((caption.y + caption.y2) - (bounds.y + bounds.y2)).abs() <= em
+        && page.paragraphs().iter().any(|p| {
+            is_body(p.origin()) && p.bounding_box().is_some_and(|column| {
+                column.x <= bounds.x + em * 0.35
+                    && column.x2 >= caption.x2 - em * 0.5
+                    && (column.y - bounds.y2).max(bounds.y - column.y2) <= 6. * em
+            })
+        })
+}
+
+fn short_relation_text(
+    paragraph: &StylesAndFormulasParagraph,
+    page: &StylesAndFormulasIrPage,
+) -> Option<String> {
+    static LHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[\p{L}\p{N}]+\s*$").unwrap());
+    let text = paragraph.unicode().as_deref()?;
+    let (left, right) = text.split_once(['=', '≈', '≃', '≠', '≤', '≥', '≡', '∝'])?;
+    if !LHS.is_match(left) || !right.chars().any(char::is_alphanumeric)
+        || text.split_whitespace().count() > 6
+        || !paragraph.content().iter().any(|p| matches!(p,
+            StylesAndFormulasParagraphContent::Formula { id }
+            if page.formulas().get(*id).expression.as_deref().is_some_and(|s| s.contains(['=', '≈', '≃', '≠', '≤', '≥', '≡', '∝']))))
+        || paragraph.content().iter().filter(|part| matches!(part,
+            StylesAndFormulasParagraphContent::StyledSourceText { value }
+            if value.characters().iter().any(|glyph| glyph.char_unicode_cow().is_some_and(|s| s.chars().any(char::is_alphabetic))))).count() != 1
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in paragraph.content() {
+        match part {
+            StylesAndFormulasParagraphContent::Formula { id } => parts.push(page.formulas().get(*id).expression.clone()?),
+            StylesAndFormulasParagraphContent::StyledSourceText { value } => parts.push(styled_text(value.characters())),
+        }
+    }
+    Some(parts.join(" ").trim().to_string())
+}
+
 fn collect_equations(
     page: &StylesAndFormulasIrPage,
     page_index: usize,
@@ -861,6 +1043,36 @@ fn collect_equations(
             parts: Vec::new(),
             lines,
         });
+    }
+    for (index, paragraph) in page.paragraphs().iter().enumerate() {
+        if !is_body(paragraph.origin()) || paragraph.source_artwork().is_some() { continue; }
+        let Some(bounds) = *paragraph.bounding_box() else { continue; };
+        let mut aligned = captions.iter().filter(|caption| numbered_short_relation(page, bounds, caption.bounds));
+        let Some(caption) = aligned.next() else { continue; };
+        if aligned.next().is_some() || !bodies.iter().all(|body| {
+            ((body.bounds.y + body.bounds.y2) - (caption.bounds.y + caption.bounds.y2)).abs()
+                > caption.bounds.y2 - caption.bounds.y
+                || body.bounds.x >= caption.bounds.x
+                || same_column(body.bounds, bounds)
+        }) { continue; }
+        let Some(expression) = short_relation_text(paragraph, page) else { continue; };
+        let matches_at_number = |other: &StylesAndFormulasParagraph| {
+            is_body(other.origin()) && other.bounding_box().is_some_and(|b| numbered_short_relation(page, b, caption.bounds))
+                && short_relation_text(other, page).is_some()
+        };
+        if page.paragraphs().iter().filter(|p| matches_at_number(p)).take(2).count() != 1 { continue; }
+        if let Some(body) = bodies.iter_mut().find(|body| same_column(body.bounds, bounds)
+            && body.bounds.y < bounds.y2 && body.bounds.y2 > bounds.y)
+        {
+            body.parts.push(index);
+            if body.lines.is_none() { body.lines = Some(vec![expression]); }
+        } else {
+            bodies.push(Equation {
+                page: page_index, section: 0, bounds, label: String::new(),
+                anchors: paragraph.link_destination_ids().clone(), parts: vec![index],
+                lines: Some(vec![expression]),
+            });
+        }
     }
     for paragraph in page.paragraphs() {
         let [StylesAndFormulasParagraphContent::Formula { id }] = paragraph.content().as_slice()
@@ -957,6 +1169,88 @@ fn associate_captions(mut bodies: Vec<Equation>, captions: Vec<Caption>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_registration_rejects_bad_replies_without_committing_a_prefix() {
+        let mut index = MathIndex::default();
+        index.reserve_literal_inline_ids(r#"<f id="7">literal</f> <f id="7"> <f id="13">"#);
+        assert_eq!(index.reserved_inline_ids(), [7, 13]);
+        let keys = [(2, 0, 1, 2), (2, 0, 2, 3)];
+        for ids in [vec![8], vec![8, 9, 10], vec![8, 0], vec![8, -1], vec![8, 8], vec![8, 7]] {
+            assert!(index.register_inline_formulas(&keys, &ids).is_err(), "{ids:?}");
+            assert_eq!(index.inline_id(2, 0, 1, 2), None);
+        }
+        index.register_inline_formulas(&keys, &[8, 9]).unwrap();
+        index.register_inline_formulas(&keys, &[8, 9]).unwrap();
+        assert!(index.register_inline_formulas(&keys, &[10, 9]).is_err());
+        assert!(index.register_inline_formulas(&[(3, 0, 1, 2)], &[8]).is_err());
+        assert_eq!(index.inline_id(2, 0, 1, 2), Some(8));
+        assert_eq!(index.inline_id(2, 0, 2, 3), Some(9));
+        assert_eq!(index.inline_id(3, 0, 1, 2), None);
+    }
+
+    #[test]
+    fn split_parts_share_absolute_inline_sources_and_grouped_composition_ranges() {
+        use crate::runtime::shared_context::SharedContextRoot;
+        use babeldoc_ir::{
+            DebugId, Formula, FormulaPool, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphId, ParagraphOcrState, StyleId, StylesAndFormulasStyledSourceText,
+        };
+
+        let bounds = BoundingBox { x: 0., y: 0., x2: 100., y2: 100. };
+        let mut formulas = FormulaPool::new();
+        let mut formula = |continues_previous| StylesAndFormulasParagraphContent::Formula {
+            id: formulas.push(Formula {
+                expression: Some("x".into()), continues_previous, bounding_box: bounds,
+                characters: vec![], curves: vec![], forms: vec![], x_offset: 0., y_offset: 0.,
+                x_advance: 0., protection_reasons: vec![],
+            }),
+        };
+        let paragraph = |id, text: Option<&str>, content| StylesAndFormulasParagraph::new(
+            vec![], ParagraphId(id), ParagraphOrigin::DocumentText {
+                debug_id: DebugId(id.to_string()), layout_id: LayoutId(0),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+            },
+            None, None, content, RenderScope::PageMainStream, text.map(str::to_owned),
+            false, false, None, ParagraphOcrState::VisibleVector, None, None,
+        );
+        let prose = StylesAndFormulasParagraphContent::StyledSourceText {
+            value: StylesAndFormulasStyledSourceText::new(false, bounds, StyleId(0), vec![]),
+        };
+        let paragraphs = vec![
+            paragraph(31, None, vec![formula(false)]),
+            paragraph(32, Some(r#"Example <f id="2">word</f>"#), vec![prose.clone()]),
+            paragraph(77, Some("Use x and x"), vec![prose, formula(false), formula(true), formula(false)]),
+        ];
+        let page = StylesAndFormulasIrPage::new(
+            PageNumber(3), PageObjectId(1), bounds, PageOcrSignals::default(), vec![], vec![],
+            Default::default(), formulas, vec![], vec![], vec![], paragraphs, vec![], vec![], vec![],
+        );
+        let document = StylesAndFormulasIrDocument::new(
+            vec![page], vec![PageObjectId(1)], Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default(),
+        );
+        let root = SharedContextRoot::default();
+        root.start_math_index(HashMap::new());
+        root.index_part(&document, 20);
+        root.index_part(&document, 30);
+        let first = inline_formula_keys(&document, 20);
+        assert_eq!(first, [(23, 2, 1, 3), (23, 2, 3, 4)]);
+        assert_eq!(root.math_index(&document).reserved_inline_ids(), [2]);
+        root.register_inline_formulas(&first, &[1, 3]).unwrap();
+        let terms = root.math_index(&document);
+        assert_eq!(terms.inline_id(23, 2, 1, 3), Some(1));
+        let second = inline_formula_keys(&document, 30);
+        root.register_inline_formulas(&second, &[4, 5]).unwrap();
+        let body = root.math_index(&document);
+        assert_eq!(body.inline_id(23, 2, 1, 3), Some(1));
+        assert_eq!(body.inline_id(23, 2, 3, 4), Some(3));
+        assert_eq!(body.inline_id(33, 2, 1, 3), Some(4));
+        assert_eq!(body.inline_id(33, 2, 3, 4), Some(5));
+        assert_eq!(body.inline_id(23, 2, 1, 2), None);
+        root.start_math_index(HashMap::new());
+        assert_eq!(root.math_index(&document).inline_id(23, 2, 1, 3), None);
+    }
 
     fn equation(label: &str, line: &str, baseline: f64) -> Equation {
         Equation {
@@ -1137,7 +1431,7 @@ mod tests {
     #[test]
     fn prior_body_must_belong_to_the_immediately_preceding_page() {
         let index = MathIndex {
-            body_tail: Some((13, "Applying Eq.".into())),
+            body_tail: Some(((13, 2), "Applying Eq.".into())),
             ..MathIndex::default()
         };
         assert_eq!(index.previous_page_body(14), Some("Applying Eq."));

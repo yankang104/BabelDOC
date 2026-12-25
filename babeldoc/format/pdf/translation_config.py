@@ -11,6 +11,7 @@ from typing import Literal
 from typing import Protocol
 
 from babeldoc.const import CACHE_FOLDER
+from babeldoc.format.pdf.inline_formula_ids import InlineFormulaIds
 from babeldoc.format.pdf.split_manager import BaseSplitStrategy
 from babeldoc.format.pdf.split_manager import PageCountStrategy
 from babeldoc.glossary import Glossary
@@ -319,6 +320,7 @@ class TranslationConfig:
         initial_user_glossaries = list(glossaries) if glossaries else []
 
         self.input_file = input_file
+        self._inline_formula_ids: InlineFormulaIds | None = None
         self.lang_in = lang_in
         self.lang_out = lang_out
         # just ignore font
@@ -600,6 +602,20 @@ class TranslationConfig:
             是否需要翻译该页
         """
         return self._matches_page_range(page_number, self.page_ranges)
+
+    def bind_inline_formula_source(self, source: str | Path) -> None:
+        """Bind before splitting so shallow copies keep the original PDF version."""
+        self._inline_formula_ids = InlineFormulaIds(Path(source), Path(CACHE_FOLDER))
+
+    def register_inline_formulas(
+        self, keys: list[tuple[int, int, int, int]], reserved: list[int]
+    ) -> list[int]:
+        """Register absolute page, paragraph position and half-open composition range."""
+        if not keys and not reserved:
+            return []
+        if self._inline_formula_ids is None:
+            self.bind_inline_formula_source(self.input_file)
+        return self._inline_formula_ids.register(keys, reserved)
 
     def should_translate_source_page(self, page_number: int) -> bool:
         return self._matches_page_range(page_number, self.source_page_ranges)

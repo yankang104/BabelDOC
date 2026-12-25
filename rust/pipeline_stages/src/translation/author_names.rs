@@ -440,7 +440,7 @@ mod tests {
     fn affiliation_numbers_separate_names_without_becoming_part_of_the_names() {
         use super::super::ordinary::inline_placeholder;
         let row = TranslateInput {
-            text: "Nora Bell{1:1} Iris Cole{2:2} Jean Reed{3:1} Alex Wu{4:3}".into(),
+            text: r#"Nora Bell<f id="1">1</f> Iris Cole<f id="2">2</f> Jean Reed<f id="3">1</f> Alex Wu<f id="4">3</f>"#.into(),
             placeholders: ["1", "2", "1", "3"].into_iter().enumerate().map(|(index, value)| {
                 InputPlaceholder::Formula(inline_placeholder("", index as i64 + 1, index, value, value))
             }).collect(),
@@ -451,7 +451,7 @@ mod tests {
                    ["Nora Bell", "Iris Cole", "Jean Reed", "Alex Wu"]);
         let targets = ["贝尔", "科尔", "里德", "吴"].map(str::to_owned);
         assert_eq!(reconstruct(&row.text, &names, &targets, &HashSet::new()).unwrap().text,
-                   "贝尔{1:1} 科尔{2:2} 里德{3:1} 吴{4:3}");
+                   r#"贝尔<f id="1">1</f> 科尔<f id="2">2</f> 里德<f id="3">1</f> 吴<f id="4">3</f>"#);
     }
 
     #[test]

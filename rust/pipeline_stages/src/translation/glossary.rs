@@ -114,6 +114,20 @@ impl std::fmt::Display for GlossaryError {
 }
 impl std::error::Error for GlossaryError {}
 
+#[test]
+fn bibliography_glossary_ignores_formula_markup_and_protected_values() {
+    let glossary = Glossary::new(
+        "manual",
+        ["id", "f", "1570", "code", "light field", "laser"]
+            .into_iter()
+            .map(|term| GlossaryEntry::new(term, "译词"))
+            .collect(),
+    ).unwrap();
+    let text = r#"laser light <f id="1570">code &amp; λ</f> field"#;
+    assert_eq!(glossary.active_entries_for_text(text), vec![("laser".to_owned(), "译词".to_owned())]);
+    assert_eq!(glossary.active_entries_for_text("id code").len(), 2);
+}
+
 impl Glossary {
     pub fn new(
         name: impl Into<String>,
@@ -212,7 +226,12 @@ impl Glossary {
     }
 
     pub fn active_entries_for_text(&self, text: &str) -> Vec<(String, String)> {
-        let normalized = normalize_source(text);
+        // Combined bibliography entries can still contain complete protected spans.
+        // Keep a boundary so the words on either side cannot form a spurious term.
+        let prose = text.contains("<f id=\"").then(|| {
+            super::paragraph_helpers::INLINE_FORMULA.replace_all(text, "\u{fffc}")
+        });
+        let normalized = normalize_source(prose.as_deref().unwrap_or(text));
         let mut seen = std::collections::HashSet::new();
         self.matches(&normalized)
             .filter_map(|mat| {

@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 mod lists;
+mod page_roles;
+mod section_body;
 pub(crate) use lists::list_marker_range;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.paragraph_finder";
@@ -287,6 +289,61 @@ fn order_horizontal_line(mut cs: Vec<ParagraphFinderCharacter>) -> Vec<Paragraph
     });
     cs
 }
+
+fn identifier_underscore_bands(cs: &[ParagraphFinderCharacter], bounds: &mut [(f64, f64)]) {
+    if !cs.iter().any(|c| c.char_unicode_cow().as_deref() == Some("_")) { return; }
+    let symbol = |c: &ParagraphFinderCharacter| {
+        let s = c.char_unicode_cow()?;
+        let [b] = s.as_bytes() else { return None; };
+        (b.is_ascii_alphanumeric() || *b == b'_').then_some(*b)
+    };
+    // A letter anywhere in the same uninterrupted identifier licenses its
+    // internal separators. Compare against one baseline to avoid gradual drift.
+    let mut start = 0;
+    while start < cs.len() {
+        let first = &cs[start];
+        let base = first.bounding_box();
+        let em = base.y2 - base.y;
+        let mut end = start;
+        let mut has_letter = false;
+        while let Some(ch) = cs.get(end) {
+            let Some(b) = symbol(ch) else { break; };
+            let RenderOrder::Original { order, .. } = *ch.render_order() else { break; };
+            let other = ch.bounding_box();
+            if *ch.vertical() || ch.formula_layout_id().is_some() || char_scope(ch).is_none()
+                || char_scope(ch) != char_scope(first) || ch.style() != first.style()
+                || ch.link_anchor_id() != first.link_anchor_id() || em <= 0.
+                || (other.y - base.y).abs() > 0.05 * em || (other.y2 - base.y2).abs() > 0.05 * em
+            { break; }
+            if end > start {
+                let prev = &cs[end - 1];
+                if !matches!(prev.render_order(), RenderOrder::Original { order: n, .. } if n.checked_add(1) == Some(order))
+                    || (other.x - prev.bounding_box().x2).abs() >= 0.12 * em
+                { break; }
+            }
+            has_letter |= b.is_ascii_alphabetic();
+            end += 1;
+        }
+        if has_letter {
+            let mut left: Option<usize> = None;
+            for right in start..end {
+                if symbol(&cs[right]) == Some(b'_') { continue; }
+                if let Some(i) = left && i + 1 < right {
+                    let (a, b) = (bounds[i], bounds[right]);
+                    let band = (a.0.max(b.0), a.1.min(b.1));
+                    if band.0 < band.1 {
+                        for ink in &mut bounds[i + 1..right] {
+                            if ink.1 < a.0.min(b.0) { *ink = band; }
+                        }
+                    }
+                }
+                left = Some(right);
+            }
+        }
+        start = end.max(start + 1);
+    }
+}
+
 fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool, bibliography: bool) -> Vec<Vec<ParagraphFinderCharacter>> {
     if cs.iter().any(|ch| *ch.vertical()) { return vec![cs]; }
     let mut letters = cs.iter().filter(|ch| ch.char_unicode_cow().is_some_and(|s| !s.is_empty()
@@ -370,8 +427,13 @@ impl WorkingParagraph {
                 return Ok(());
             }
             let computed_unicode = if unicode {
+                // A synthetic bold title can contain two nearly coincident prints of
+                // every glyph. Keep both source prints for passthrough, read one.
+                let overprinted = matches!(self.raw_layout_label.as_str(), "title" | "title_hybrid" | "doc_title")
+                    && !self.lines.is_empty() && self.lines.iter().all(page_roles::overprinted_line);
                 let parts = cs
                     .iter()
+                    .step_by(if overprinted { 2 } else { 1 })
                     .map(|c| UnicodePart::Character(*c))
                     .collect::<Vec<_>>();
                 Some(lh::get_char_unicode_string(&parts)?)
@@ -413,13 +475,16 @@ impl WorkingParagraph {
             return Ok(());
         }
         let cs = std::mem::take(&mut self.direct_chars);
-        let bounds = cs
+        let mut bounds = cs
             .iter()
             .map(|c| {
                 let b = char_visual(c)?;
                 Ok((b.y, b.y2))
             })
             .collect::<Result<Vec<_>, StageError>>()?;
+        // An underscore can be entirely below the ink of its own line. Use
+        // the neighbors' shared band for line detection only, retaining its ink.
+        identifier_underscore_bands(&cs, &mut bounds);
         let min = bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
         let max = bounds.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
         let step = 0.25;
@@ -1134,7 +1199,7 @@ fn rejoin_clipped_text(paras: &mut Vec<WorkingParagraph>, layouts: &[ParagraphFi
             let letter = body_cut && is_body_layout_label(&prev.raw_layout_label)
                 && part.direct_chars.iter().skip(1).all(|c| c.char_unicode_cow().is_some_and(|s| space(&s)));
             let clipped = body_cut && prev.raw_layout_label == "fallback_line" && next.raw_layout_label == "fallback_line"
-                && cut_inside_word(part, next);
+                && (cut_inside_word(part, next) || page_roles::attached_punctuation(part, next));
             let wrapped = part.raw_layout_label == "fallback_line" && is_body_layout_label(&prev.raw_layout_label)
                 && cut_inside_word(part, next) && aligned_wrap(prev, part, 0.5);
             if letter || clipped || wrapped || separates_inline_indices(prev, part, next) {
@@ -1142,8 +1207,12 @@ fn rejoin_clipped_text(paras: &mut Vec<WorkingParagraph>, layouts: &[ParagraphFi
                 let mut tail = paras.remove(i);
                 let head = &mut paras[i - 1];
                 if clipped {
+                    let punctuation = page_roles::attached_punctuation(&middle, &tail);
                     head.layout_id = middle.layout_id;
                     head.raw_layout_label = middle.raw_layout_label;
+                    if punctuation {
+                        tail.direct_chars.truncate(1);
+                    }
                 }
                 head.direct_chars.append(&mut middle.direct_chars);
                 head.direct_chars.append(&mut tail.direct_chars);
@@ -1446,6 +1515,11 @@ fn process_page(
     if inputs.config.page_offset == 0 && lp_page.page_number().0 == 0 {
         paras = extract_masthead_labels(paras, &mut skipped, inputs.debug_ids)?;
     }
+    let ocr = lp_page.ocr_signals();
+    let vector = !ocr.bg_ge50 && !ocr.mask_only_ge50;
+    if vector {
+        paras = page_roles::separate_notes(paras, inputs.debug_ids)?;
+    }
     paras = split_algorithms(paras, inputs.debug_ids)?;
     paras = lists::split_lists(paras, inputs.debug_ids)?;
 
@@ -1572,11 +1646,16 @@ fn process_page(
     }
     // Match metadata and word boundaries on the same spaced, normalized text
     // as translation. Raw glyphs may still contain ligatures such as ﬁ.
+    if vector {
+        section_body::restore(&mut paras, &pf_layouts);
+        page_roles::restore(&mut paras, &pf_layouts)?;
+    }
     mark_cross_column_continuations(&mut paras);
 
     let final_skipped = skipped;
 
     fix_overlap(&mut paras, *lp_page.page_number())?;
+    page_roles::fit_partial_rows(&mut paras);
 
     let mut debug_rects: Vec<ParagraphFinderDebugRectangle> =
         std::mem::take(lp_page.debug_rectangles_mut())
@@ -1802,6 +1881,80 @@ mod masthead_tests {
         assert_eq!(text_chars(&order_horizontal_line(chars)), "Coastal wind");
     }
 
+    fn low_underscore_row(text: &str) -> (WorkingParagraph, babeldoc_ir::StylePool) {
+        let mut styles = babeldoc_ir::StylePool::new();
+        for state in [0, 1] {
+            styles.push(babeldoc_ir::CharacterStyle {
+                graphic_state: GraphicStateId(state), font_key: None, font_size: Some(8.966),
+            });
+        }
+        let mut chars = row(text, "", 687.226).characters().clone();
+        for (i, ch) in chars.iter_mut().enumerate() {
+            let x = 225.321 + i as f64 * 4.483;
+            let b = BoundingBox { x, x2: x + 4.483, y: 687.226, y2: 696.192 };
+            ch.set_bounding_box(b);
+            let low = ch.char_unicode_cow().as_deref() == Some("_");
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = ch.payload_mut() {
+                *visual_bbox = if low { BoundingBox { y: 686.105, y2: 686.554, ..b } }
+                    else { BoundingBox { y: 687.047, y2: 693.431, ..b } };
+            }
+        }
+        (WorkingParagraph {
+            debug_id: "ABCDE".into(), layout_id: LayoutId(7), raw_layout_label: "table_caption".into(),
+            direct_chars: chars, lines: vec![], bounding_box: None, scope: RenderScope::PageMainStream,
+            unicode: None, vertical: false, first_line_indent: false, render_order: None,
+        }, styles)
+    }
+
+    #[test]
+    fn low_identifier_underscore_stays_in_place_without_changing_the_ink() {
+        for text in ["CNN_Model.", "Table 1. The CNN_Model.", "Dense_3", "A_B_C",
+            "Check the file name scan_45_6 first.", "abc1_2", "A_1_2_3", "id__45__6", "1__2A"] {
+            let (mut p, styles) = low_underscore_row(text);
+            let original = p.direct_chars.clone();
+            p.split_lines(&styles).unwrap();
+            add_spaces_to_lines(&mut p.lines).unwrap();
+            assert_eq!(p.lines.len(), 1, "{text}");
+            assert_eq!(text_chars(p.lines[0].characters()), text);
+            assert_eq!(p.lines[0].characters(), &original);
+            assert_eq!(p.lines[0].bounding_box().y, 686.105);
+        }
+    }
+
+    #[test]
+    fn low_underscore_does_not_bridge_scripts_or_unrelated_glyphs() {
+        for case in ["lowered", "raised", "gap", "style", "scope", "order", "vertical", "formula", "digits", "punctuation", "link", "remote_link", "remote_gap", "space"] {
+            let text = match case { "digits" => "1_3", "punctuation" => "A_)",
+                "remote_link" | "remote_gap" => "A1_3", "space" => "A 1_3", _ => "A_3" };
+            let (mut p, styles) = low_underscore_row(text);
+            let next = &mut p.direct_chars[2];
+            match case {
+                "lowered" => next.bounding_box_mut().y -= 1.5,
+                "raised" => next.bounding_box_mut().y += 1.5,
+                "gap" => next.bounding_box_mut().x += 2.,
+                "style" => next.set_style(babeldoc_ir::StyleId(1)),
+                "scope" => if let ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } = next.payload_mut() {
+                    *scope = RenderScope::FormXobject { xobj_id: babeldoc_ir::XobjId(1) };
+                },
+                "vertical" | "order" => {
+                    let order = if case == "order" { 10 } else { 2 };
+                    *next = ParagraphFinderCharacter::new(
+                        None, None, *next.style(), *next.bounding_box(), RenderOrder::Original { order, sub: 0 },
+                        *next.advance(), case == "vertical", None, false, None, next.payload().clone(),
+                    );
+                }
+                "formula" => next.set_formula_layout_id(Some(LayoutId(1))),
+                "link" => next.set_link_anchor_id(Some(7)),
+                "remote_link" => p.direct_chars[0].set_link_anchor_id(Some(7)),
+                "remote_gap" => p.direct_chars[0].bounding_box_mut().x2 -= 2.,
+                _ => (),
+            }
+            p.split_lines(&styles).unwrap();
+            assert_eq!(p.lines.len(), 2, "{case}");
+            assert_eq!(text_chars(p.lines[1].characters()), "_", "{case}");
+        }
+    }
+
     #[test]
     fn decorative_initial_requires_a_sunken_baseline_and_a_close_letter() {
         let head = row_at("D", "", 12., 10., 12.).characters()[0].clone();
@@ -1821,7 +1974,7 @@ mod masthead_tests {
     #[test]
     fn clipped_running_headers_keep_their_edges_without_absorbing_body_lines() {
         let region = |id, label: &str, x, y, x2| ParagraphFinderLayoutRegion::new(
-            LayoutId(id), BoundingBox { x, y, x2, y2: y + 8. }, label.into(),
+            LayoutId(id), BoundingBox { x, y, x2, y2: y + 8. }, label.into(), None,
         );
         let lines = clipped_line_layouts(&[
             region(1, "abandon", 546., 764., 565.),
@@ -1836,7 +1989,7 @@ mod masthead_tests {
     fn split_margin_regions_share_their_role_without_absorbing_content() {
         for (role, baseline, scale) in [("abandon", 756., 1.), ("page_header", 756., 2.), ("footer", 32., 0.5)] {
             let region = |id, label: &str, left, bottom, right, top| ParagraphFinderLayoutRegion::new(
-                LayoutId(id), BoundingBox { x: left * scale, y: bottom * scale, x2: right * scale, y2: top * scale }, label.into(),
+                LayoutId(id), BoundingBox { x: left * scale, y: bottom * scale, x2: right * scale, y2: top * scale }, label.into(), None,
             );
             let crop = BoundingBox { x: 0., y: 0., x2: 600. * scale, y2: 800. * scale };
             let mut regions = vec![
@@ -1862,7 +2015,7 @@ mod masthead_tests {
     #[test]
     fn a_clipped_body_row_keeps_both_ends_but_never_bridges_columns() {
         let region = |id, label: &str, x, y, x2, y2| ParagraphFinderLayoutRegion::new(
-            LayoutId(id), BoundingBox { x, y, x2, y2 }, label.into(),
+            LayoutId(id), BoundingBox { x, y, x2, y2 }, label.into(), None,
         );
         let lines = clipped_line_layouts(&[
             region(1, "plain text", 180., 210., 549., 233.),
@@ -1962,7 +2115,7 @@ mod masthead_tests {
                 fragment(3, "plain text", "Next paragraph.", 11.3, 47.8),
             ];
             let layout = ParagraphFinderLayoutRegion::new(LayoutId(1),
-                BoundingBox { x: 12.7, x2: 20., y: 48.6, y2: 51. }, "plain text".into());
+                BoundingBox { x: 12.7, x2: 20., y: 48.6, y2: 51. }, "plain text".into(), None);
             rejoin_clipped_text(&mut rows, &[layout]);
             assert_eq!(rows.len(), if joins { 2 } else { 5 }, "{phrase} / {ending} / {start}");
             if joins {

@@ -14,9 +14,12 @@ use babeldoc_ir::{
     WriterCharacterPayload, WriterIrDocument, WriterIrPage, WriterParagraphContent, XobjId, XrefId,
     push_absent_graphic_state, push_empty_graphic_state,
 };
-use babeldoc_pipeline_stages::stages::ocr_classification::OcrMode;
+use babeldoc_pipeline_stages::{
+    runtime::shared_context::SharedContextRoot, stages::ocr_classification::OcrMode,
+    translation::math_context::inline_formula_keys,
+};
 use pyo3::{
-    exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{PyAttributeError, PyOSError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
     types::{PyDict, PyList, PyString, PyTuple},
 };
@@ -536,6 +539,9 @@ impl PipelineSession {
             }
         };
         root.set_page_offset(page_offset as usize);
+        if !skip_translation {
+            register_inline_formulas(config, &root, &sf_doc, page_offset as usize)?;
+        }
 
         // The 0.6.4 probe happens after styles and before term extraction. Keep
         // it as a Python callback so caller supplied translator objects retain
@@ -867,6 +873,27 @@ fn typesetting_into_writer(mut doc: TypesettingIrDocument) -> WriterIrDocument {
         })
         .collect();
     doc.into_writer(pages)
+}
+
+fn register_inline_formulas(
+    config: &Bound<'_, PyAny>,
+    root: &SharedContextRoot,
+    document: &StylesAndFormulasIrDocument,
+    page_offset: usize,
+) -> PyResult<()> {
+    let py = config.py();
+    let register = match config.getattr("register_inline_formulas") {
+        Ok(callback) => callback,
+        // Older test adapters don't implement the document-level registry.
+        Err(error) if error.is_instance_of::<PyAttributeError>(py) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let keys = py.detach(|| inline_formula_keys(document, page_offset));
+    let reserved = root.math_index(document).reserved_inline_ids();
+    let ids = register
+        .call1((PyList::new(py, keys.iter().copied())?, reserved))?
+        .extract::<Vec<i64>>()?;
+    root.register_inline_formulas(&keys, &ids).map_err(PyValueError::new_err)
 }
 
 fn probe_llm_support(

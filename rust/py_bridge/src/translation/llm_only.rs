@@ -32,6 +32,7 @@ use babeldoc_pipeline_stages::{
             self as ordinary_stage, OutputError, build_passthrough_outcome, build_skipped_translation_outcome,
         },
         pagination::PaginationError,
+        paragraph_helpers::caption_heading,
     },
 };
 use pyo3::{prelude::*, types::PyTuple};
@@ -44,7 +45,7 @@ use std::{
     time::Duration,
 };
 
-const MEASUREMENT_REPAIR: &str = "The previous translation changed numeric data. Copy each literal number, sign, unit and chemical formula exactly as written, with the same number of occurrences. Keep the original formula even if the glossary translates its name. Keep journal volume numbers inside their original style tags. For protected values, copy only the placeholder and never add its expansion.";
+const MEASUREMENT_REPAIR: &str = "The previous translation changed numeric data. Copy each literal number, sign, unit and chemical formula exactly as written, with the same number of occurrences. Keep the original formula even if the glossary translates its name. Keep journal volume numbers inside their original style tags. Copy each complete protected tag unchanged and never repeat its value outside it.";
 
 enum PassageFlow {
     Separate,
@@ -176,14 +177,47 @@ impl BatchFailure {
 
     fn repair_instruction(&self) -> Option<String> {
         match self {
-            Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy every {id:value} from this item exactly once, even when translating a number into words would sound natural.".into()),
+            Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy each complete protected span from this item exactly once, preserving its ID and contents. Keep every occurrence even when values match.".into()),
+            Self::Reply(OutputError::InvalidDisplayPosition) => Some("Keep each <eq/> between its original clauses. Preserve the text and protected values on each side. A final <eq/> must remain at the end of its item.".into()),
             Self::Reply(OutputError::DuplicateMarker | OutputError::InvalidStyle) => Some("The previous reply repeated or damaged a marker. Use each source ID exactly once. Keep each styled phrase in one complete pair of tags. Leave unstyled text outside those tags.".into()),
-            Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its marker. Use the marker alone for that occurrence.".into()),
+            Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its tags. Use only the complete protected span for that occurrence.".into()),
             Self::Reply(OutputError::DuplicateChineseParticle) => Some("The previous reply repeated the same Chinese grammatical particle. Translate the sentence naturally and use each grammatical particle only where needed.".into()),
             Self::Measurement { fragment, difference, .. } => Some(format!("{MEASUREMENT_REPAIR}\nPhysical fragment {fragment}: {difference}. Restore missing literals, omit extra ones. A dash means none. Do not copy this diagnostic.")),
             Self::MissingGlossaryTerm(entry) => Some(format!("Translate the full clause containing \"{}\". Use the complete term \"{}\" exactly as given. Keep any associated quantity with it.", entry.source, entry.target)),
             _ => None,
         }
+    }
+
+    fn render_repair_prompt(
+        &self,
+        roles: &str,
+        lang: &str,
+        glossary: &str,
+        mut context: String,
+        source: &str,
+    ) -> String {
+        if !matches!(self, Self::Reply(OutputError::Unassigned)) {
+            context.push_str("\nPreserve every marker exactly once, including tags around spaces or punctuation and all bibliography fields. Keep quantities and units intact. Translate written-out counts as words.\n");
+        }
+        if let Some(instruction) = self.repair_instruction() {
+            context.push_str(&instruction);
+            context.push('\n');
+        }
+        // The source already contains each protected value. Do not list missing spans again.
+        ordinary_stage::render_prompt(roles, lang, glossary, &context, source)
+    }
+}
+
+#[test]
+fn formula_repair_sends_each_protected_occurrence_only_in_the_source() {
+    let source = r#"Compare <f id="41">RI₂</f> with <f id="87">RI₂</f>."#;
+    for error in [OutputError::MissingFormula, OutputError::DuplicateMarker, OutputError::DuplicateInlineValue] {
+        let prompt = BatchFailure::Reply(error).render_repair_prompt("", "zh", "", String::new(), source);
+        let (instructions, input) = prompt.rsplit_once("Now translate the following text:\n\n").unwrap();
+        assert_eq!(input, source);
+        assert!(!instructions.contains("RI₂"));
+        assert!(!instructions.contains("{id:"));
+        assert!(instructions.contains("exactly once"));
     }
 }
 
@@ -332,9 +366,12 @@ fn pages_and_jobs(
     let mut regex = RegexService {
         service: translator.clone(),
     };
+    let math = root.math_index(document);
+    let page_offset = root.page_offset();
     let (jobs, page_lengths, _) = ordinary::collect(
         document,
         root,
+        &math,
         translator,
         &mut regex,
         patterns,
@@ -350,6 +387,7 @@ fn pages_and_jobs(
     for job in &jobs {
         let page = &document.pages()[job.page];
         let paragraph = &page.paragraphs()[job.paragraph];
+        let absolute_page = page_offset + page.page_number().0 as usize;
         let (font_size, has_superscript) = if job.page == 0 {
             stage::byline_typography(paragraph.content(), page.styles())
         } else {
@@ -362,6 +400,10 @@ fn pages_and_jobs(
             cid: job.cid,
             pure_numeric: job.pure_numeric,
             placeholder_only: job.placeholder_only || !job.eligible,
+            non_prose: math.is_publication_notice(absolute_page, job.paragraph)
+                || !job.unicode_present && stage::is_body(job.layout_label.as_deref())
+                    && (stage::non_prose_source(paragraph, math.is_display_part(absolute_page, job.paragraph))
+                        || caption_heading(&job.text)),
             invisible_metadata: job.invisible_metadata,
             box_x: paragraph.bounding_box().as_ref().map(|bounds| bounds.x),
             box_y2: job.box_y2,
@@ -498,7 +540,7 @@ pub fn process(
         )
     });
     let translator = translator_service.bind(py).clone();
-    let formula = ordinary::legacy_pattern(&translator, "get_formular_placeholder")?;
+    let formula = ordinary::LLM_FORMULA_PATTERN.to_owned();
     let left = ordinary::legacy_pattern(&translator, "get_rich_text_left_placeholder")?;
     let right = ordinary::legacy_pattern(&translator, "get_rich_text_right_placeholder")?;
     let patterns = ordinary_stage::PlaceholderPatterns {
@@ -569,8 +611,8 @@ pub fn process(
         facts.first().and_then(|page| {
             // Affiliation text is useful byline context even when excluded from requests.
             let mut context = page.clone();
-            for (fact, paragraph) in context.iter_mut().zip(document.pages()[0].paragraphs()) {
-                fact.unicode = paragraph.unicode().clone();
+            for (fact, source) in context.iter_mut().zip(stage::page_paragraph_facts(&document.pages()[0])) {
+                fact.unicode = source.unicode;
             }
             let input = |index: usize| jobs[index].input.as_ref();
             if translate_authors {
@@ -678,7 +720,14 @@ pub fn process(
                 batch.token_count = plan.pending_tokens();
                 PassageFlow::Planned(plan)
             }
-            None => PassageFlow::Separate,
+            None => {
+                // The existing batch planner uses the natural paragraph text.
+                // Charge the dispatcher for the actual marked inputs it sends.
+                batch.token_count = work_jobs.iter().filter(|job| {
+                    job.input.as_ref().is_some_and(|input| input.text.chars().count() >= min_length)
+                }).map(|job| job.token_count).sum();
+                PassageFlow::Separate
+            }
         };
         let has_list_items = json_items.iter().any(|item| is_list_item(item.layout_label.as_deref()));
         let serialized = stage::batch_json(&json_items);
@@ -692,6 +741,13 @@ pub fn process(
         } else {
             (cross_title.as_ref(), cross_recent.as_ref())
         };
+        // A title already in this batch must not be copied into the hints in
+        // unmarked form. The same filtered context is used for local retries.
+        let outside_batch = |hint: &&(String, String)| !work_jobs.iter().any(|job| {
+            job.input.is_some() && (job.debug_id.as_ref() == Some(&hint.0) || job.text == hint.1)
+        });
+        let title_value = title_value.filter(outside_batch);
+        let local_title_value = local_title_value.filter(outside_batch);
         let title = title_value.map(|(id, text)| (id.as_str(), text.as_str()));
         let local_title = local_title_value.map(|(id, text)| (id.as_str(), text.as_str()));
         let prompt = stage::render_batch_prompt(
@@ -1067,7 +1123,7 @@ pub fn process(
                             continue;
                         };
                         let request = MathRequest::new(&input, job.math_context.clone());
-                        let rejected_reply = text.take();
+                        *text = None;
                         if let Some(last) = slot.llm_translate_trackers.last_mut() {
                             last.fallback_to_translate = true;
                         }
@@ -1075,7 +1131,7 @@ pub fn process(
                         slot.input = Some(input.text.clone());
                         slot.original_placeholders = input.original_tokens.clone();
                         slot.placeholders = ordinary::tracking_placeholders(&input);
-                        let mut context = ordinary_stage::context_block(
+                        let context = ordinary_stage::context_block(
                             work.title_context
                                 .as_ref()
                                 .map(|(id, t)| (id.as_str(), t.as_str())),
@@ -1084,31 +1140,13 @@ pub fn process(
                                 .map(|(id, t)| (id.as_str(), t.as_str())),
                             request.context.as_ref(),
                         );
-                        if !matches!(issue, BatchFailure::Reply(OutputError::Unassigned)) {
-                            context.push_str("\nPreserve every marker exactly once, including tags around spaces or punctuation and all bibliography fields. Keep quantities and units intact. Translate written-out counts as words.\n");
-                        }
-                        if let Some(instruction) = issue.repair_instruction() {
-                            context.push_str(&instruction);
-                            context.push('\n');
-                        }
-                        if matches!(issue, BatchFailure::Reply(OutputError::MissingFormula))
-                            && let Some(reply) = rejected_reply
-                        {
-                            for marker in &input.placeholders {
-                                if let ordinary_stage::InputPlaceholder::Formula(formula) = marker
-                                    && !reply.contains(&formula.token)
-                                {
-                                    context.push_str(&format!("The missing marker is {}. Keep it even when another marker has the same value.\n", formula.token));
-                                }
-                            }
-                        }
                         let single = BodyRequest {
                             kind: "llm-single",
-                            text: ordinary_stage::render_prompt(
+                            text: issue.render_repair_prompt(
                                 &roles,
                                 &lang,
                                 &ordinary_stage::glossary_block(job.glossary_text(&input), &glossaries),
-                                &context,
+                                context,
                                 &request.text,
                             ),
                         };

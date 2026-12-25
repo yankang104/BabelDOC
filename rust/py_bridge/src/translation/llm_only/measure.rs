@@ -130,6 +130,7 @@ impl<'doc> PassageMeasure<'doc> {
                 let owner = item.owner(*index);
                 let fragment = item.sources[owner].fragment;
                 ProtectedSpan {
+                    ends_paragraph: item.input.placeholders[*index].is_display(),
                     translated: has_translated_content(
                         &item.input.placeholders[*index],
                         &reply.text[range.clone()],
@@ -167,7 +168,11 @@ impl<'doc> PassageMeasure<'doc> {
             self.glyph(item.sources[owner].fragment, character)
         };
         let original = paginate(&reply.text, &spaces, &spans, measure);
-        if original.is_ok() || spaces.len() != 2 {
+        // The two-fragment recovery below may move inline objects between
+        // pages, but never across an intervening displayed equation.
+        if original.is_ok() || spaces.len() != 2
+            || spans.iter().any(|span| span.owner == 0 && span.ends_paragraph)
+        {
             return original;
         }
         let mut boundaries = (0..=spans.len()).collect::<Vec<_>>();
