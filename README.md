@@ -1,5 +1,7 @@
 # BabelDOC (YK)
 
+> **贡献者请先看[统一修复清单](HANDOFF.md)。** 三个仓库统一使用 `handoff/translation-20261226`。本分支仅用于修复与复测，下文的候选版本尚未发布。
+
 从 PDF 中识别段落、图形和公式。发送前，程序在本地保护识别出的公式、数值单位和引用。批量译文按段落编号配对，先恢复可确定的格式和数值标记，再对缺失或校验失败的段落单独补译一次。通过校验的译文可立即测宽、断行和草排。全文完成后统一字号并生成 PDF。配套的 YK Server 会按编号分开参考文献，并为能明确定位的图表和文献引用补充跳转。
 
 [下载 Zotero PDF2zh (YK)](https://github.com/yankang104/zotero-pdf2zh/releases/latest) · [安装与升级](https://github.com/yankang104/zotero-pdf2zh/blob/main/docs/zh/guide/installation.md) · [引擎发布包](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.16) · [反馈问题](https://github.com/yankang104/zotero-pdf2zh/issues)
