@@ -36,6 +36,7 @@ class StyleTranslator(LocalTranslator):
 
     def translate(self, text, **kwargs):
         self.inputs.append(text)
+        text = text.replace("Apples are red", "苹果是红色的")
         translated = {"strong": "加粗", "slanted": "斜体", "marked": "标色", "linked": "链接"}
         return re.sub(r"<[^>]+>|\b[a-zA-Z]+\b", lambda word: word[0] if word[0].startswith("<")
                       else translated.get(word[0], "文"), text)
@@ -182,13 +183,14 @@ class TranslationStylesTest(TestCase):
         emphasis = " /Accent 10 Tf (strong) Tj /helv 10 Tf ( words ) Tj"
         with pymupdf.open() as pdf:
             page = add_line(pdf, "(Many ) Tj " + emphasis * 20 + " (remain. More ) Tj " + emphasis * 21 + " (remain.) Tj")
-            page.insert_text((25, 90), "Chen, A. Apples are red. 2024", fontsize=10)
+            page.insert_text((25, 90), 'Chen, A. "Apples are red" 2024', fontsize=10)
             inputs, output = self.translate_pdf(pdf, translator=translator, include_reference=True)
         self.assertEqual(self.emphasized(inputs), ["strong"] * 41)
         content = "".join(output[0].get_text().split())
         self.assertEqual(content.count("加粗"), 41)
         self.assertEqual(content.count("Chen"), 1)
         self.assertEqual(content.count("2024"), 1)
+        self.assertIn('Chen,A."苹果是红色的"2024', content)
         self.assertNotIn("Apples", content)
         self.assertNotIn("<ref-", content)
 
@@ -196,7 +198,7 @@ class TranslationStylesTest(TestCase):
         self.translate_large_body_and_reference(translator)
         initial = translator.batches[0]
         self.assertEqual([len(self.emphasized([row["input"]])) for row in initial], [20, 21, 0])
-        self.assertIn("<ref-0/>", initial[-1]["input"])
+        self.assertEqual(initial[-1]["input"], "<ref-part-0><ref-0/>Apples are red<ref-1/></ref-part-0>")
         if resent:
             self.assertEqual(translator.prompts[0], translator.prompts[1])
         repairs = translator.batches[2 if resent else 1:]
@@ -232,7 +234,7 @@ class TranslationStylesTest(TestCase):
         first, retry = translator.batches
         self.assertEqual([len(self.emphasized([text])) for text in first], [20, 21, 0])
         self.assertEqual(retry, first[-1:])
-        self.assertIn("<ref-0/>", retry[0])
+        self.assertEqual(retry[0], "<ref-part-0><ref-0/>Apples are red<ref-1/></ref-part-0>")
 
     def test_form_overrides_its_page_and_only_inherits_current_fonts(self):
         with pymupdf.open() as pdf, pymupdf.open() as form:

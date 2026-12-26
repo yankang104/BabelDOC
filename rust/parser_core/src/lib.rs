@@ -44,7 +44,7 @@ use std::path::Path;
 use tokens::{Lexer, Token};
 #[cfg(feature = "memory-profile")]
 pub fn memory_checkpoint(phase: &str, details: serde_json::Value) {
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         #[repr(C)]
         struct AllocatorInfo {
@@ -826,7 +826,8 @@ fn parse_loaded_with_diagnostics(
             "graphic_states": document.graphic_states().len(),
             "fonts": document.fonts().len(),
             "curve_ctms": document.curve_ctms().len(),
-            "history": document.history().len(),
+            "graphic_ops": document.graphic_ops().len(),
+            "clips": document.clips().len(),
         }),
     );
     Ok(Parsed {
@@ -1048,12 +1049,14 @@ impl Parser {
         #[cfg(feature = "memory-profile")]
         memory_checkpoint(
             "before_attach",
-            serde_json::json!({"pages":pages.len(),"graphic_states":self.graphic_states.len(),"fonts":self.doc_fonts.len()}),
-        );
-        #[cfg(feature = "memory-profile")]
-        memory_checkpoint(
-            "history_before_attach",
-            serde_json::json!({"nodes":self.history.len()}),
+            serde_json::json!({
+                "pages": pages.len(),
+                "graphic_states": self.graphic_states.len(),
+                "fonts": self.doc_fonts.len(),
+                "curve_ctms": self.curve_ctm_pool.len(),
+                "graphic_ops": self.graphic_ops.len(),
+                "clips": self.clips.len(),
+            }),
         );
         let document = ir::ParserIrDocument::new(
             pages,

@@ -393,20 +393,89 @@ fn is_cid_placeholder(value: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|ch| ch.to_digit(10).is_some())
 }
 
+/// Only bind objects already owned by this paragraph. Diagnostic strings,
+/// missing glyphs and unclaimed drawings cannot be replayed from a marker.
+fn can_replay_object(
+    paragraph: &StylesAndFormulasParagraph,
+    formulas: &FormulaPool,
+    marker: &stage::FormulaInput,
+) -> bool {
+    use babeldoc_ir::{FormPayload, ParagraphOcrState, RenderOrder, SourceRenderMode,
+        StylesAndFormulasCharacterPayload as Payload, UnicodeDecodeStatus};
+    let ParagraphOrigin::DocumentText { raw_layout_label, .. } = paragraph.origin() else { return false };
+    if marker.is_list_marker || marker.composition_range.is_empty()
+        || paragraph.source_artwork().is_some() || *paragraph.vertical()
+        || *paragraph.ocr_state() != ParagraphOcrState::VisibleVector
+        || reference_entry_label(Some(raw_layout_label)).is_some()
+        || preserve_symbol_paragraph(paragraph)
+    {
+        return false;
+    }
+    let Some(parts) = paragraph.content().get(marker.composition_range.clone()) else { return false };
+    let scope = paragraph.scope();
+    let mut anchored = false;
+    for part in parts {
+        let StylesAndFormulasParagraphContent::Formula { id } = part else { return false };
+        let Some(formula) = formulas.try_get(*id) else { return false };
+        if formula.curves.iter().any(|c| c.scope() != scope || c.clip().is_some()) { return false; }
+        let mut original = false;
+        for form in &formula.forms {
+            if form.scope() != scope || form.clip().is_some() || form.text_clip().is_some()
+                || !matches!(form.render_order(), RenderOrder::Original { .. })
+                || !match form.payload() {
+                    FormPayload::StencilRef { name } => !name.is_empty(),
+                    FormPayload::InlineImage { data, .. } => !data.is_empty()
+                        && babeldoc_pipeline_stages::shared::layout_helper::is_stencil_image(form.payload()),
+                    _ => false,
+                }
+            { return false; }
+            original = true;
+        }
+        for ch in &formula.characters {
+            match ch.payload() {
+                Payload::SyntheticSpace { .. } => continue,
+                Payload::SourceGlyph { cid, decode: UnicodeDecodeStatus::FallbackCid { cid: fallback },
+                    scope: source, visual_bbox: b, render_mode, visibility }
+                    if *cid == i64::from(*fallback) && source == scope && !*ch.vertical()
+                        && matches!(ch.render_order(), RenderOrder::Original { .. })
+                        && !matches!(render_mode, SourceRenderMode::Invisible | SourceRenderMode::ClipOnly)
+                        && !visibility.clipped && !visibility.ca_zero && !visibility.occluded_by_bg
+                        && b.x2 > b.x && b.y2 > b.y => original = true,
+                _ => return false,
+            }
+        }
+        if !original && !(formula.continues_previous && !formula.curves.is_empty()) { return false; }
+        anchored |= original;
+    }
+    anchored
+}
+
 fn protect_unreadable_input(
     input: &mut Option<stage::TranslateInput>,
     inline_values: bool,
+    can_replay: impl Fn(&stage::FormulaInput) -> bool,
     mut report: impl FnMut(&stage::FormulaInput),
 ) -> Option<PassthroughReason> {
     if !inline_values {
         return None;
     }
+    let row = input.as_mut()?;
     let mut unreadable = false;
-    for item in &input.as_ref()?.placeholders {
+    for item in &mut row.placeholders {
         if let stage::InputPlaceholder::Formula(marker) = item && !marker.has_readable_value() {
+            if can_replay(marker) && let Some(start) = row.text.find(&marker.token) {
+                let end = start + marker.token.len();
+                marker.bind_source_object();
+                row.text.replace_range(start..end, &marker.token);
+                continue;
+            }
             unreadable = true;
             report(marker);
         }
+    }
+    if row.text.contains('\u{fffc}') {
+        let prose = row.unmarked_text(&row.text);
+        unreadable |= prose.contains('\u{fffc}') || prose.contains("(cid:");
     }
     if unreadable {
         // The paragraph is the smallest unit with an independent replay outcome.
@@ -1138,7 +1207,8 @@ pub(crate) fn collect(
                     }
                     input
                 };
-                if let Some(reason) = protect_unreadable_input(&mut input, patterns.inline_values, |marker| {
+                if let Some(reason) = protect_unreadable_input(&mut input, patterns.inline_values,
+                    |marker| can_replay_object(paragraph, page.formulas(), marker), |marker| {
                     log::warn!(target: "babeldoc.translation",
                         "page={} paragraph={} stage=translation reason=unreadable_inline_formula id={} compositions={:?} action=preserve_source",
                         absolute_page + 1, paragraph_index + 1, marker.id, marker.composition_range);
@@ -1146,9 +1216,6 @@ pub(crate) fn collect(
                     preserved = Some(reason);
                 }
                 let displays = math_index.adjacent_displays(absolute_page, paragraph_index);
-                if patterns.inline_values && displays.1.is_some() && let Some(prepared) = &mut input {
-                    prepared.append_display();
-                }
                 let eligible = input.is_some();
                 let math_context = if patterns.inline_values && eligible && !translatable_reference {
                     math_index.for_paragraph(absolute_page, paragraph_index)
@@ -1822,10 +1889,10 @@ mod tests {
 
     #[test]
     fn unreadable_inline_formula_preserves_only_its_own_paragraph() {
-        for value in ["", "  ", "formula image", "x (cid:4096)", "x\u{f03b}0.68", "\u{fffd}"] {
+        for value in ["", "  ", "formula image", "x (cid:4096)", "x\u{f03b}0.68", "\u{fffd}", "\u{fffc}"] {
             let mut rows = [Some(with_formula("RI₁")), Some(with_formula(value)), Some(input("Next paragraph."))];
             let mut reported = Vec::new();
-            let reasons = rows.each_mut().map(|row| protect_unreadable_input(row, true, |marker| {
+            let reasons = rows.each_mut().map(|row| protect_unreadable_input(row, true, |_| false, |marker| {
                 reported.push((marker.id, marker.composition_range.clone()));
             }));
             assert!(matches!(reasons, [None, Some(PassthroughReason::ProtectedSource), None]), "{value:?}");
@@ -1864,7 +1931,7 @@ mod tests {
         marker.token = "[[asset-46]]".into();
         custom.text = "Measure [[asset-46]] now.".into();
         let mut row = Some(custom.clone());
-        assert!(protect_unreadable_input(&mut row, false, |_| panic!()).is_none());
+        assert!(protect_unreadable_input(&mut row, false, |_| false, |_| panic!()).is_none());
         assert_eq!(row, Some(custom));
     }
 

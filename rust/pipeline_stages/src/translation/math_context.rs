@@ -9,7 +9,7 @@ use super::{
 use crate::shared::formula_helper::FUNCTION_SUFFIX;
 use crate::shared::layout_helper::{
     CharacterLike, MAX_MATH_RULE_HEIGHT, UnicodePart, flat_curve_overlaps_box,
-    get_char_unicode_string,
+    get_char_unicode_string, is_stencil_image,
 };
 use babeldoc_ir::{
     BoundingBox, ParagraphLayoutRole, ParagraphOrigin, RenderScope, SourceRenderMode,
@@ -288,13 +288,18 @@ impl MathIndex {
                 let body = is_body(paragraph.origin());
                 let introduces = body && introduces_equation(text);
                 let check_below = introduces || (body && unfinished_clause(text));
-                for (applies, above) in [(explains, true), (check_below, false)] {
+                // A real display can open the page even when the text below it
+                // does not begin with a conventional explanation such as "where".
+                for (applies, above) in [(body || explains, true), (check_below, false)] {
                     if applies
                         && let Some(equation) = adjacent_equation(page, &equations, bounds, above)
                     {
                         // An empty detector box must not break a real continuation.
-                        if !above && !introduces && equations[equation].lines.is_none()
+                        // A display painted as image masks still separates the clauses,
+                        // even though it cannot provide a textual math context.
+                        if equations[equation].lines.is_none()
                             && region_glyphs(page, equations[equation].bounds).is_empty()
+                            && !region_has_stencil(page, equations[equation].bounds)
                         {
                             continue;
                         }
@@ -307,7 +312,7 @@ impl MathIndex {
                     }
                 }
                 // The last equation may be on the preceding page. Link its
-                // explanation to the same display, keeping the break at <eq/>.
+                // explanation locally so the two paragraphs remain independent.
                 if follows_page_end && explains && item.above.is_empty()
                     && let Some((previous, _)) = &self.body_tail
                     && let Some(lead) = self.paragraphs.get(previous)
@@ -779,6 +784,18 @@ struct Caption {
     anchors: Vec<i64>,
 }
 
+fn region_has_stencil(page: &StylesAndFormulasIrPage, bounds: BoundingBox) -> bool {
+    // Only unassigned page drawings can belong to a display. Inline masks
+    // have already moved into the corresponding Formula in the page pool.
+    page.forms().iter().any(|form| {
+        let b = form.bounding_box();
+        is_stencil_image(form.payload()) && form.clip().is_none() && form.text_clip().is_none()
+            && b.x2 > b.x && b.y2 > b.y
+            && (bounds.x..=bounds.x2).contains(&((b.x + b.x2) * 0.5))
+            && (bounds.y..=bounds.y2).contains(&((b.y + b.y2) * 0.5))
+    })
+}
+
 fn region_glyphs(
     page: &StylesAndFormulasIrPage,
     bounds: BoundingBox,
@@ -1169,6 +1186,54 @@ fn associate_captions(mut bodies: Vec<Equation>, captions: Vec<Caption>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stencil_display_separates_prose_without_inventing_equation_text() {
+        use babeldoc_ir::{
+            DebugId, FormPayload, GraphicStateId, LayoutId, PageNumber, PageObjectId,
+            PageOcrSignals, ParagraphId, ParagraphOcrState, PdfMatrix, RenderOrder,
+            StylesAndFormulasFormInstance, StylesAndFormulasLayoutRegion,
+        };
+        let bounds = BoundingBox { x: 10., y: 40., x2: 140., y2: 60. };
+        let body = |id, y, text: &str| StylesAndFormulasParagraph::new(
+            vec![], ParagraphId(id), ParagraphOrigin::DocumentText {
+                debug_id: DebugId(id.to_string()), layout_id: LayoutId(id),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+            }, Some(BoundingBox { y, y2: y + 10., ..bounds }), None, vec![],
+            RenderScope::PageMainStream, Some(text.to_owned()), false, false, None,
+            ParagraphOcrState::VisibleVector, None, None,
+        );
+        let mask = |x, payload| StylesAndFormulasFormInstance::new(
+            BoundingBox { x, y: 44., x2: x + 8., y2: 55. }, GraphicStateId(0), None, None,
+            PdfMatrix { a: 8., b: 0., c: 0., d: 11., e: x, f: 44. }, payload,
+            RenderScope::PageMainStream, RenderOrder::Original { order: 0, sub: 0 },
+        );
+        let stencil = || FormPayload::StencilRef { name: "Im1".into() };
+        for (forms, display) in [
+            (vec![], None),
+            (vec![mask(200., stencil())], None),
+            (vec![mask(35., FormPayload::XobjRef { name: "Photo".into(), target_xobj_id: None })], None),
+            (vec![mask(35., stencil())], Some(0)),
+        ] {
+            let page = StylesAndFormulasIrPage::new(
+                PageNumber(0), PageObjectId(1), BoundingBox { x: 0., y: 0., x2: 300., y2: 100. },
+                PageOcrSignals::default(), vec![], vec![], Default::default(), Default::default(),
+                vec![StylesAndFormulasLayoutRegion::new(LayoutId(0), bounds, "isolate_formula".into())],
+                vec![], vec![], vec![body(1, 66., "The transmission can be calculated by"),
+                    body(2, 25., "With (6) and (7), the phase follows.")], vec![], vec![], forms,
+            );
+            let document = StylesAndFormulasIrDocument::new(
+                vec![page], vec![PageObjectId(1)], Default::default(), Default::default(),
+                Default::default(), Default::default(), Default::default(),
+            );
+            let mut index = MathIndex::default();
+            index.add_document(&document, 0);
+            assert_eq!(index.adjacent_displays(0, 0), (None, display));
+            assert_eq!(index.adjacent_displays(0, 1), (display, None));
+            assert!(index.for_paragraph(0, 0).is_none());
+            assert!(index.for_paragraph(0, 1).is_none());
+        }
+    }
 
     #[test]
     fn inline_registration_rejects_bad_replies_without_committing_a_prefix() {

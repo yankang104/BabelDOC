@@ -2,7 +2,7 @@
 
 从 PDF 中识别段落、图形和公式。发送前，程序在本地保护识别出的公式、数值单位和引用。批量译文按段落编号配对，先恢复可确定的格式和数值标记，再对缺失或校验失败的段落单独补译一次。通过校验的译文可立即测宽、断行和草排。全文完成后统一字号并生成 PDF。配套的 YK Server 会按编号分开参考文献，并为能明确定位的图表和文献引用补充跳转。
 
-[下载 Zotero PDF2zh (YK)](https://github.com/yankang104/zotero-pdf2zh/releases/latest) · [安装与升级](https://github.com/yankang104/zotero-pdf2zh/blob/main/docs/zh/guide/installation.md) · [引擎发布包](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.15) · [反馈问题](https://github.com/yankang104/zotero-pdf2zh/issues)
+[下载 Zotero PDF2zh (YK)](https://github.com/yankang104/zotero-pdf2zh/releases/latest) · [安装与升级](https://github.com/yankang104/zotero-pdf2zh/blob/main/docs/zh/guide/installation.md) · [引擎发布包](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.16) · [反馈问题](https://github.com/yankang104/zotero-pdf2zh/issues)
 
 ![YK 双语排版示例，由本地模拟接口提供译文，左侧为原文，右侧为译文。](docs/images/yk-bilingual.png)
 
@@ -16,16 +16,16 @@ Windows x64 用户只需下载同一份 [YK 正式发布](https://github.com/yan
 2. 完整解压 `server.zip`，双击 `server/Start-Server-Windows.cmd`，等待「翻译环境已就绪」。翻译期间保持窗口开启。
 3. 在 Zotero 中右键原文 PDF，选择双语对照或单语翻译。译文会保存到同一条目下。
 
-YK Server 4.2.19 首次启动会按依赖清单自动下载 Python、下列引擎及依赖、字体和版面模型，以后复用。在线翻译会将待译内容发给所选服务商。
+YK Server 4.2.24 首次启动会按依赖清单自动下载 Python、下列引擎及依赖、字体和版面模型，以后复用。在线翻译会将待译内容发给所选服务商。
 
 | 组件 | 配套版本 | 负责的工作 |
 | --- | --- | --- |
-| [PDFMathTranslate-next](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.15) | `2.10.2+yk.15` | 任务配置、模型接口和翻译请求 |
-| [BabelDOC](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.15) | `0.8.2+yk.15` | PDF 解析、字体、排版和输出 |
+| [PDFMathTranslate-next](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.18) | `2.10.2+yk.18` | 任务配置、模型接口和翻译请求 |
+| [BabelDOC](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.16) | `0.8.2+yk.16` | PDF 解析、字体、排版和输出 |
 
 ## 开发与验证
 
-`0.8.2+yk.15` 将行内公式作为完整占位符随原段落翻译，单独成行的公式留在原页位置，不发送给模型。图片及其他未翻译内容也保留原位置，译文按段落宽度两端对齐。
+`0.8.2+yk.16` 将行内公式作为完整占位符随原段落翻译，单独成行的公式留在原页位置，不发送给模型。图片及其他未翻译内容也保留原位置，译文按段落宽度两端对齐。
 
 `0.8.2+yk.12` 按字体属性识别局部粗体和斜体。跨页或跨栏时，引擎尽量把完整句子交给模型，再按原版面分配译文。遇到标记缺失或错位时，引擎保留已通过检查的独立译文，只补译受影响的内容。
 

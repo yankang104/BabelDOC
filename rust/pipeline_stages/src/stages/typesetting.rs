@@ -2133,17 +2133,26 @@ impl Typesetting {
                 }
             }
         });
-        let fixed = page.layouts().iter().filter(|layout| {
+        let mut fixed = page_images.collect::<Vec<_>>();
+        let image_count = fixed.len();
+        fixed.extend(page.layouts().iter().filter(|layout| {
             matches!(layout.class_name().as_str(), "isolate_formula" | "formula_caption")
         }).map(|layout| *layout.bounding_box())
-            .chain(page_images)
-            .chain(source_ink)
-            .collect::<Vec<_>>();
+            .chain(source_ink));
         let mut ink = Vec::new();
+        let mut retry_below_image = None;
         while scale >= minimum {
             if let Some(width) = title_width {
                 scale = Self::scale_for_title(units.len(), width, b.x2 - b.x, scale, minimum);
             }
+            // A caption can have unused lines below it even when the image's
+            // margin overlaps its first line. Keep this retry local to one
+            // scale, without changing the box for expansion or wrap retries.
+            let image_limit = retry_below_image.take();
+            let frame = BoundingBox { y2: image_limit.unwrap_or(b.y2), ..b };
+            let frame_clip = image_limit.map(|top| BoundingBox {
+                y: b.y, y2: top, ..self.visible_bounds(page)
+            }).or(clip);
             let trial = if !segments.is_empty() {
                 let mut placed = Vec::new();
                 let mut start = 0;
@@ -2158,7 +2167,7 @@ impl Typesetting {
                 let indent = if !plan.byline && plan.alignment.starts_at_left() && first_line_indent {
                     LineIndent::FirstLine
                 } else { LineIndent::None };
-                let mut place = |leading, compact_formulas| self.layout(units, &b, clip, scale, leading, indent, english,
+                let mut place = |leading, compact_formulas| self.layout(units, &frame, frame_clip, scale, leading, indent, english,
                     if apply || plan.alignment == Alignment::Justify { plan.alignment } else { Alignment::Left },
                     !plan.single_line, compact_formulas);
                 let mut trial = place(if self.is_cjk && scale <= 0.8 { skip * 0.7 } else { skip }, graphic_math);
@@ -2204,16 +2213,28 @@ impl Typesetting {
                     for unit in &mut placed { unit.collect_ink(&mut ink)?; }
                     if !ink.is_empty() {
                         let (x, y, x2, y2) = bounds(ink.iter())?;
-                        fit = !fixed.iter()
-                            .filter(|area| area.x2 > x && area.x < x2 && area.y2 > y && area.y < y2)
-                            .any(|area| ink.iter().any(|glyph| {
-                                glyph.x2.min(area.x2) - glyph.x.max(area.x) > 0.25
-                                    && glyph.y2.min(area.y2) - glyph.y.max(area.y) > 0.25
-                            }));
-                    }
-                    if !fit {
-                        // Prefer original replay to crowding a fixed source object.
-                        minimum = minimum.max(0.85 * preferred);
+                        let collides = |area: &BoundingBox| {
+                            area.x2 > x && area.x < x2 && area.y2 > y && area.y < y2
+                                && ink.iter().any(|glyph| {
+                                    glyph.x2.min(area.x2) - glyph.x.max(area.x) > 0.25
+                                        && glyph.y2.min(area.y2) - glyph.y.max(area.y) > 0.25
+                                })
+                        };
+                        // Formula strokes can extend beyond their nominal line box.
+                        fit = image_limit.is_none_or(|top| y >= b.y && y2 <= top)
+                            && !fixed.iter().any(collides);
+                        if !fit {
+                            // Prefer original replay to crowding a fixed source object.
+                            minimum = minimum.max(0.85 * preferred);
+                            if image_limit.is_none() && plan.role == Some(Role::Caption) && !is_non_retryable {
+                                retry_below_image = fixed[..image_count].iter()
+                                    .filter(|area| area.y2 >= b.y2 && area.y < b.y2 && collides(area))
+                                    .map(|area| area.y - 2.)
+                                    .min_by(f64::total_cmp)
+                                    .filter(|top| *top > b.y);
+                                if retry_below_image.is_some() { continue; }
+                            }
+                        }
                     }
                 }
                 if fit {
@@ -3805,6 +3826,62 @@ mod tests {
             }
             assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
             assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
+        }
+    }
+
+    #[test]
+    fn caption_retries_below_an_overlapping_image_only_when_ink_fits() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{FormPayload, LayoutId, PageNumber, PageObjectId, PageOcrSignals, PdfMatrix,
+            TypesettingLayoutRegion};
+
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        let mut letter = TypesettingUnit::from_unicode("中".into(), face, 10., style, RenderScope::PageMainStream, false);
+        let width = letter.width().unwrap();
+        let area = BoundingBox { x: 10., y: 40., x2: 10. + 4.25 * width, y2: 100. };
+        let crop = BoundingBox { x: 0., y2: 140., ..area };
+        let image = BoundingBox { y: 94., y2: 130., ..area };
+        let side = BoundingBox { x: area.x + 2. * width, ..image };
+        let inner = BoundingBox { y2: 99., ..image };
+        let crowded = BoundingBox { y: area.y + 4., ..image };
+        let formula = TypesettingLayoutRegion::new(LayoutId(1), BoundingBox { y2: 89., ..area }, "isolate_formula".into());
+        for (graphic, count, layouts, expected_top) in [
+            (image, 12, vec![], Some(92.)),
+            (side, 1, vec![], Some(100.)),
+            (inner, 1, vec![], None),
+            (crowded, 1, vec![], None),
+            (image, 1, vec![formula], None),
+        ] {
+            let form = TypesettingFormInstance::new(graphic, GraphicStateId(0), None, None,
+                PdfMatrix { a: 1., b: 0., c: 0., d: 1., e: 0., f: 0. },
+                FormPayload::XobjRef { name: "Image".into(), target_xobj_id: None },
+                RenderScope::PageMainStream, RenderOrder::Original { order: 1, sub: 0 }, None);
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
+                vec![], vec![], StylePool::default(), FormulaPool::default(), layouts, vec![], vec![], vec![],
+                vec![], vec![], vec![form]);
+            let plan = ParagraphPlan { role: Some(Role::Caption), ..Default::default() };
+            let mut units = vec![letter.clone(); count];
+            let mut initial = 1.;
+            for apply in [false, true] {
+                let mut expanded = false;
+                let (scale, glyphs, fit) = typesetter.optimal_on_box(&mut page, 0, Some(area), false, false,
+                    &mut units, initial, true, apply, &mut expanded, &mut false, plan).unwrap();
+                assert_eq!(fit, expected_top.is_some(), "image={graphic:?}, apply={apply}");
+                assert_eq!(scale, if fit { 1. } else { 0.85 });
+                assert!(!expanded);
+                assert_eq!(glyphs.len(), if fit && apply { count } else { 0 });
+                if let Some(first) = glyphs.first() {
+                    assert_eq!(Some(first.bounding_box().y2), expected_top);
+                    assert!(glyphs.iter().all(|glyph| glyph.bounding_box().y >= area.y));
+                }
+                initial = scale;
+            }
         }
     }
 

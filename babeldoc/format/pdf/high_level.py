@@ -581,6 +581,7 @@ def do_translate(
         rust_logging_started = True
         start_time = time.time()
         links = PdfLinks.capture(original_pdf_path)
+        translation_config.source_page_count = links.page_count
         if not any(translation_config.should_translate_page(n + 1) for n in range(links.page_count)):
             pm.raise_if_cancelled()
             result = TranslateResult(None, None)

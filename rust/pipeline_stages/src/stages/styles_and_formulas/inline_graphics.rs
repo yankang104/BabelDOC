@@ -4,7 +4,7 @@ use crate::shared::layout_helper::{is_fixed_artwork_layout, is_stencil_image, Ch
 use babeldoc_ir::{
     BoundingBox, CurveKind, ParagraphFinderCharacter, ParagraphFinderCurve,
     ParagraphFinderFormInstance, ParagraphFinderIrPage, ParagraphOcrState, ParagraphOrigin,
-    ParagraphSourceArtwork, RenderOrder, RenderScope,
+    ParagraphSourceArtwork, RenderOrder, RenderScope, UnicodeDecodeStatus,
 };
 use std::collections::BTreeMap;
 
@@ -13,6 +13,47 @@ fn order(value: &RenderOrder) -> Option<i64> {
         RenderOrder::Original { order, .. } => Some(*order),
         RenderOrder::OcrForeground { .. } => None,
     }
+}
+
+// Some captions draw one subscript as a small mask between the original
+// Type 3 glyphs of a single quantity. Only take an uninterrupted sequence
+// from the same line, with both geometric and paint-order evidence.
+fn caption_script_range(
+    glyphs: &[ParagraphFinderCharacter], scope: &RenderScope, mask: BoundingBox, paint: i64,
+) -> Option<std::ops::Range<usize>> {
+    let matches_cid = |ch: &ParagraphFinderCharacter, at| {
+        !*ch.vertical() && order(ch.render_order()) == Some(at) && matches!(ch.payload(),
+            babeldoc_ir::ParagraphFinderCharacterPayload::SourceGlyph {
+                decode: UnicodeDecodeStatus::FallbackCid { .. }, scope: local, ..
+            } if local == scope)
+    };
+    let base = glyphs.iter().position(|ch| matches_cid(ch, paint - 1))?;
+    let b = glyphs[base].bounding_box();
+    let em = b.y2 - b.y;
+    if em <= 0. || mask.y2 <= mask.y || mask.y2 - mask.y > 0.55 * em
+        || !(-0.1 * em..=0.25 * em).contains(&(mask.x - b.x2))
+        || !(b.y - 0.4 * em..=b.y + 0.35 * em).contains(&mask.y)
+    { return None; }
+    let adjacent = |ch: &ParagraphFinderCharacter, at, gap: f64| {
+        matches_cid(ch, at) && (ch.bounding_box().y - b.y).abs() < 0.25 * em
+            && (-0.15 * em..=0.3 * em).contains(&gap)
+    };
+    let mut start = base;
+    while start > 0 && adjacent(&glyphs[start - 1], paint - 2 - (base - start) as i64,
+        glyphs[start].bounding_box().x - glyphs[start - 1].bounding_box().x2) {
+        start -= 1;
+    }
+    let mut end = base + 1;
+    let mut edge = mask.x2;
+    let mut expected = paint + 1;
+    for (i, ch) in glyphs.iter().enumerate().skip(end) {
+        if ch.is_synthetic_space() { continue; }
+        if !adjacent(ch, expected, ch.bounding_box().x - edge) { break; }
+        end = i + 1;
+        expected += 1;
+        edge = ch.bounding_box().x2;
+    }
+    Some(start..end)
 }
 
 fn within(bounds: &BoundingBox, x: f64, y: f64) -> bool {
@@ -172,7 +213,7 @@ pub(super) fn assign(
             .then_some((paint_order, graphic))
     }).collect::<Vec<_>>();
     graphics.sort_by_key(|(order, _)| *order);
-    let mut placements = BTreeMap::<(usize, usize), Vec<(usize, LocalFormula)>>::new();
+    let mut placements = BTreeMap::<(usize, usize), Vec<(std::ops::Range<usize>, LocalFormula)>>::new();
     let mut claimed_forms = vec![false; forms.len()];
     let mut claimed_curves = vec![false; curves.len()];
     for run in graphics.chunk_by(|left, right| left.0 + 1 == right.0 && left.1.parts().1 == right.1.parts().1) {
@@ -198,6 +239,17 @@ pub(super) fn assign(
             }))
             .min_by(|a, b| a.3.total_cmp(&b.3));
         let Some((paragraph, row, index, _)) = best else { continue; };
+        let mut span = index..index;
+        let mut attached = Vec::new();
+        if run.len() == 1 && matches!(paragraphs[paragraph].source.origin(),
+            ParagraphOrigin::DocumentText { raw_layout_label, .. } if raw_layout_label == "figure_caption")
+            && let LocalComposition::Line { characters, .. } = &paragraphs[paragraph].compositions[row]
+            && let Some(range) = caption_script_range(characters, scope, image, *first)
+            && (range.start..=range.end + 1).contains(&index)
+        {
+            attached.extend(characters[range.clone()].iter().filter(|ch| !ch.is_synthetic_space()).cloned());
+            span = range;
+        }
         let mut offset = 0;
         let insertion = placements.entry((paragraph, row)).or_default();
         for (row, boxes) in lines.into_iter().enumerate() {
@@ -216,9 +268,11 @@ pub(super) fn assign(
                     }
                 }
             }
-            insertion.push((index, LocalFormula {
-                bounding_box: union_boxes(boxes)?,
-                characters: Vec::new(),
+            let mut bounds = boxes.to_vec();
+            bounds.extend(attached.iter().map(|ch| *ch.bounding_box()));
+            insertion.push((span.clone(), LocalFormula {
+                bounding_box: union_boxes(&bounds)?,
+                characters: std::mem::take(&mut attached),
                 curves: strokes,
                 forms: images,
                 x_offset: 0.,
@@ -241,14 +295,14 @@ pub(super) fn assign(
                 continue;
             };
             let LocalComposition::Line { characters, .. } = line else { unreachable!() };
-            inserts.sort_by_key(|(index, _)| *index);
+            inserts.sort_by_key(|(span, _)| span.start);
             let mut start = 0;
-            for (end, formula) in inserts {
-                if start < end {
-                    output.push(make_local_comp(characters[start..end].to_vec(), false, None, false, vec![])?);
+            for (span, formula) in inserts {
+                if start < span.start {
+                    output.push(make_local_comp(characters[start..span.start].to_vec(), false, None, false, vec![])?);
                 }
                 output.push(LocalComposition::Formula(formula));
-                start = end;
+                start = start.max(span.end);
             }
             if start < characters.len() {
                 output.push(make_local_comp(characters[start..].to_vec(), false, None, false, vec![])?);

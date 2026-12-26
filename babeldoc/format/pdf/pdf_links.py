@@ -48,6 +48,7 @@ class Link:
     area: pdf.Rect
     action: str | Destination
     has_text: bool = False
+    inferred: bool = False
 
 
 def _named_array(doc, name, is_name):
@@ -163,7 +164,7 @@ def _reference_text(page):
             yield text, label_end, continuation
 
 
-def _source_lines(page, include_spaces=False, *, with_text=False):
+def _source_lines(page, *, with_text=False):
     # get_text returns unrotated, crop-relative coordinates. Removing Rotate on
     # this in-memory source also yields the real crop-aware transformation matrix.
     rotation = page.rotation
@@ -172,8 +173,6 @@ def _source_lines(page, include_spaces=False, *, with_text=False):
             page.set_rotation(0)
         to_pdf = ~page.transformation_matrix
         flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
-        if include_spaces:
-            flags |= pdf.TEXT_INHIBIT_SPACES  # Keep painted spaces, skip inferred ones.
         lines = []
         for block in page.get_text("rawdict", flags=flags)["blocks"]:
             for line in block.get("lines", ()):
@@ -191,8 +190,7 @@ def _source_lines(page, include_spaces=False, *, with_text=False):
                     pdf.Rect(char["bbox"]) * to_pdf
                     for span in line["spans"]
                     for char in span["chars"]
-                    if (include_spaces or char["c"].strip())
-                    and not pdf.Rect(char["bbox"]).is_empty
+                    if char["c"].strip() and not pdf.Rect(char["bbox"]).is_empty
                 ]
                 if chars:
                     lines.append(chars)
@@ -277,13 +275,21 @@ def _hotspots(boxes, centers=()):
                     i = bisect_left(centers, (run.x1 + 0.02,))
                     j = bisect_left(centers, (box.x0 - 0.02,))
                     if not any(
-                        envelope.y0 <= y <= envelope.y1 for _, y in centers[i:j]
+                        envelope.y0 <= c[1] <= envelope.y1 for c in centers[i:j]
                     ):
                         run.include_rect(box)
                         continue
             run = pdf.Rect(box)
             result.append(run)
     return result
+
+
+def _isolated_stop(area, centers):
+    # A translated "Fig." can leave the abbreviation stop after an unrelated
+    # citation. Require positive evidence of a stop and no other visible glyph.
+    left = bisect_left(centers, (area.x0,))
+    right = bisect_left(centers, (area.x1,))
+    return {ch for _, y, ch in centers[left:right] if area.y0 <= y <= area.y1} == {"."}
 
 
 def _auto_cross_references(doc, state, next_id):
@@ -336,7 +342,7 @@ def _auto_cross_references(doc, state, next_id):
             continue
         target_page, glyph = dest
         action = Destination(target_page, (glyph.x0, glyph.y1 + 0.1), 0.0)
-        state.links[number][next_id] = Link(area, action, True)
+        state.links[number][next_id] = Link(area, action, has_text=True, inferred=True)
         next_id += 1
         if action not in state.destinations:
             anchor_id = -len(state.destinations) - 1
@@ -546,14 +552,17 @@ class PdfLinks:
                         boxes = self.rendered.get((number, anchor_id), ())
                         if len(boxes) > 1 and centers is None:
                             to_native = ~matrix
+                            # Reflow can insert unanchored spaces inside a citation.
+                            # Only non-whitespace glyphs should block a short join.
                             centers = sorted(
-                                tuple(((b.tl + b.br) / 2) * to_native)
-                                for line in _source_lines(
-                                    doc[page], include_spaces=True
-                                )
-                                for b in line
+                                (*(((b.tl + b.br) / 2) * to_native), ch)
+                                for text, line in _source_lines(doc[page], with_text=True)
+                                for ch, b in zip(text, line, strict=True)
+                                if ch.strip() and not b.is_empty
                             )
                         areas = _hotspots(boxes, centers or ())
+                        if link.inferred and len(areas) > 1:
+                            areas = [a for a in areas if not _isolated_stop(a, centers)]
                         missing += not areas
                     else:
                         areas = (link.area,)

@@ -142,9 +142,130 @@ class AutomaticCrossReferenceTest(unittest.TestCase):
                     f"quality={result.quality}, inputs={translation_inputs!r}, text={translated[0].get_text()!r}",
                 )
                 self.assertTrue(links[0]["from"].intersects(translated_marker[0]))
+                number = translated[0].search_for("1")[0]
+                self.assertIn((number.tl + number.br) / 2, links[0]["from"])
                 preceding = translated[0].search_for("见")[0]
                 self.assertNotIn((preceding.tl + preceding.br) / 2, links[0]["from"])
                 self.assertFalse(translated[1].get_links())
+
+    def test_zero_endpoint_interval_does_not_link_to_the_first_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "intervals.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((28, 45), "Normalised to the range [0,1] using its minimum.")
+                page.insert_text((28, 65), "Compare [0, 2] with the sources [1,2].")
+                page.insert_text((28, 85), "Original link [0,1].")
+                page.insert_link(
+                    {
+                        "kind": pymupdf.LINK_URI,
+                        "from": page.search_for("[0,1]")[-1],
+                        "uri": "https://example.org/interval",
+                    }
+                )
+                references = doc.new_page()
+                references.insert_text((28, 45), "References")
+                references.insert_text((28, 65), "[1] First source")
+                references.insert_text((28, 85), "[2] Second source")
+                doc.save(source)
+            links = PdfLinks.capture(source)
+            self.assertEqual(len(links.links[0]), 3)
+            publisher, first, second = links.links[0].values()
+            self.assertEqual(publisher.action, "https://example.org/interval")
+            with pymupdf.open(source) as doc:
+                citation = doc[0].search_for("[1,2]")[0]
+                for link in (first, second):
+                    self.assertEqual(link.action.page, 1)
+                    self.assertIn(link.area * doc[0].transformation_matrix, citation)
+                self.assertNotEqual(first.action, second.action)
+
+    def test_wrapped_figure_at_sentence_end_keeps_both_mentions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "wrapped-figure.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((28, 45), "The profiles are presented in", fontsize=10)
+                page.insert_text((28, 57), "Fig. 2. In these calculations, ...", fontsize=10)
+                page = doc.new_page()
+                page.insert_text((40, 90), "Fig. 2. Calculated spectra", fontsize=9)
+                page = doc.new_page()
+                page.insert_text((28, 45), "Results as shown in Fig. 2. As before, ...")
+                doc.save(source)
+            links = PdfLinks.capture(source)
+            self.assertFalse(links.links.get(1))
+            with pymupdf.open(source) as doc:
+                for index in [0, 2]:
+                    (link,) = links.links[index].values()
+                    self.assertEqual(link.action.page, 1)
+                    self.assertAlmostEqual(link.action.point[0], 40, delta=0.01)
+                    actual = link.area * doc[index].transformation_matrix
+                    self.assertLess(abs(actual - doc[index].search_for("Fig. 2")[0]), 0.01)
+
+    def test_reordered_abbreviation_stop_does_not_link_a_later_citation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "figure.pdf"
+            output = Path(directory) / "reflowed.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((28, 45), "See Fig. 1(d) [36,37].")
+                doc.new_page().insert_text((28, 90), "Fig. 1. Designs")
+                doc.save(source)
+            links = PdfLinks.capture(source)
+            (anchor,) = links.links[0]
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((200, 45), "Figure 1(d)", fontsize=10)
+                page.insert_text((28, 60), "[36,37]. Next", fontsize=10)
+                label = page.search_for("Figure 1(d)")[0]
+                # A translated abbreviation can move its stop and trailing space
+                # past another citation with the original figure anchor intact.
+                stop = page.search_for(". ")[0]
+                to_pdf = ~page.transformation_matrix
+                doc.new_page().insert_text((28, 90), "Fig. 1. Designs")
+                doc.save(output)
+            links.record_boxes(
+                0, [[0, anchor, *(box * to_pdf)] for box in (label, stop)]
+            )
+            links.write(output, mode="mono", pages=[0, 1], translated_pages={0})
+            with pymupdf.open(output) as doc:
+                (jump,) = doc[0].get_links()
+                self.assertEqual(jump["page"], 1)
+                self.assertLess(abs(jump["from"] - label), 0.01)
+
+    def test_only_visible_glyphs_split_adjacent_citation_boxes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "citation-gaps.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((28, 45), "See Fig. 1 and Fig.1.", fontsize=10)
+                page.insert_text((28, 95), "Fig. 1. Example", fontsize=10)
+                doc.save(source)
+                # The space and the period have the same width in Helvetica.
+                # Neither gap is part of the writer's reported link boxes.
+                to_pdf = ~page.transformation_matrix
+                first_label = page.search_for("Fig.")[0]
+                second_label = page.search_for("Fig")[1]
+                first_digit, second_digit = page.search_for("1")[:2]
+            links = PdfLinks.capture(source)
+            first, second = links.links[0]
+            links.record_boxes(
+                0,
+                [
+                    [0, first, *(first_label * to_pdf)],
+                    [0, first, *(first_digit * to_pdf)],
+                    [0, second, *(second_label * to_pdf)],
+                    [0, second, *(second_digit * to_pdf)],
+                ],
+            )
+            links.write(source, mode="mono", pages=[0], translated_pages={0})
+            with pymupdf.open(source) as doc:
+                areas = sorted(
+                    (link["from"] for link in doc[0].get_links()), key=lambda r: r.x0
+                )
+                self.assertEqual(len(areas), 3)
+                expected = [first_label | first_digit, second_label, second_digit]
+                for actual, wanted in zip(areas, expected, strict=True):
+                    self.assertLess(abs(actual - wanted), 0.01)
 
     def test_repeated_sources_share_a_target_and_publisher_links_win(self):
         with tempfile.TemporaryDirectory() as directory:

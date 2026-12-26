@@ -329,6 +329,7 @@ class TranslationConfig:
         self.pages = pages
         self.page_ranges = self.parse_pages(pages) if pages else None
         self.source_page_ranges = self.page_ranges
+        self.source_page_count: int | None = None
         self.debug = debug
         self.capture_stages = capture_stages
         self.capture_dir = Path(capture_dir) if capture_dir is not None else None
@@ -618,6 +619,10 @@ class TranslationConfig:
         return self._inline_formula_ids.register(keys, reserved)
 
     def should_translate_source_page(self, page_number: int) -> bool:
+        # Translation and term extraction probe the next page for omitted text.
+        # Nothing can continue past the end of the original, unsplit document.
+        if self.source_page_count is not None and page_number > self.source_page_count:
+            return True
         return self._matches_page_range(page_number, self.source_page_ranges)
 
     @staticmethod

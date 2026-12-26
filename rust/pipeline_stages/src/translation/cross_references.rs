@@ -217,6 +217,9 @@ pub fn resolve_with_layout(
         r"\btables?\.?\s*([0-9]+|(?-i:[IVXLCDM]+))\b|图\s*([0-9]+)|表\s*([0-9]+|(?-i:[IVXLCDM]+)))"
     )).unwrap()
     });
+    static OBJECT_LEAD_IN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\b(?:see|in|from|cf\.)|参见|见|如)\s*$").unwrap()
+    });
     static CONTINUED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^\s*[(:：.（]?\s*(?:cont\.?|continued\.?|续)\s*[)）.]?\s*$").unwrap()
     });
@@ -265,14 +268,23 @@ pub fn resolve_with_layout(
             {
                 continue;
             }
+            // A sentence can wrap just before its final reference. Treating
+            // "presented in / Fig. 2. In ..." as a caption would also invalidate
+            // every other mention of the real caption elsewhere in the paper.
+            let wrapped_mention = m.start() == first
+                && line > 0
+                && continuations.contains(&line)
+                && OBJECT_LEAD_IN.is_match(&lines[line - 1]);
             let caption = m.start() == first
                 && !m.as_str().ends_with(')')
-                && (tail.trim().is_empty()
-                    || label_ends.get(&line) == Some(&text[..m.end()].chars().count())
+                && (label_ends.get(&line) == Some(&text[..m.end()].chars().count())
                     || tail.starts_with(['\u{2002}', '\u{2003}', '\t', ':', '：'])
-                    || tail
-                        .strip_prefix('.')
-                        .is_some_and(|s| s.starts_with(char::is_whitespace)));
+                    || tail.starts_with(".\t")
+                    || (!wrapped_mention
+                        && (tail.trim().is_empty()
+                            || tail
+                                .strip_prefix('.')
+                                .is_some_and(|s| s.starts_with(char::is_whitespace)))));
             if caption {
                 if !CONTINUED.is_match(tail) {
                     targets.record(label, location);
@@ -299,6 +311,14 @@ pub fn resolve_with_layout(
         }
         for group in CITATION.find_iter(text) {
             let numbers: Vec<_> = NUMBER.find_iter(group.as_str()).collect();
+            // A pair such as [0,1] is common interval notation. Matching just
+            // the nonzero endpoint to a bibliography entry creates a false link.
+            if let [left, right] = numbers.as_slice()
+                && group.as_str().contains(',')
+                && (left.as_str() == "0" || right.as_str() == "0")
+            {
+                continue;
+            }
             for n in &numbers {
                 let range = if numbers.len() == 1 {
                     group.range()
@@ -365,6 +385,49 @@ mod tests {
             .map(|l| (l.line, l.source.clone(), l.target_line))
             .collect();
         assert_eq!(ranges, [(1, 0..3, 2), (3, 2..7, 2), (9, 0..1, 10)]);
+    }
+
+    #[test]
+    fn zero_endpoint_intervals_are_not_partial_citations() {
+        let lines = [
+            "Normalised to the range [0,1] using its minimum.",
+            "The domain is [0, 2] and the point is [1, 0].",
+            "See [1,2], [1] and [2–3].",
+            "References",
+            "[1] A. Example",
+            "[2] B. Example",
+            "[3] C. Example",
+        ]
+        .map(String::from);
+        let links = resolve(&lines);
+        let pairs: Vec<_> = links.iter().map(|l| (l.line, l.target_line)).collect();
+        assert_eq!(pairs, [(2, 4), (2, 5), (2, 4), (2, 5), (2, 6)]);
+    }
+
+    #[test]
+    fn wrapped_sentence_end_does_not_compete_with_a_real_caption() {
+        let lines = [
+            "The profiles are presented in ",
+            "Fig. 2. In these calculations, the overlap was estimated.",
+            "Fig. 2. Calculated spectra",
+            "The same diameters are shown in Fig. 2. As before, ...",
+        ]
+        .map(String::from);
+        // Without layout evidence either line could be the caption.
+        assert!(resolve(&lines).is_empty());
+        let links = resolve_with_layout(&lines, &HashMap::new(), &[1].into());
+        let mentions: Vec<_> = links
+            .iter()
+            .map(|link| (link.line, &lines[link.line][link.source.clone()], link.target_line))
+            .collect();
+        assert_eq!(mentions, [(1, "Fig. 2", 2), (3, "Fig. 2", 2)]);
+    }
+
+    #[test]
+    fn adjacent_captions_still_require_a_unique_target() {
+        let lines = ["Fig. 2. North", "Fig. 2. South", "See Fig. 2."]
+            .map(String::from);
+        assert!(resolve_with_layout(&lines, &HashMap::new(), &[1].into()).is_empty());
     }
 
     #[test]

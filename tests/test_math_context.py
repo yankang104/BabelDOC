@@ -107,7 +107,7 @@ def test_linked_duplicate_label_keeps_both_displays_local():
     assert 'Q=kR(7)' in ''.join(output[1].split())
 
 
-def test_clipped_copy_and_unreadable_stencil_formulas_keep_their_pdf_layout(tmp_path, caplog):
+def test_inline_stencils_reflow_as_one_formula_and_display_stays_in_place(tmp_path):
     source = tmp_path / 'stencils.pdf'
     with pymupdf.open() as pdf:
         page = pdf.new_page(width=340, height=180)
@@ -135,33 +135,40 @@ def test_clipped_copy_and_unreadable_stencil_formulas_keep_their_pdf_layout(tmp_
         page.insert_text((280, 90), '(8)', fontsize=10)
         pdf.save(source)
 
-    # These masks have no readable text. A clipped copy or a made-up label
-    # must not stand in for the formula in a translation request.
-    translator = PassageTranslator(lambda row, _: pytest.fail(f'Unexpected request: {row}'))
+    # The two masks and their overbar are one inline object. Only its marker
+    # travels with the prose. The clipped copy and the display stay local.
+    def translate_sentence(row, _):
+        return row['input'].replace('Compare', '比较').replace('with the measured power.', '与实测功率。')
+
+    translator = PassageTranslator(translate_sentence)
     result = translate(TranslationConfig(
         translator, source, 'en', 'zh-CN', EquationLayout(), no_dual=True,
         output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
         auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
     ))
-    assert not translator.requests
-    assert 'unreadable_inline_formula' in caplog.text
-    # Both the protected paragraph and the display are excluded from translation.
-    assert result.quality == {'outcome': 'no_content', 'translated': 0, 'unresolved': 0, 'pages': []}
+    (row,), = translator.requests
+    assert re.fullmatch(r'Compare\s*<f id="[1-9][0-9]*">\ufffc</f>\s*with the measured power\.', row['input'])
+    assert all(value not in str(row) for value in ('HIDDEN_EQUATION', 'formula image', '(8)', '<eq'))
+    assert result.quality == {'outcome': 'complete', 'translated': 1, 'unresolved': 0, 'pages': []}
     with pymupdf.open(source) as original, pymupdf.open(result.mono_pdf_path) as pdf:
         page = pdf[0]
-        text = page.get_text()
-        assert 'HIDDEN_EQUATION' not in text and 'formula image' not in text
-        for phrase in ('Compare', 'with the measured power.', '(8)'):
-            assert tuple(page.search_for(phrase)[0]) == pytest.approx(
-                tuple(original[0].search_for(phrase)[0]), abs=0.1,
-            )
-        inline, second, display = sorted(
-            (pymupdf.Rect(i['bbox']) for i in page.get_image_info()), key=lambda r: (r.y0, r.x0),
+        assert ''.join(page.get_text().split()) == '比较与实测功率。(8)'
+        assert tuple(page.search_for('(8)')[0]) == pytest.approx(tuple(original[0].search_for('(8)')[0]), abs=0.1)
+        images = page.get_image_info(hashes=True)
+        assert [image['digest'] for image in images] == [i['digest'] for i in original[0].get_image_info(hashes=True)]
+        inline, second, display = sorted((pymupdf.Rect(i['bbox']) for i in images), key=lambda r: (r.y0, r.x0))
+        assert tuple(display) == pytest.approx((135, 83, 144, 90), abs=0.01)
+        assert page.search_for('比较')[0].x1 <= inline.x0 < second.x1 <= page.search_for('与实测功率')[0].x0
+        # The translated lead-in is shorter. Both masks and the overbar must
+        # move together, retaining their original proportions at any scale.
+        assert inline.x0 < 70
+        scale = inline.width / 9
+        assert inline.height == pytest.approx(7 * scale, abs=0.01)
+        assert tuple(second) == pytest.approx(
+            (inline.x0 + 12 * scale, inline.y0, inline.x1 + 12 * scale, inline.y1), abs=0.01,
         )
-        assert inline == pymupdf.Rect(70, 33, 79, 40)
-        assert second == pymupdf.Rect(82, 33, 91, 40)
-        assert any(line['rect'].x0 == pytest.approx(inline.x0, abs=0.01) for line in page.get_drawings())
-        assert display == pymupdf.Rect(135, 83, 144, 90)
+        bar, = [line['rect'] for line in page.get_drawings() if line['rect'].height == 0]
+        assert tuple(bar) == pytest.approx((inline.x0, inline.y0 - scale, second.x1, inline.y0 - scale), abs=0.01)
 
 
 @pytest.mark.parametrize('artwork', ['stencil', 'vector'])
@@ -251,6 +258,7 @@ def test_terms_and_body_share_inline_values_but_never_send_display_prose():
     result, text = BodyQualityTest().run_pdf(translator, sheets, layout=EquationLayout(), auto_extract_glossary=True)
     assert result.quality['unresolved'] == 0
     assert translator.terms == translator.body
+    assert all('<eq' not in prompt for prompt in translator.prompts)
     values = re.fullmatch(r'The ratio is <f id="([1-9][0-9]*)">0\.9808</f> according to Equation '
                           r'<f id="([1-9][0-9]*)">\(7\)</f>\.', translator.body)
     assert values and values[1] != values[2]
@@ -258,7 +266,7 @@ def test_terms_and_body_share_inline_values_but_never_send_display_prose():
     assert 'Q=kRforpositivecurrents(7)' in ''.join(text.split())
 
 
-def translate_adjacent_displays(tmp_path, sheets, *, explanation_reply='各式如下。<eq/>其中系数恒定。', **options):
+def translate_adjacent_displays(tmp_path, sheets, **options):
     class DisplayLayout:
         def __init__(self):
             self.sheets = iter(sheets)
@@ -285,14 +293,20 @@ def translate_adjacent_displays(tmp_path, sheets, *, explanation_reply='各式�
                 if label:
                     page.insert_text((280, line), label, fontsize=10)
         pdf.save(source)
-    def translate_display(row, attempt):
-        if '<eq/>' not in row['input']:
-            return '计算结果。'
-        if 'where' in row['input']:
-            return explanation_reply
-        return '校正结果如下。<eq/>'
 
-    translator = PassageTranslator(translate_display)
+    class Recorder(PassageTranslator):
+        def llm_translate(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return super().llm_translate(prompt, **kwargs)
+
+    prompts = []
+    replies = {
+        'where the power is fixed.': '其中功率保持恒定。',
+        'where the coefficients are constant.': '其中系数恒定。',
+        'The expressions are as follows:': '各式如下。',
+        'The experiment ends here.': '计算结果。',
+    }
+    translator = Recorder(lambda row, _: replies.get(row['input'], '可得'))
     result = translate(TranslationConfig(
         translator, source, 'en', 'zh-CN', DisplayLayout(), no_dual=True,
         output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
@@ -301,12 +315,40 @@ def translate_adjacent_displays(tmp_path, sheets, *, explanation_reply='各式�
     assert result.quality['unresolved'] == 0
     rows = [row for request in translator.requests for row in request]
     assert all('math_context' not in row for row in rows)
+    assert all('<eq' not in prompt for prompt in prompts)
+    for request in translator.requests:
+        assert len({row['id'] for row in request}) == len(request)
     for sheet in sheets:
         for _, expression, label in sheet:
             if label:
-                assert expression.replace(' ', '') not in str(rows).replace(' ', '')
-                assert label not in str(rows)
+                assert expression.replace(' ', '') not in ''.join(prompts).replace(' ', '')
+                assert label not in ''.join(prompts)
     return [row['input'] for row in rows]
+
+
+@pytest.mark.parametrize('invented', ['<eq/>', '<eq />'])
+def test_invented_display_marker_is_retried_without_requesting_one(invented):
+    from test_translation_layout import BodyQualityTest, LocalTranslator
+
+    class Recorder(LocalTranslator):
+        def __init__(self):
+            self.prompts = []
+
+        def llm_translate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return super().llm_translate(prompt, **kwargs)
+
+        def translate(self, text, **kwargs):
+            return '校正响应为' + (invented if len(self.prompts) == 1 else '')
+
+    translator = Recorder()
+    result, text = BodyQualityTest().run_pdf(
+        translator, [('The corrected response is given by:', 'Q = kR')], layout=EquationLayout(),
+    )
+    assert result.quality['outcome'] == 'complete'
+    assert len(translator.prompts) == 2
+    assert all('<eq' not in p and 'Q=kR' not in ''.join(p.split()) for p in translator.prompts)
+    assert ''.join(text.split()) == '校正响应为Q=kR'
 
 
 def test_page_final_introduction_reaches_the_first_display_in_the_next_part(tmp_path):
@@ -314,7 +356,7 @@ def test_page_final_introduction_reaches_the_first_display_in_the_next_part(tmp_
     sheets = [[(150, introduction, '')], [(35, 'Q = kR', '(8)'), (68, 'The experiment ends here.', '')]]
     split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
     rows = translate_adjacent_displays(tmp_path, sheets, split_strategy=split)
-    assert introduction + ' <eq/>' in rows
+    assert introduction in rows
     assert 'The experiment ends here.' in rows
 
 
@@ -347,7 +389,7 @@ def test_cross_page_inline_values_can_change_pages_in_a_reordered_clause(display
 
     def reply(row, _):
         first, second = re.findall(r'<f id="\d+">[^<>]+</f>', row['input'])
-        return f'实验中波长变为 {second}，原值为 {first}' + ('，可得 <eq/>' if display else '。')
+        return f'实验中波长变为 {second}，原值为 {first}' + ('，可得' if display else '。')
 
     translator = PassageTranslator(reply)
     tail = ('900 nm in this experiment, giving:', 'W = hP') if display else ('900 nm in this experiment.',)
@@ -357,7 +399,7 @@ def test_cross_page_inline_values_can_change_pages_in_a_reordered_clause(display
     assert result.quality['outcome'] == 'complete', translator.requests
     (row,), = translator.requests
     assert row['layout_label'] == 'cross_page_sentence'
-    assert row['input'].endswith('<eq/>') == display
+    assert '<eq' not in row['input'] and 'W=hP' not in row['input'].replace(' ', '')
     first, second = (''.join(page.split()) for page in text.split('\f'))
     assert first and second
     assert first + second == '实验中波长变为900nm，原值为400nm' + ('，可得W=hP' if display else '。')
@@ -374,11 +416,57 @@ def test_page_end_display_anchors_its_next_page_explanation(tmp_path, introducti
     rows = translate_adjacent_displays(tmp_path, [
         [(112, introduction, ''), (138, 'V = hP,', '(7)')],
         [(34, explanation, ''), (66, 'The experiment ends here.', '')],
-    ], explanation_reply='可得<eq/>其中功率保持恒定。')
-    assert f'{introduction} <eq/> {explanation}' in rows
+    ])
+    assert rows.count(introduction) == rows.count(explanation) == 1
     with pymupdf.open(next(tmp_path.glob('*mono.pdf'))) as pdf:
         assert ''.join(pdf[0].get_text().split()) == '可得V=hP,(7)'
         assert ''.join(pdf[1].get_text().split()) == '其中功率保持恒定。计算结果。'
+
+
+def test_page_opening_equation_separates_prose_without_a_where_keyword(tmp_path):
+    before, after = 'For this model we minimize the loss', 'with a fixed coefficient.'
+    rows = translate_adjacent_displays(tmp_path, [
+        [(145, before, '')], [(30, 'Y = aX', '(2)'), (62, after, '')],
+    ])
+    assert rows == [before, after]
+
+
+def test_selected_page_with_styled_heading_and_final_display_is_self_contained(tmp_path):
+    from test_translation_layout import LocalTranslator
+
+    class Recorder(LocalTranslator):
+        def llm_translate(self, prompt, **kwargs):
+            assert '<eq' not in prompt
+            if 'Input Text:' in prompt:
+                self.terms = prompt.split('Input Text:')[1].split('```')[1].strip()
+                return '[]'
+            return super().llm_translate(prompt, **kwargs)
+
+        def translate(self, text, **kwargs):
+            self.body = text
+            return text.replace('Sensor response.', '传感器响应。').replace('The output is given by', '输出为')
+
+    source = tmp_path / 'selection.pdf'
+    with pymupdf.open() as pdf:
+        pdf.new_page(width=340, height=180).insert_text((25, 40), 'Earlier material.')
+        page = pdf.new_page(width=340, height=180)
+        end = 25 + pymupdf.get_text_length('Sensor response. ', fontname='hebo', fontsize=10)
+        page.insert_text((25, 40), 'Sensor response. ', fontname='hebo', fontsize=10)
+        page.insert_text((end, 40), 'The output is given by', fontsize=10)
+        page.insert_text((95, 90), 'V = hP', fontsize=10)
+        pdf.new_page(width=340, height=180).insert_text((25, 40), 'Later material.')
+        pdf.save(source)
+    translator = Recorder()
+    result = translate(TranslationConfig(
+        translator, source, 'en', 'zh-CN', EquationLayout(), no_dual=True, pages='2',
+        output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+        auto_extract_glossary=True, use_rich_pbar=False, skip_scanned_detection=True,
+        only_include_translated_page=True,
+    ))
+    for phrase in ('Sensor response.', 'The output is given by'):
+        assert phrase in translator.terms and phrase in translator.body
+    with pymupdf.open(result.mono_pdf_path) as pdf:
+        assert ''.join(pdf[0].get_text().split()) == '传感器响应。输出为V=hP'
 
 
 def test_finished_sentence_above_display_does_not_gain_a_marker(tmp_path):
@@ -389,25 +477,21 @@ def test_finished_sentence_above_display_does_not_gain_a_marker(tmp_path):
     assert rows == [complete, 'The experiment ends here.']
 
 
-def test_short_introduction_and_centered_display_share_a_sentence(tmp_path):
+def test_short_introduction_stays_separate_from_the_explanation(tmp_path):
     rows = translate_adjacent_displays(tmp_path, [[
         (26, 'The response depends on two coefficients.', ''),
         (50, 'Then,', ''), (74, 'V = hP', '(4)'), (98, 'where the coefficients are constant.', ''),
     ]])
-    assert 'Then, <eq/> where the coefficients are constant.' in rows
+    assert 'Then,' in rows and 'where the coefficients are constant.' in rows
 
 
-@pytest.mark.parametrize('reply', [
-    '可得<eq/>其中功率保持恒定。',
-    '可得 <eq/> 其中功率保持恒定。',
-], ids=['compact', 'spaced'])
-def test_single_display_keeps_joined_explanation_below_equation(tmp_path, reply):
+def test_single_display_keeps_independent_explanation_below_equation(tmp_path):
     introduction = 'Using the measured response and the initial conditions, we obtain:'
     explanation = 'where the power is fixed.'
     rows = translate_adjacent_displays(tmp_path, [[
         (40, introduction, ''), (71, 'V = hP,', '(7)'), (102, explanation, ''),
-    ]], explanation_reply=reply)
-    assert rows == [f'{introduction} <eq/> {explanation}']
+    ]])
+    assert rows == [introduction, explanation]
 
     with pymupdf.open(next(tmp_path.glob('*mono.pdf'))) as pdf:
         page = pdf[0]
@@ -420,7 +504,7 @@ def test_single_display_keeps_joined_explanation_below_equation(tmp_path, reply)
         assert '<eq/>' not in page.get_text()
 
 
-def test_consecutive_displays_share_the_introduction_and_explanation_only(tmp_path):
+def test_consecutive_displays_keep_the_introduction_and_explanation_separate(tmp_path):
     introduction = 'The expressions are as follows:'
     explanation = 'where the coefficients are constant.'
     rows = translate_adjacent_displays(tmp_path, [
@@ -429,8 +513,8 @@ def test_consecutive_displays_share_the_introduction_and_explanation_only(tmp_pa
          (98, explanation, ''), (124, 'Z = fS', '(5)')],
     ])
     assert 'We first obtain:' in rows
-    assert f'{introduction} <eq/> {explanation}' in rows
-    assert len(rows) == 2
+    assert introduction in rows and explanation in rows
+    assert len(rows) == 3
     with pymupdf.open(next(tmp_path.glob('*mono.pdf'))) as pdf:
         page = pdf[1]
         assert page.search_for('各式如下')[0].y1 < page.search_for('U = hR')[0].y0
