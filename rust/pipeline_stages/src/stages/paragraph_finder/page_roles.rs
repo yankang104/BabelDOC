@@ -3,8 +3,8 @@ use super::{WorkingParagraph, char_scope, char_visual, id, is_body_layout_label,
 use crate::translation::paragraph_helpers::{caption_heading, period_ends_sentence, sentence_continues};
 use crate::StageError;
 use crate::shared::layout_helper::CharacterLike;
-use babeldoc_ir::{BoundingBox, ParagraphFinderCharacter, ParagraphFinderLayoutRegion, ParagraphFinderLine,
-    RenderOrder};
+use babeldoc_ir::{BoundingBox, ParagraphFinderCharacter, ParagraphFinderCharacterPayload,
+    ParagraphFinderLayoutRegion, ParagraphFinderLine, RenderOrder, SourceRenderMode, UnicodeDecodeStatus};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -57,6 +57,20 @@ fn covered_width(a: BoundingBox, b: BoundingBox) -> f64 {
     ((a.x2.min(b.x2) - a.x.max(b.x)).max(0.)) / (a.x2 - a.x).max(f64::EPSILON)
 }
 
+// A tighter detection can claim the opening lines of a larger caption. Only
+// the outer detection owns both fragments. Adjacent captions do not qualify.
+fn nested_caption(head: &WorkingParagraph, tail: &WorkingParagraph, layouts: &[ParagraphFinderLayoutRegion]) -> bool {
+    if head.raw_layout_label != "figure_caption" || tail.raw_layout_label != head.raw_layout_label
+        || head.layout_id == tail.layout_id || !head.unicode.as_deref().is_some_and(caption_heading)
+    { return false; }
+    let region = |p: &WorkingParagraph| layouts.iter().find(|l| {
+        *l.id() == p.layout_id && l.class_name() == &p.raw_layout_label
+    }).map(|l| *l.bounding_box());
+    let (Some(inner), Some(outer), Some(end)) = (region(head), region(tail), tail.bounding_box) else { return false; };
+    outer.x <= inner.x && outer.x2 >= inner.x2 && covered_width(outer, inner) >= 0.95
+        && outer.y2 >= inner.y2 && outer.y <= end.y && end.y2 <= inner.y
+}
+
 pub(super) fn restore(paragraphs: &mut Vec<WorkingParagraph>, layouts: &[ParagraphFinderLayoutRegion]) -> Result<(), StageError> {
     for paragraph in paragraphs.iter_mut() {
         if !is_body_layout_label(&paragraph.raw_layout_label) || paragraph.vertical { continue; }
@@ -77,8 +91,9 @@ pub(super) fn restore(paragraphs: &mut Vec<WorkingParagraph>, layouts: &[Paragra
     let mut index = 0;
     while index + 1 < paragraphs.len() {
         let (head, tail) = (&paragraphs[index], &paragraphs[index + 1]);
+        let nested = nested_caption(head, tail, layouts);
         let join = matches!(head.raw_layout_label.as_str(), "figure_caption" | "table_caption")
-            && is_body_layout_label(&tail.raw_layout_label) && head.scope == tail.scope
+            && (is_body_layout_label(&tail.raw_layout_label) || nested) && head.scope == tail.scope
             && !head.vertical && !tail.vertical
             && tail.lines.len() >= 2 && head.lines.len() >= 2
             && head.unicode.as_deref().zip(tail.unicode.as_deref()).is_some_and(|(left, right)| {
@@ -92,6 +107,7 @@ pub(super) fn restore(paragraphs: &mut Vec<WorkingParagraph>, layouts: &[Paragra
                     && (-0.15 * em..=0.85 * em).contains(&(a.y - b.y2)));
         if join {
             let mut tail = paragraphs.remove(index + 1);
+            if nested { paragraphs[index].layout_id = tail.layout_id; }
             paragraphs[index].lines.append(&mut tail.lines);
             paragraphs[index].update(true)?;
         } else { index += 1; }
@@ -186,6 +202,20 @@ pub(super) fn fit_partial_rows(paragraphs: &mut [WorkingParagraph]) {
     }
 }
 
+// The formula stage can bind a visible, original CID to its PDF glyph. It
+// cannot do that with a diagnostic string, a replacement character or PUA.
+fn replayable_caption_cid(glyph: &ParagraphFinderCharacter, paragraph: &WorkingParagraph) -> bool {
+    let ParagraphFinderCharacterPayload::SourceGlyph {
+        cid, decode: UnicodeDecodeStatus::FallbackCid { cid: fallback }, scope, visual_bbox: ink,
+        render_mode, visibility, ..
+    } = glyph.payload() else { return false; };
+    *cid == i64::from(*fallback) && scope == &paragraph.scope && !*glyph.vertical()
+        && matches!(glyph.render_order(), RenderOrder::Original { .. })
+        && !matches!(render_mode, SourceRenderMode::Invisible | SourceRenderMode::ClipOnly)
+        && !visibility.clipped && !visibility.ca_zero && !visibility.occluded_by_bg
+        && ink.x2 > ink.x && ink.y2 > ink.y
+}
+
 pub(super) fn separate_notes(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn super::DebugIdSource) -> Result<Vec<WorkingParagraph>, StageError> {
     static ADMIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:manuscript (?:received|accepted)|received\s*:|digital object identi[ﬁf]ier\b)").unwrap());
     static CONTRIBUTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[\s*∗†‡]*(?:(?:these|the|both|all)\s+)?authors?\s+(?:have\s+)?contributed\s+equally\b").unwrap());
@@ -206,7 +236,24 @@ pub(super) fn separate_notes(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn su
             }));
         let admin = note && ADMIN.is_match(&whole);
         let contribution = note && CONTRIBUTION.is_match(&whole);
-        let bad_caption = caption && glyphs.iter().any(|g| undecoded(g));
+        let has_prose = |s: &str| s.split_whitespace()
+            .filter(|word| !word.contains("(cid:") && word.chars().any(char::is_alphabetic)).take(5).count() >= 5;
+        // In a panel series such as "... at (a) [math], (b) [math]", whole
+        // panels can contain unbound drawing operators between the glyphs.
+        // Keep the independent prose before and after the series translatable.
+        let math_panels = || {
+            let mut panels = PANEL.find_iter(&whole);
+            let Some(first) = panels.next() else { return false; };
+            let starts_with_cids = |end| {
+                let start = offsets.partition_point(|&offset| offset < end);
+                let mut ink = glyphs[start..].iter().filter(|g| !g.char_unicode_cow().is_some_and(|s| s.trim().is_empty()));
+                (0..2).all(|_| ink.next().is_some_and(|g| super::is_cid_character(g)))
+            };
+            has_prose(&whole[..first.start()]) && starts_with_cids(first.end())
+                && panels.next().is_some_and(|second| starts_with_cids(second.end()))
+        };
+        let bad_caption = caption && glyphs.iter().any(|g| undecoded(g))
+            && (!has_prose(&whole) || math_panels() || glyphs.iter().any(|g| undecoded(g) && !replayable_caption_cid(g, &paragraph)));
         if !(admin || contribution || bad_caption) { output.push(paragraph); continue; }
         let mut start = 0;
         let mut ranges = Vec::<(usize, usize, bool)>::new();
@@ -215,8 +262,6 @@ pub(super) fn separate_notes(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn su
                 || !period_ends_sentence(&whole[..offsets[end-1]], &whole[offsets[end]..])) { continue; }
             let sentence = &whole[offsets[start]..offsets[end]];
             let readable = glyphs[start..end].iter().all(|g| !undecoded(g));
-            let has_prose = |s: &str| s.split_whitespace()
-                .filter(|word| word.chars().any(char::is_alphabetic)).take(5).count() >= 5;
             let prefix = if admin && readable {
                 note_prefix(sentence)
             } else if bad_caption && !readable {
@@ -258,4 +303,103 @@ pub(super) fn separate_notes(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn su
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::masthead_tests::row_at;
+    use crate::stages::paragraph_finder_inputs::RandomDebugIdSource;
+    use babeldoc_ir::{LayoutId, RenderScope};
+
+    fn caption(owner: u32, rows: &[&str], top: f64) -> WorkingParagraph {
+        let lines = rows.iter().enumerate().map(|(i, text)| {
+            row_at(text, "", top - i as f64 * 1.2, 19.2, 38.2 / text.len() as f64)
+        }).collect();
+        let mut p = WorkingParagraph {
+            debug_id: "ABCDE".into(), layout_id: LayoutId(owner), raw_layout_label: "figure_caption".into(),
+            direct_chars: vec![], lines, bounding_box: None, scope: RenderScope::PageMainStream,
+            unicode: None, vertical: false, first_line_indent: false, render_order: None,
+        };
+        p.update(true).unwrap();
+        p
+    }
+
+    #[test]
+    fn only_nested_detections_can_rejoin_a_continuous_figure_caption() {
+        // The two model boxes on the source page, in units of the 7.98 pt body font.
+        let region = |id, bottom, top| ParagraphFinderLayoutRegion::new(LayoutId(id), BoundingBox {
+            x: 150. / 7.98, x2: 461. / 7.98, y: bottom / 7.98, y2: top / 7.98,
+        }, "figure_caption".into(), None);
+        let head = caption(4, &["Fig. 1. Geometry", "of two fibers.", "The core", "diameters match.",
+            "The areas are", "S1 = 730 and"], 22.3);
+        for (top, start, count) in [(188., "S2 = 730 for (c)", 1), (127., "S2 = 730 for (c)", 2),
+            (188., "Fig. 2. S2 = 730", 2)] {
+            let tail = caption(7, &[start, "and (d), respectively."], 14.6);
+            let mut paragraphs = vec![head.clone(), tail];
+            let original = paragraphs.iter().flat_map(|p| p.lines.iter().cloned()).collect::<Vec<_>>();
+            restore(&mut paragraphs, &[region(4, 127., 187.), region(7, 100., top)]).unwrap();
+            assert_eq!(paragraphs.len(), count);
+            if count == 1 {
+                assert_eq!(paragraphs[0].layout_id, LayoutId(7));
+                assert_eq!(paragraphs[0].lines, original);
+                assert!(paragraphs[0].unicode.as_deref().unwrap().contains("and S2 = 730"));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_symbol_panels_do_not_block_their_caption_or_following_sentence() {
+        for (panels, split) in [("(a) X X XXX and XXX, (b)XX XX and XX.", true),
+            ("(a) Lateral response at XXXXX and (b) observed response at XXXXX.", false)] {
+            let text = format!("Fig. 5. Calculated lateral field profile with (3) and (6) at {panels} Red curves are based on (6) and blue curves are based on (3).");
+            let mut p = caption(4, &[&text], 22.3);
+            for glyph in p.lines[0].characters_mut() {
+                if glyph.char_unicode_cow().as_deref() != Some("X") { continue; }
+                let ParagraphFinderCharacterPayload::SourceGlyph { cid, decode, .. } = glyph.payload_mut() else { unreachable!() };
+                *cid = 0;
+                *decode = UnicodeDecodeStatus::FallbackCid { cid: 0 };
+            }
+            let before = p.lines[0].characters().clone();
+            let result = separate_notes(vec![p], &mut RandomDebugIdSource).unwrap();
+            assert!(result.iter().flat_map(|p| &p.lines).flat_map(ParagraphFinderLine::characters).eq(&before));
+            if split {
+                assert_eq!(result.iter().map(|p| p.raw_layout_label.as_str()).collect::<Vec<_>>(),
+                    ["source_note", "caption_prose", "source_note", "caption_prose"]);
+                assert!(result[1].unicode.as_deref().unwrap().ends_with("at"));
+                assert!(result[2].unicode.as_deref().unwrap().starts_with("(a)"));
+                assert!(result[3].unicode.as_deref().unwrap().starts_with("Red curves"));
+            } else {
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].raw_layout_label, "figure_caption");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_source_cids_keep_caption_panels_together_for_formula_binding() {
+        for kind in ["original", "clipped", "replacement", "private", "literal"] {
+            let mut p = caption(8, &["Fig. 7. (a) Coupling loss of the fiber structure.",
+                "(b) Measured response when the length is X."], 22.3);
+            let glyph = p.lines[1].characters_mut().iter_mut().find(|g| g.char_unicode_cow().as_deref() == Some("X")).unwrap();
+            let ParagraphFinderCharacterPayload::SourceGlyph { cid, decode, visibility, .. } = glyph.payload_mut() else { unreachable!() };
+            *cid = 0;
+            *decode = match kind {
+                "replacement" => UnicodeDecodeStatus::Decoded { text: "\u{fffd}".into() },
+                "private" => UnicodeDecodeStatus::Decoded { text: "\u{e011}".into() },
+                "literal" => UnicodeDecodeStatus::Decoded { text: "(cid:0)".into() },
+                _ => UnicodeDecodeStatus::FallbackCid { cid: 0 },
+            };
+            visibility.clipped = kind == "clipped";
+            let before = p.lines.clone();
+            let result = separate_notes(vec![p], &mut RandomDebugIdSource).unwrap();
+            if kind == "original" {
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].raw_layout_label, "figure_caption");
+                assert_eq!(result[0].lines, before);
+            } else {
+                assert!(result.iter().any(|part| part.raw_layout_label == "source_note"), "{kind}");
+            }
+        }
+    }
 }

@@ -835,6 +835,33 @@ fn extend_inline_protection(
         is_formula[start..end].fill(true);
         previous_compound_end = Some(end);
     }
+    // A raised sign can modify a dotted abbreviation. The period belongs to
+    // the base, while punctuation after the sign stays outside the formula.
+    if text.contains('.') && text.contains(['+', '-', '−']) {
+        static SIGNED_ABBREVIATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\b(?:[A-Z][a-z]|[A-Z]{2,4})\.[+−-]").unwrap()
+        });
+        for token in SIGNED_ABBREVIATION.find_iter(&text) {
+            let start = offsets.partition_point(|o| *o < token.start());
+            let end = offsets.partition_point(|o| *o < token.end());
+            if offsets[start] != token.start() || offsets[end] != token.end()
+                || end - start != token.as_str().chars().count()
+                || text[token.end()..].starts_with(char::is_alphanumeric)
+                || !is_corner_mark[end - 1] || is_corner_mark[start..end - 1].contains(&true)
+            { continue; }
+            let glyphs = &characters[start..end];
+            let base = &glyphs[0];
+            let Some(size) = styles.get(*base.style()).font_size.filter(|size| *size > 0.) else { continue; };
+            if characters[end - 1].bounding_box().y - base.bounding_box().y > 0.08 * size
+                && glyphs.iter().all(|g| !*g.vertical() && !g.link_anchor_id().is_some_and(|id| id > 0))
+                && glyphs[..glyphs.len() - 1].iter().all(|g| g.style() == base.style()
+                    && (g.bounding_box().y - base.bounding_box().y).abs() <= 0.05 * size)
+                && glyphs.windows(2).all(|w| (w[1].bounding_box().x - w[0].bounding_box().x2).abs() < 0.12 * size)
+            {
+                is_formula[start..end].fill(true);
+            }
+        }
+    }
     // A mathematical arrow followed by a tuple of indexed variables has a
     // stable scope. Include its delimiters only when every member has a script.
     static INDEXED_TUPLE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1210,6 +1237,9 @@ fn update_local_formula(f: &mut LocalFormula) -> Result<(), StageError> {
         return Ok(());
     }
     f.bounding_box = fh::compute_formula_bounding_box(&f.characters).map_err(failed)?;
+    for form in &f.forms {
+        f.bounding_box = union_boxes(&[f.bounding_box, *form.bounding_box()])?;
+    }
     Ok(())
 }
 
@@ -1273,9 +1303,13 @@ fn continues_inline_formula(upper: &LocalFormula, lower: &LocalFormula) -> Resul
     let tail = tail.trim_start();
     let unfinished = head.ends_with(|symbol| "=<>≤≥≈≠∼∈∉⊂⊆←→+−±×*/∕÷·^".contains(symbol))
         || open_delimiters(head) != 0;
+    static COMPLETE_DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9]+\.[0-9]+$").expect("literal decimal regex")
+    });
+    let assignment_decimal = head.ends_with('=') && COMPLETE_DECIMAL.is_match(tail.trim());
     let leading_operator = tail.starts_with(['+', '−', '±', '×', '=', '≤', '≥', '≈'])
         && head.contains(['=', '≤', '≥', '≈']);
-    if !unfinished && !leading_operator {
+    if !unfinished && !leading_operator && !assignment_decimal {
         return Ok(false);
     }
     let top = upper.bounding_box;
@@ -1285,17 +1319,138 @@ fn continues_inline_formula(upper: &LocalFormula, lower: &LocalFormula) -> Resul
     let last = upper.characters.iter().rev().find(|glyph| !glyph.is_synthetic_space());
     let first = lower.characters.iter().find(|glyph| !glyph.is_synthetic_space());
     let consecutive = last.zip(first).is_some_and(|(left, right)| drawn_consecutively(left, right));
+    let one_space_between = last.zip(first).is_some_and(|(left, right)| {
+        matches!((left.render_order(), right.render_order()),
+            (babeldoc_ir::RenderOrder::Original { order: a, .. }, babeldoc_ir::RenderOrder::Original { order: b, .. })
+                if *b == *a + 2)
+    });
     let shared_area = layout_ids(&upper.characters).intersection(&layout_ids(&lower.characters)).any(|id| *id != 0);
     let aligned = leading_operator && upper.characters.iter().any(|glyph| {
         glyph.char_unicode_cow().is_some_and(|value| value.starts_with(['=', '≤', '≥', '≈']))
             && (glyph.bounding_box().x - bottom.x).abs() < height
     });
-    if adjacent && (shared_area || aligned || (unfinished && consecutive && bottom.x < top.x2)) {
+    if adjacent && (shared_area || aligned || (unfinished && consecutive && bottom.x < top.x2)
+        || (assignment_decimal && one_space_between && bottom.x < top.x2)) {
         return Ok(true);
     }
     debug!(target: LOG_TARGET, "Unconfirmed formula continuation between lines {:?} and {:?}, bounds {:?} and {:?}",
         upper.line_id, lower.line_id, top, bottom);
     Ok(false)
+}
+
+fn source_glyph_font<'a>(
+    glyph: &ParagraphFinderCharacter, page: &ParagraphFinderIrPage, fonts: &'a FontPool,
+) -> Option<&'a babeldoc_ir::FontResource> {
+    let ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } = glyph.payload() else { return None };
+    let key = page.styles().get(*glyph.style()).font_key.as_deref()?;
+    let local = match scope {
+        RenderScope::PageMainStream => &[][..],
+        RenderScope::FormXobject { xobj_id } => page.xobjects().iter()
+            .find(|form| form.xobj_id() == xobj_id)?.fonts().as_slice(),
+    };
+    local.iter().chain(page.fonts()).filter_map(|&id| fonts.try_get(id))
+        .find(|font| font.source_key == key)
+}
+
+// Require both math typography and a physically attached script. In particular,
+// the preceding word can lack an encoded space before an italic function call.
+fn protect_scripted_symbols(
+    cs: &[ParagraphFinderCharacter], tags: &mut [(bool, bool, Vec<FormulaProtectionReason>)],
+    page: &ParagraphFinderIrPage, fonts: &FontPool,
+) {
+    let size = |i: usize| page.styles().get(*cs[i].style()).font_size.unwrap_or_default();
+    let letter = |i: usize| cs[i].char_unicode_cow().is_some_and(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_lowercase());
+    for script in 2..cs.len() {
+        if !tags[script].1 || !tags[script].0 || tags[script - 1].1 { continue; }
+        let base = cs[script - 1].bounding_box();
+        let em = size(script - 1);
+        if em <= 0. || !(0.5..=0.85).contains(&(size(script) / em)) { continue; }
+        let rise = (cs[script].bounding_box().y - base.y) / em;
+        let (start, end) = if (0.2..=0.75).contains(&rise) && letter(script - 2) && letter(script - 1)
+            && cs[script - 2].style() == cs[script - 1].style()
+            && matches!(cs[script].char_unicode_cow().as_deref(), Some("2" | "3"))
+        {
+            // Short words with raised notes can also be italicized.
+            let word = formula_text(&cs[script - 2..script]).unwrap_or_default();
+            if matches!(word.as_str(), "am" | "an" | "as" | "at" | "be" | "by" | "do" | "go" | "he"
+                | "if" | "in" | "is" | "it" | "me" | "my" | "no" | "of" | "on" | "or" | "so" | "to"
+                | "up" | "us" | "we") { continue; }
+            (script - 2, script + 1)
+        } else if (-0.5..=-0.1).contains(&rise) && script >= 4 && letter(script - 4) && letter(script - 2)
+            && cs[script - 4].style() == cs[script - 2].style()
+            && cs[script - 3].char_unicode_cow().as_deref() == Some("(")
+            && cs[script - 1].char_unicode_cow().as_deref() == Some(")")
+        {
+            let mut end = script;
+            while end < cs.len() && tags[end].1 && letter(end) && cs[end].style() == cs[script].style()
+                && (cs[end].bounding_box().y - cs[script].bounding_box().y).abs() <= 0.05 * em
+            { end += 1; }
+            if end - script < 2 { continue; }
+            (script - 4, end)
+        } else { continue; };
+        if cs.get(end).is_some_and(|g| g.char_unicode_cow().is_some_and(|t| t.starts_with(char::is_alphanumeric)))
+            || (start > 0 && cs[start - 1].char_unicode_cow().is_some_and(|t| t.ends_with(char::is_alphanumeric))
+                && (cs[start - 1].style() == cs[start].style()
+                    || cs[start].bounding_box().x - cs[start - 1].bounding_box().x2 < 0.2 * em))
+            || tags[start..script].iter().any(|tag| tag.1)
+            || tags[start..end].iter().any(|tag| separate_token(&tag.2).is_some())
+            || cs[start..end].iter().any(|g| *g.vertical() || g.link_anchor_id().is_some_and(|id| id > 0))
+            || cs[start..script].iter().any(|g| (g.bounding_box().y - base.y).abs() > 0.05 * em)
+            || cs[start..end].windows(2).any(|w| (w[1].bounding_box().x - w[0].bounding_box().x2).abs() > 0.15 * em)
+            || !source_glyph_font(&cs[start], page, fonts).is_some_and(|f| f.style_flags.italic == Some(true))
+        { continue; }
+        for tag in &mut tags[start..end] { tag.0 = true; }
+        // A comma and its following space can inherit the script's math state.
+        // Keep these separators in prose when there is no independent math evidence.
+        if rise < 0. {
+            for (offset, (glyph, tag)) in cs[end..].iter().zip(&mut tags[end..]).enumerate() {
+                if tag.1 || !tag.2.is_empty() || glyph.link_anchor_id().is_some()
+                    || !glyph.char_unicode_cow().is_some_and(|t| t.trim().is_empty() || offset == 0 && t == ",")
+                { break; }
+                tag.0 = false;
+            }
+        }
+    }
+}
+
+// The single-byte Computer Modern Symbol encoding uses /angbracketleft and
+// /angbracketright. Only recover a matched average in the effective font scope.
+// Keep the original glyphs and fallback CIDs intact for PDF replay.
+fn cmsy_average(
+    characters: &[ParagraphFinderCharacter], page: &ParagraphFinderIrPage, fonts: &FontPool,
+) -> Option<(usize, String)> {
+    use babeldoc_ir::UnicodeDecodeStatus::FallbackCid;
+    let left = characters.first()?;
+    let ParagraphFinderCharacterPayload::SourceGlyph {
+        cid: 104, decode: FallbackCid { cid: 104 }, scope, ..
+    } = left.payload() else { return None };
+    let font = source_glyph_font(left, page, fonts)?;
+    let name = font.name.split_once('+').filter(|(prefix, _)| {
+        prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase())
+    }).map_or(font.name.as_str(), |(_, name)| name);
+    if !matches!(name, "CMSY5" | "CMSY6" | "CMSY7" | "CMSY8" | "CMSY9" | "CMSY10")
+        || font.encoding_length != 1 || font.font_subtype.as_deref() != Some("Type1")
+        || left.link_anchor_id().is_some_and(|id| id > 0)
+    { return None; }
+    let mut inside = String::new();
+    for (index, glyph) in characters.iter().enumerate().skip(1) {
+        if glyph.is_synthetic_space() { continue; }
+        let ParagraphFinderCharacterPayload::SourceGlyph { cid, scope: here, decode, .. } = glyph.payload()
+            else { return None };
+        if here != scope || glyph.link_anchor_id().is_some_and(|id| id > 0) { return None; }
+        if *cid == 105 && matches!(decode, FallbackCid { cid: 105 }) && glyph.style() == left.style() {
+            let value = match inside.as_str() {
+                "..." | "…" => "…",
+                s if s.chars().count() == 1 && s.starts_with(char::is_alphabetic) => s,
+                _ => return None,
+            };
+            return Some((index + 1, format!("⟨{value}⟩")));
+        }
+        let babeldoc_ir::UnicodeDecodeStatus::Decoded { text } = decode else { return None };
+        inside.push_str(text.trim());
+        if inside.chars().count() > 3 { return None; }
+    }
+    None
 }
 
 fn font_ids(
@@ -1616,6 +1771,21 @@ fn classify(
                 list_item && index == 0,
                 &regions,
             )?;
+            if !bibliography {
+                protect_scripted_symbols(&characters, &mut tags, page, fonts);
+                for start in 0..characters.len() {
+                    if let Some((length, _)) = cmsy_average(&characters[start..], page, fonts) {
+                        for tag in &mut tags[start..start + length] { tag.0 = true; }
+                        for boundary in [start.checked_sub(1), (start + length).checked_sub(1).and_then(|i| (i + 1 < tags.len()).then_some(i + 1))]
+                            .into_iter().flatten()
+                        {
+                            if characters[boundary].char_unicode_cow().is_some_and(|text| text.chars().all(char::is_whitespace)) {
+                                tags[boundary].0 = false;
+                            }
+                        }
+                    }
+                }
+            }
             for range in &protected_ranges[index] {
                 for tag in &mut tags[range.clone()] { tag.0 = true; }
                 if caption && range.start > 0 && !range.is_empty()
@@ -2350,12 +2520,16 @@ pub fn process(
                             }
                             _ => false,
                         };
+                        let average = cmsy_average(&f.characters, &pf_page, document.fonts())
+                            .filter(|(end, _)| f.curves.is_empty() && f.forms.is_empty()
+                                && f.characters[*end..].iter().all(|g| g.is_synthetic_space()))
+                            .map(|(_, value)| value);
                         let characters = f.characters.into_iter().map(to_sf_character).collect::<Vec<_>>();
                         let curves = f.curves.into_iter().map(to_sf_curve).collect::<Vec<_>>();
                         let forms = f.forms.into_iter().map(to_sf_form).collect::<Vec<_>>();
-                        let expression = crate::translation::formula_text::read_expression_with_fonts(
+                        let expression = average.or_else(|| crate::translation::formula_text::read_expression_with_fonts(
                             &characters, &curves, &forms, &pf_page, document.fonts(),
-                        );
+                        ));
                         let formula = Formula {
                             bounding_box: f.bounding_box,
                             characters,
@@ -3357,8 +3531,14 @@ mod layout_regression_tests {
         config.font_mapper = std::sync::Arc::new(FullCoverage);
         config.previous_page_body = previous_page_body.map(str::to_owned);
         let bounds = BoundingBox { x: 0., y: -20., x2: 100., y2: 20. };
+        let mut resources = FontPool::new();
+        let italic = resources.push(babeldoc_ir::FontResource {
+            id: babeldoc_ir::FontId(0), source_key: "F211".into(), name: "NimbusRomNo9L-ReguItal".into(),
+            encoding_length: 1, font_subtype: Some("Type1".into()), type3_em_height: None, xref_id: None,
+            style_flags: babeldoc_ir::FontStyleFlags { bold: None, italic: Some(true), monospace: None, serif: None },
+        });
         let page = ParagraphFinderIrPage::new(PageNumber(0), PageObjectId(1), bounds, PageOcrSignals::default(),
-            vec![], vec![], vec![], styles, vec![], vec![], vec![], vec![], vec![], curves.clone(), vec![]);
+            vec![], vec![], vec![italic], styles, vec![], vec![], vec![], vec![], vec![], curves.clone(), vec![]);
         let mut paragraphs = groups.into_iter().enumerate().map(|(index, lines)| {
             let text = lines.iter().map(|line| formula_text(line).unwrap()).collect::<Vec<_>>().join(" ");
             let compositions = lines.into_iter().map(|characters| make_local_comp(characters, false, None, false, vec![]).unwrap()).collect();
@@ -3368,7 +3548,7 @@ mod layout_regression_tests {
                 RenderScope::PageMainStream, Some(text), false, false, None, ParagraphOcrState::VisibleVector, None);
             LocalParagraph { source, has_debug_id: true, compositions }
         }).collect::<Vec<_>>();
-        classify(&page, &FontPool::default(), &config, &mut paragraphs, None).unwrap();
+        classify(&page, &resources, &config, &mut paragraphs, None).unwrap();
         comma_formulas(&mut paragraphs).unwrap();
         merge_formulas(&mut paragraphs).unwrap();
         attach_math_rules(&mut paragraphs, &mut curves, &[]);
@@ -3493,6 +3673,194 @@ mod layout_regression_tests {
         }
         let (styles, characters) = make_line("Compute k [η] and v = [1, 2, 3].");
         assert_eq!(protected_objects(styles, characters), ["k [η]", "v = [1, 2, 3]"]);
+    }
+
+    #[test]
+    fn cmsy_averages_keep_the_original_glyphs_in_one_formula() {
+        use super::*;
+        use babeldoc_ir::{DebugId, FontId, FontResource, FontStyleFlags, LayoutId, PageNumber,
+            PageObjectId, PageOcrSignals, ParagraphId, ParagraphLayoutRole, ParagraphOcrState};
+        let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typography-metrics.ttf");
+        let paths = vec![("Test".into(), font)];
+        let config = StylesAndFormulasConfig::from_font_paths(paths.clone(), vec![], vec![], paths, None).unwrap();
+        let mut fonts = FontPool::new();
+        let symbol = fonts.push(FontResource {
+            id: FontId(0), source_key: "math".into(), name: "BFIOQI+CMSY10".into(),
+            encoding_length: 1, font_subtype: Some("Type1".into()), type3_em_height: None, xref_id: None,
+            style_flags: FontStyleFlags { bold: None, italic: None, monospace: None, serif: None },
+        });
+        for interior in ["I", ". . . "] {
+            let (mut styles, mut characters) = make_line(&format!("Mean <{interior}>, then continue."));
+            let math = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("math".into()), font_size: Some(10.4),
+            });
+            let last = 6 + interior.len();
+            for (i, code) in [(5, 104), (last, 105)] {
+                characters[i].set_style(math);
+                let ParagraphFinderCharacterPayload::SourceGlyph { cid, decode, .. } = characters[i].payload_mut() else { unreachable!() };
+                *cid = code;
+                *decode = UnicodeDecodeStatus::FallbackCid { cid: code as u32 };
+            }
+            for glyph in &mut characters[6..last] {
+                if glyph.char_unicode_cow().as_deref() == Some(" ") {
+                    glyph.set_payload(ParagraphFinderCharacterPayload::SyntheticSpace { visual_bbox: *glyph.bounding_box() });
+                }
+            }
+            let original = characters[5..=last].to_vec();
+            let bounds = *characters[0].bounding_box();
+            let page = ParagraphFinderIrPage::new(PageNumber(0), PageObjectId(1), bounds, PageOcrSignals::default(),
+                vec![], vec![], vec![symbol], styles, vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let origin = ParagraphOrigin::DocumentText { debug_id: DebugId("mean".into()), layout_id: LayoutId(1),
+                layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into() };
+            let source = ParagraphFinderParagraph::new(vec![], ParagraphId(1), origin, Some(bounds), None, vec![],
+                RenderScope::PageMainStream, Some(formula_text(&characters).unwrap()), false, false, None,
+                ParagraphOcrState::VisibleVector, None);
+            let mut paragraphs = [LocalParagraph { source, has_debug_id: true,
+                compositions: vec![LocalComposition::Line { bounding_box: bounds, characters }] }];
+            classify(&page, &fonts, &config, &mut paragraphs, None).unwrap();
+            comma_formulas(&mut paragraphs).unwrap();
+            merge_formulas(&mut paragraphs).unwrap();
+            translatable(&mut paragraphs).unwrap();
+            let expected = if interior == "I" { "⟨I⟩" } else { "⟨…⟩" };
+            let Some(mean) = paragraphs[0].compositions.iter().find_map(|part| match part {
+                LocalComposition::Formula(formula)
+                    if cmsy_average(&formula.characters, &page, &fonts).is_some() => Some(formula),
+                _ => None,
+            }) else { panic!("average delimiters were not kept in one formula for {interior}") };
+            assert_eq!(cmsy_average(&mean.characters, &page, &fonts), Some((original.len(), expected.into())));
+            assert_eq!(cmsy_average(&mean.characters, &page, &FontPool::default()), None);
+            assert_eq!(cmsy_average(&mean.characters[..original.len() - 1], &page, &fonts), None);
+            assert_eq!(mean.characters, original);
+        }
+    }
+
+    #[test]
+    fn signed_abbreviations_include_the_period_but_not_sentence_punctuation() {
+        for (text, expected) in [
+            ("Use Ex.+, then Ex.-.", vec!["Ex.+", "Ex.-"]),
+            ("Compare Ab.− with ID.+.", vec!["Ab.−", "ID.+"]),
+        ] {
+            let (mut styles, mut characters) = make_line(text);
+            let small = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("Small".into()), font_size: Some(7.),
+            });
+            for (glyph, value) in characters.iter_mut().zip(text.chars()) {
+                if matches!(value, '+' | '-' | '−') {
+                    glyph.set_style(small);
+                    glyph.set_bounding_box(BoundingBox { y: 3.6, y2: 10.6, ..*glyph.bounding_box() });
+                }
+            }
+            assert_eq!(protected_objects(styles, characters), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn signed_abbreviations_require_an_attached_unlinked_superscript() {
+        for (prefix, rise, gap, link) in [
+            ("End.", 3.6, 0., None), ("Ex. ", 3.6, 0., None), ("Ex.", 0., 0., None),
+            ("Ex.", -2., 0., None), ("Ex.", 3.6, 3., None), ("Ex.", 3.6, 0., Some(13)),
+        ] {
+            let (mut styles, mut characters) = make_line(&format!("Use {prefix}+ now."));
+            let small = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("Small".into()), font_size: Some(7.),
+            });
+            let sign = &mut characters[4 + prefix.len()];
+            sign.set_style(small);
+            sign.set_link_anchor_id(link);
+            let b = *sign.bounding_box();
+            sign.set_bounding_box(BoundingBox { x: b.x + gap, x2: b.x2 + gap, y: rise, y2: rise + 7. });
+            let kept = protected_objects(styles, characters);
+            assert!(!kept.iter().any(|s| s.contains(prefix.trim())), "{prefix} {rise} {gap} {link:?} {kept:?}");
+        }
+    }
+
+    fn scripted_sample(text: &str, base: &str, suffix: &str, rise: f64, gap: f64, italic: bool, link: Option<i64>)
+        -> (StylePool, Vec<ParagraphFinderCharacter>) {
+        let (mut styles, mut cs) = make_line(text);
+        let math = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("F211".into()), font_size: Some(10.),
+        });
+        let small = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("Roman".into()), font_size: Some(7.),
+        });
+        let start = text.find(&format!("{base}{suffix}")).unwrap();
+        let script = start + base.len();
+        for (i, g) in cs.iter_mut().enumerate().skip(start) {
+            let mut b = *g.bounding_box();
+            b.x += gap;
+            b.x2 += gap;
+            if i < script && italic && text.as_bytes()[i].is_ascii_alphabetic() { g.set_style(math); }
+            if (script..script + suffix.len()).contains(&i) {
+                g.set_style(small);
+                g.set_link_anchor_id(link);
+                b.y = rise;
+                b.y2 = rise + 7.;
+            }
+            g.set_bounding_box(b);
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = g.payload_mut() { *visual_bbox = b; }
+        }
+        (styles, cs)
+    }
+
+    #[test]
+    fn a_two_letter_symbol_stays_with_its_attached_superscript() {
+        for (role, text) in [("plain text", "Reaction term ku is linear. Compare ku3"),
+            ("figure_caption", "Reaction term ku3 is cubic, while ku is linear."),
+            ("plain text", "For this case we use ku3.")] {
+            let (styles, characters) = scripted_sample(text, "ku", "3", 3.6, 0., true, None);
+            assert_eq!(protected_in_paragraph(styles, vec![characters], role), ["ku3"], "{text}");
+        }
+    }
+
+    #[test]
+    fn two_letter_symbol_grouping_requires_a_word_boundary_and_rise() {
+        for (base, suffix, rise, italic, link) in [
+            ("notebook", "3", 3.6, true, None), ("ku", "3", 0., true, None), ("ku", "3", 3.6, false, None),
+            ("ku", "3", 3.6, true, Some(31)), ("ku", "23", 3.6, true, None), ("ku", "7", 3.6, true, None),
+            ("is", "3", 3.6, true, None), ("of", "2", 3.6, true, None), ("to", "3", 3.6, false, None),
+        ] {
+            let text = format!("The {base}{suffix} remains prose.");
+            let (styles, cs) = scripted_sample(&text, base, suffix, rise, 0., italic, link);
+            let protected = protected_objects(styles, cs);
+            assert!(!protected.iter().any(|part| part.chars().any(char::is_alphabetic)), "{text} {protected:?}");
+        }
+    }
+
+    #[test]
+    fn italic_calls_keep_their_lowered_labels_but_not_the_preceding_word_or_comma() {
+        for (word, label, tail) in [("function", "test", " and"), ("functions", "train", ", defined by")] {
+            let text = format!("The {word}l(x){label}{tail}");
+            let (styles, cs) = scripted_sample(&text, "l(x)", label, -1.5, 3., true, None);
+            let start = text.find("l(x)").unwrap();
+            let end = start + 4 + label.len();
+            let paragraphs = classify_sample_paragraphs(styles, vec![cs.clone()], vec![], "plain text");
+            let formula_index = paragraphs[0]
+                .compositions
+                .iter()
+                .position(|part| matches!(part, super::LocalComposition::Formula(_)))
+                .unwrap_or_else(|| panic!("missing formula for {text}"));
+            let super::LocalComposition::Formula(formula) = &paragraphs[0].compositions[formula_index]
+                else { unreachable!() };
+            assert_eq!(formula.characters.as_slice(), &cs[start..end]);
+            let line_text = |parts: &[super::LocalComposition]| {
+                parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        super::LocalComposition::Line { characters, .. } => {
+                            Some(super::formula_text(characters).unwrap())
+                        }
+                        super::LocalComposition::Formula(_) => None,
+                    })
+                    .collect::<String>()
+            };
+            assert_eq!(line_text(&paragraphs[0].compositions[..formula_index]).trim_end(), format!("The {word}"));
+            assert_eq!(line_text(&paragraphs[0].compositions[formula_index + 1..]), tail);
+        }
+        for (rise, gap, italic, link) in [(0., 3., true, None), (-1.5, 0., true, None),
+            (-1.5, 3., false, None), (-1.5, 3., true, Some(9))] {
+            let (styles, cs) = scripted_sample("The functionl(x)test, defined by", "l(x)", "test", rise, gap, italic, link);
+            assert!(!protected_objects(styles, cs).iter().any(|s| s.contains("l(x)test")));
+        }
     }
 
     #[test]
@@ -3784,6 +4152,35 @@ mod layout_regression_tests {
         lower.line_id = Some(1);
         lower.bounding_box.x = 500.;
         lower.bounding_box.x2 = 506.;
+        assert!(!continues_inline_formula(&upper, &lower).unwrap());
+    }
+
+    #[test]
+    fn adjacent_assignment_and_decimal_continue_only_with_one_source_space() {
+        use super::*;
+        let pair = |head: &str, tail: &str, gap: usize| {
+            let (_, mut upper_chars) = make_line(&format!("{head}{}{tail}", " ".repeat(gap - 1)));
+            let split = head.chars().count();
+            let mut lower_chars = upper_chars.split_off(split + gap - 1);
+            upper_chars.truncate(split);
+            for (index, glyph) in lower_chars.iter_mut().enumerate() {
+                let bounds = BoundingBox { x: index as f64, x2: index as f64 + 1., y: -13., y2: -3. };
+                glyph.set_bounding_box(bounds);
+                if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() { *visual_bbox = bounds; }
+            }
+            let upper = match make_local_comp(upper_chars, true, Some(0), true, vec![]).unwrap() { LocalComposition::Formula(f) => f, _ => unreachable!() };
+            let lower = match make_local_comp(lower_chars, true, Some(1), true, vec![]).unwrap() { LocalComposition::Formula(f) => f, _ => unreachable!() };
+            (upper, lower)
+        };
+        let (upper, lower) = pair("RI₂ =", "1.449008", 2);
+        assert!(continues_inline_formula(&upper, &lower).unwrap());
+        let (upper, lower) = pair("RI₂ =", "1.449008", 3);
+        assert!(!continues_inline_formula(&upper, &lower).unwrap());
+        let (upper, lower) = pair("RI₂", "1.449008", 2);
+        assert!(!continues_inline_formula(&upper, &lower).unwrap());
+        let (upper, lower) = pair("RI₂ =", "1.449", 2);
+        assert!(continues_inline_formula(&upper, &lower).unwrap());
+        let (upper, lower) = pair("RI₂ =", "1.4x9008", 2);
         assert!(!continues_inline_formula(&upper, &lower).unwrap());
     }
 

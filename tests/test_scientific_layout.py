@@ -1,8 +1,10 @@
 """Exercise PDF glyph geometry through the native paragraph and rendering stages."""
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import numpy as np
 import pymupdf
@@ -15,6 +17,14 @@ from test_translation_layout import translate
 
 
 class ScientificLayoutTest(unittest.TestCase):
+    def assert_formula_input(self, inputs, expected):
+        # Only the allocated IDs may vary. Even identical formulas need distinct IDs.
+        self.assertEqual(len(inputs), 1, inputs)
+        opening = r'<f id="([1-9][0-9]*)">'
+        ids = re.findall(opening, inputs[0])
+        self.assertEqual(len(set(ids)), expected.count("<f>"), inputs)
+        self.assertEqual(re.sub(opening, "<f>", inputs[0]), expected)
+
     def render(self, label, spans, replacements=(), *, regions=((12, 14, 370, 78),), math_font=False, fraction_bars=()):
         class Layout:
             def handle_document(self, pages, *_):
@@ -91,7 +101,10 @@ class ScientificLayoutTest(unittest.TestCase):
                     for span in line["spans"]
                     for ch in span["chars"]
                 ]
-                return inputs, pdf[0].get_text(), glyphs
+                text = pdf[0].get_text()
+                self.assertNotIn("<f id=", text)
+                self.assertNotIn("</f>", text)
+                return inputs, text, glyphs
 
     def test_subscript_comma_at_body_boundary_preserves_sentence_and_next_line(self):
         lead = "Measured indices n"
@@ -110,7 +123,7 @@ class ScientificLayoutTest(unittest.TestCase):
             regions=((12, 14, 370, 41), (12, 42, 370, 78)),
         )
         self.assertEqual(len(inputs), 2, inputs)
-        self.assertRegex(inputs[0], r"^Measured indices \{\d+:n_\(eff,min\)\}\s*in plasma\.$")
+        self.assert_formula_input(inputs[:1], "Measured indices <f>n_(eff,min)</f> in plasma.")
         self.assertIn("neff,min在等离子体中。光纤传输光。", "".join(text.split()))
         points = {glyph["c"]: glyph["origin"] for glyph in glyphs}
         for character in "efmi":
@@ -130,24 +143,23 @@ class ScientificLayoutTest(unittest.TestCase):
             ],
             [("in plasma.", "在等离子体中。")],
         )
-        self.assertRegex(inputs[0], r"\{\d+:n_\(even\)\^\(x\)\}")
+        self.assert_formula_input(inputs, "Measured indices <f>n_(even)^(x)</f> in plasma.")
         self.assertNotIn("_", text)
         origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
         self.assertAlmostEqual(origins["e"][1] - origins["x"][1], 6, delta=0.1)
 
     def test_formula_and_variables_keep_their_meaning_inside_one_marker(self):
         for sentence, expected in [
-            ("Measured indices for x > 0 and x < 0.", r"for \{\d+:x > 0\} and \{\d+:x < 0\}\."),
-            ("Measured indices for U and i in a fiber.", r"for \{\d+:U\} and \{\d+:i\} in a fiber\."),
-            ("Measured indices for E=mc².", r"for \{\d+:E=mc²\}\."),
-            ("Measured indices for y = (x + 2)/3.", r"for \{\d+:y = \(x \+ 2\)/3\}\."),
-            ("Measured indices for h = f(g(x, y), z + 1).", r"for \{\d+:h = f\(g\(x, y\), z \+ 1\)\}\."),
+            ("x > 0 and x < 0", "<f>x &gt; 0</f> and <f>x &lt; 0</f>"),
+            ("U and i in a fiber", "<f>U</f> and <f>i</f> in a fiber"),
+            ("E=mc²", "<f>E=mc²</f>"),
+            ("y = (x + 2)/3", "<f>y = (x + 2)/3</f>"),
+            ("h = f(g(x, y), z + 1)", "<f>h = f(g(x, y), z + 1)</f>"),
         ]:
             with self.subTest(sentence=sentence):
-                inputs, text, _ = self.render("plain text", [(25, 40, 10, sentence)])
-                self.assertRegex(inputs[0], expected)
-                self.assertNotIn("{", text)
-                self.assertIn("实测折射率", text)
+                inputs, text, _ = self.render("plain text", [(25, 40, 10, f"Measured indices for {sentence}.")])
+                self.assert_formula_input(inputs, f"Measured indices for {expected}.")
+                self.assertEqual("".join(text.split()), f"实测折射率for{sentence.replace(' ', '')}.")
 
     def test_nested_formulas_keep_all_operands_and_unicode_powers(self):
         for expression in ["y = ((x + 2)/(x - 1))²", "σ = √(x² + y²)", "S = ∑(x_i - y_i)²", "0 ≤ i < n"]:
@@ -155,15 +167,14 @@ class ScientificLayoutTest(unittest.TestCase):
                 inputs, text, _ = self.render(
                     "plain text", [(25, 40, 10, f"Measured indices for {expression}.")], math_font=True,
                 )
-                self.assertEqual(inputs, [f"Measured indices for {{1001:{expression}}}."])
+                self.assert_formula_input(inputs, f"Measured indices for <f>{escape(expression)}</f>.")
                 self.assertIn(expression.replace(" ", ""), "".join(text.split()))
 
     def test_set_braces_remain_source_glyphs_inside_one_marker(self):
         for expression in ["S = {1, 2, 3}", "{x : x > 0}", "{h(z)(x)}"]:
             with self.subTest(expression=expression):
                 inputs, text, _ = self.render("plain text", [(25, 40, 10, f"Measured indices for {expression}.")])
-                visible = expression.replace("{", "｛").replace("}", "｝")
-                self.assertEqual(inputs, [f"Measured indices for {{1001:{visible}}}."])
+                self.assert_formula_input(inputs, f"Measured indices for <f>{escape(expression)}</f>.")
                 self.assertIn(expression.replace(" ", ""), "".join(text.split()))
 
     def test_stacked_fraction_keeps_the_bar_and_superscript_in_the_numerator(self):
@@ -177,7 +188,7 @@ class ScientificLayoutTest(unittest.TestCase):
                      (start + 12, 35.5, 7, "(x+1)"), (start + 12, 44.5, 7, "5")],
                     fraction_bars=[((start, height), (start + 28, height)) for height in heights],
                 )
-                self.assertRegex("".join(inputs), r"\{\d+:f\(x\) \+\s*\(log\^\(2\)\(x\+1\)\)/\(5\)\}")
+                self.assert_formula_input(inputs, "Measured indices for <f>f(x) +(log^(2)(x+1))/(5)</f>")
                 self.assertEqual("".join(inputs).count("log"), 1)
                 self.assertIn("实测折射率", text)
                 origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
@@ -186,13 +197,10 @@ class ScientificLayoutTest(unittest.TestCase):
 
     def test_reference_title_shows_identifier_but_preserves_metadata(self):
         inputs, text, _ = self.render(
-            "reference_entry:1:0", [(25, 40, 10, "Chen, A. Fiber9set: Measured indices. 2024")],
+            "reference_entry:1:0", [(25, 40, 10, 'Chen, A. "Fiber9set: Measured indices" 2024')],
         )
-        self.assertRegex(inputs[0], r"\{\d+:Fiber9set\}: Measured indices")
-        self.assertNotIn("2024", inputs[0])
-        self.assertIn("Fiber9set", text)
-        self.assertIn("实测折射率", text)
-        self.assertIn("2024", text)
+        self.assert_formula_input(inputs, "<ref-part-0><ref-0/><f>Fiber9set</f>: Measured indices<ref-1/></ref-part-0>")
+        self.assertEqual("".join(text.split()), 'Chen,A."Fiber9set:实测折射率"2024')
 
     def test_scientific_threshold_and_subscript_are_one_object(self):
         lead = "Measured indices for ∆n"
@@ -208,7 +216,7 @@ class ScientificLayoutTest(unittest.TestCase):
              (relation_start, 40, 10, relation), (power_start, 36.5, 7, "−3")],
             math_font=True,
         )
-        self.assertRegex(inputs[0], r"for \{\d+:∆n_\(eff,min\) > 1\.0 × 10\^\(−3\)\}$")
+        self.assert_formula_input(inputs, "Measured indices for <f>∆n_(eff,min) &gt; 1.0 × 10^(−3)</f>")
         self.assertIn("∆neff,min>1.0×10−3", "".join(text.split()))
         origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
         self.assertAlmostEqual(origins[","][1] - origins["3"][1], 6, delta=0.1)
@@ -216,7 +224,7 @@ class ScientificLayoutTest(unittest.TestCase):
     def test_function_unit_and_repeated_variable_remain_readable(self):
         sentence = "Measured indices for f(x) in g/L and U and U."
         inputs, text, _ = self.render("plain text", [(25, 40, 10, sentence)])
-        self.assertRegex(inputs[0], r"for \{\d+:f\(x\)\} in \{\d+:g/L\} and \{\d+:U\} and \{\d+:U\}\.")
+        self.assert_formula_input(inputs, "Measured indices for <f>f(x)</f> in <f>g/L</f> and <f>U</f> and <f>U</f>.")
         self.assertEqual(text.count("U"), 2)
 
     def test_matrix_separators_and_transpose_keep_their_roles(self):
@@ -231,7 +239,7 @@ class ScientificLayoutTest(unittest.TestCase):
             spans.append((position, baseline, size, value))
             position += font.text_length(value, fontsize=size)
         inputs, text, glyphs = self.render("plain text", spans, math_font=True)
-        self.assertEqual(inputs, ["Measured indices for {1001:X = [∆λ_(1), ∆λ_(2), ∆λ_(3)]^(T)}"])
+        self.assert_formula_input(inputs, "Measured indices for <f>X = [∆λ₁, ∆λ₂, ∆λ₃]^(T)</f>")
         self.assertIn("X=[∆λ1,∆λ2,∆λ3]T", "".join(text.split()))
         origins = {glyph["c"]: glyph["origin"] for glyph in glyphs}
         self.assertAlmostEqual(origins[","][1] - origins["T"][1], 6, delta=0.1)
@@ -246,7 +254,7 @@ class ScientificLayoutTest(unittest.TestCase):
             (25, 40, 10, lead), (base, 42, 7, "i"), (base + 4, 40, 10, joining),
             (prediction - 4, 38, 10, "ˆ"), (prediction, 42, 7, "i"),
         ], math_font=True)
-        self.assertRegex(inputs[0], r"for \{\d+:k_\(i\)\} and \{\d+:k̂_\(i\)\}$")
+        self.assert_formula_input(inputs, "Measured indices for <f>k_(i)</f> and <f>k̂_(i)</f>")
         self.assertEqual(text.count("ˆ"), 1)
         letters = [glyph for glyph in glyphs if glyph["c"] == "k"]
         accent = next(glyph for glyph in glyphs if glyph["c"] == "ˆ")
@@ -258,7 +266,7 @@ class ScientificLayoutTest(unittest.TestCase):
             [(25, 40, 10, "Measured indices above 0. 950, 1 and 2.")],
             [("above", "高于"), ("and", "和")],
         )
-        self.assertRegex(inputs[0], r"above \{\d+:0\.950\}")
+        self.assert_formula_input(inputs, "Measured indices above <f>0.950</f>, <f>1</f> and <f>2</f>.")
         self.assertEqual("".join(text.split()), "实测折射率高于0.950,1和2.")
 
     def test_drop_cap_varies_with_type_size_and_position(self):
@@ -293,7 +301,7 @@ class ScientificLayoutTest(unittest.TestCase):
             ],
             [("samples vary with", "样本随"), (" and ", "和")],
         )
-        self.assertTrue(inputs)
+        self.assert_formula_input(inputs, "DNA samples vary with <f>T</f> and pH.")
         self.assertIn("样本随", text)
         for symbol in ("DNA", "T", "pH"):
             self.assertIn(symbol, text)
@@ -306,7 +314,7 @@ class ScientificLayoutTest(unittest.TestCase):
             ],
             [("a beach", "海滩"), ("a cliff", "悬崖")],
         )
-        self.assertRegex(inputs[0], r"\{\d+:\(a\)\} a beach; \{\d+:\(b\)\} a cliff")
+        self.assert_formula_input(inputs, "Coastlines: <f>(a)</f> a beach; <f>(b)</f> a cliff.")
         self.assertRegex("".join(text.split()), r"\(a\)海滩.*\(b\)悬崖")
 
     def test_subfigure_with_numeric_scripts_keeps_both_baselines(self):
@@ -323,7 +331,7 @@ class ScientificLayoutTest(unittest.TestCase):
         )
         self.assertIn("电荷态", text)
         self.assertIn("等离子体", text)
-        self.assertNotIn("Q12", " ".join(inputs))
+        self.assert_formula_input(inputs, "Charge state <f>(b) Q₁^(2)</f> in plasma")
         points = {ch["c"]: ch["origin"] for ch in glyphs}
         self.assertLess(points["2"][1], points["Q"][1])
         self.assertGreater(points["1"][1], points["Q"][1])
@@ -361,8 +369,7 @@ class ScientificLayoutTest(unittest.TestCase):
             ],
         )
         self.assertIn("实测折射率", text)
-        self.assertIn("n_(odd)^(y)", " ".join(inputs))
-        self.assertNotIn("noy", " ".join(inputs))
+        self.assert_formula_input(inputs, "Measured indices <f>(a) n_(odd)^(y)</f>")
         points = {ch["c"]: ch["origin"] for ch in glyphs}
         self.assertLess(points["y"][1], points["n"][1])
         self.assertGreater(points["o"][1], points["n"][1])
@@ -407,7 +414,7 @@ class ScientificLayoutTest(unittest.TestCase):
                     ],
                     [(prefix, translated), ("in plasma.", "的数值。")],
                 )
-                self.assertNotIn("x1", " ".join(inputs))
+                self.assert_formula_input(inputs, "Measured indices <f>x₁</f> in plasma.")
                 self.assertEqual("".join(text.split()), translated + "x1的数值。")
                 by_text = {glyph["c"]: glyph for glyph in glyphs}
                 base = by_text["x"]["origin"]

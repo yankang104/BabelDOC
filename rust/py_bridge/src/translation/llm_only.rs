@@ -178,7 +178,6 @@ impl BatchFailure {
     fn repair_instruction(&self) -> Option<String> {
         match self {
             Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy each complete protected span from this item exactly once, preserving its ID and contents. Keep every occurrence even when values match.".into()),
-            Self::Reply(OutputError::InvalidDisplayPosition) => Some("Keep each <eq/> between its original clauses. Preserve the text and protected values on each side. A final <eq/> must remain at the end of its item.".into()),
             Self::Reply(OutputError::DuplicateMarker | OutputError::InvalidStyle) => Some("The previous reply repeated or damaged a marker. Use each source ID exactly once. Keep each styled phrase in one complete pair of tags. Leave unstyled text outside those tags.".into()),
             Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its tags. Use only the complete protected span for that occurrence.".into()),
             Self::Reply(OutputError::DuplicateChineseParticle) => Some("The previous reply repeated the same Chinese grammatical particle. Translate the sentence naturally and use each grammatical particle only where needed.".into()),
@@ -583,7 +582,9 @@ pub fn process(
         let unselected_page_after = !config
             .call_method1("should_translate_source_page", (selection_page_number + 1,))?
             .extract::<bool>()?;
-        stage::mark_selection_edges(&mut facts[page_index], unselected_page_before, unselected_page_after);
+        stage::mark_source_selection_edges(
+            page, &mut facts[page_index], unselected_page_before, unselected_page_after,
+        );
     }
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (

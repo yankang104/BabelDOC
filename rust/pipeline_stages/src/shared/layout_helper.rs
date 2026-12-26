@@ -930,6 +930,12 @@ pub fn split_word_at_line_end(left: &str, mark: &str, right: &str) -> bool {
         && right.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
+/// A visible hyphen is part of the source text. Only a soft hyphen is a
+/// discretionary line-break marker that should disappear when joining a word.
+pub fn is_discretionary_hyphen(mark: &str) -> bool {
+    mark == "\u{ad}"
+}
+
 #[test]
 fn only_join_lowercase_hyphenated_line_ends() {
     assert!(split_word_at_line_end("bench", "-", "marking"));
@@ -1007,7 +1013,9 @@ pub fn get_char_unicode_string<C: CharacterLike>(
             if newline && pieces.len() >= 2 && split_word_at_line_end(
                 &pieces[pieces.len() - 2], text_str, next.char_unicode_cow().as_deref().unwrap_or_default(),
             ) {
-                pieces.pop();
+                if is_discretionary_hyphen(text_str) {
+                    pieces.pop();
+                }
             } else if (distance >= median || newline) && !(index == 0 && drop_cap_pair(*character, *next)) {
                 pieces.push(" ".to_owned());
             }

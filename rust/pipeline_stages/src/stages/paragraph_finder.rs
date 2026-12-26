@@ -22,9 +22,12 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+mod algorithm;
+mod caption_lines;
 mod lists;
 mod page_roles;
 mod section_body;
+mod spacing;
 pub(crate) use lists::list_marker_range;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.paragraph_finder";
@@ -344,8 +347,10 @@ fn identifier_underscore_bands(cs: &[ParagraphFinderCharacter], bounds: &mut [(f
     }
 }
 
-fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool, bibliography: bool) -> Vec<Vec<ParagraphFinderCharacter>> {
+fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_ir::StylePool, label: &str) -> Vec<Vec<ParagraphFinderCharacter>> {
     if cs.iter().any(|ch| *ch.vertical()) { return vec![cs]; }
+    let bibliography = lh::reference_entry_label(Some(label)).is_some();
+    let caption = crate::translation::llm_only::is_caption(Some(label));
     let mut letters = cs.iter().filter(|ch| ch.char_unicode_cow().is_some_and(|s| !s.is_empty()
         && s.chars().all(|c| c.is_alphabetic() || ((bibliography || ch.link_anchor_id().is_some()) && c.is_ascii_digit()))))
         .filter_map(|ch| Some((ch.bounding_box().y, styles.get(*ch.style()).font_size?))).collect::<Vec<_>>();
@@ -366,17 +371,61 @@ fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_
         remaining = rest;
     }
     let peers = bands.iter().copied().filter(|band| band.2 >= 4).collect::<Vec<_>>();
-    bands.retain(|&(baseline, size, count)| {
-        if count >= 4 { return true; }
+    if bands.len() < 2 { return vec![cs]; }
+    let glyphs_at = |baseline: f64| {
+        let mut glyphs = cs.iter().filter(|glyph| (glyph.bounding_box().y - baseline).abs() <= 0.25).collect::<Vec<_>>();
+        glyphs.sort_by(|left, right| left.bounding_box().x.total_cmp(&right.bounding_box().x));
+        glyphs
+    };
+    // An assignment at the end of a prose line may continue with a
+    // decimal and a second variable on an otherwise letter-poor line.
+    // Only recover the lower baseline adjacent to an established text row.
+    static DECIMAL_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[0-9]+\.[0-9]{3,}(?:\s|,|;|$)").unwrap());
+    let mut continued_assignments = HashSet::new();
+    if is_body_layout_label(label) {
+        for (index, pair) in bands.windows(2).enumerate() {
+            let [(upper_y, upper_size, upper_count), (lower_y, lower_size, lower_count)] = pair else { continue; };
+            if *upper_count < 4 || *lower_count > 2 || (upper_size - lower_size).abs() > 0.12 * upper_size
+                || !(0.9 * upper_size..=1.8 * upper_size).contains(&(upper_y - lower_y)) { continue; }
+            let lower = glyphs_at(*lower_y);
+            let text = lower.iter().filter_map(|g| g.char_unicode_cow()).collect::<String>();
+            if !DECIMAL_HEAD.is_match(&text) { continue; }
+            let upper = glyphs_at(*upper_y);
+            if upper.iter().rev().filter_map(|g| g.char_unicode_cow()).find(|t| !t.trim().is_empty())
+                .is_some_and(|t| t.trim_end().ends_with('='))
+                && upper.first().zip(lower.first()).is_some_and(|(a, b)| {
+                    char_scope(a) == char_scope(b) && (a.bounding_box().x - b.bounding_box().x).abs() <= 0.5 * upper_size
+                })
+            {
+                continued_assignments.insert(index + 1);
+            }
+        }
+    }
+    let last_band = bands.len() - 1;
+    bands = bands.into_iter().enumerate().filter_map(|(index, (baseline, size, count))| {
+        if count >= 4 || continued_assignments.contains(&index) { return Some((baseline, size, count)); }
         let nearby = peers.iter().any(|&(other, peer_size, _)| {
             (size - peer_size).abs() <= 0.12 * peer_size
                 && (0.9 * peer_size..=1.8 * peer_size).contains(&(baseline - other).abs())
         });
-        if !nearby || count == 3 { return nearby; }
-        let row = cs.iter().filter(|glyph| (glyph.bounding_box().y - baseline).abs() <= 0.25)
-            .filter_map(|glyph| glyph.char_unicode_cow()).collect::<String>();
+        if !nearby || count == 3 { return nearby.then_some((baseline, size, count)); }
+        let glyphs = glyphs_at(baseline);
+        if caption && count == 2 && index == last_band
+            && caption_lines::is_short_symbol_tail(&glyphs)
+            && let Some(&(other, peer_size, _)) = peers.last()
+            && (size - peer_size).abs() <= 0.12 * peer_size
+            && (0.9 * peer_size..=1.8 * peer_size).contains(&(other - baseline))
+            && let Some(first) = glyphs_at(other).into_iter().find(|g| !g.char_unicode_cow().is_some_and(|t| space(&t)))
+            && let Some(tail) = glyphs.iter().find(|g| !g.char_unicode_cow().is_some_and(|t| space(&t)))
+            && char_scope(first) == char_scope(tail)
+            && (first.bounding_box().x - tail.bounding_box().x).abs() <= 0.5 * peer_size
+        {
+            return Some((baseline, size, count));
+        }
+        let row = glyphs.into_iter().filter_map(|glyph| glyph.char_unicode_cow()).collect::<String>();
         crate::translation::ordinary::starts_with_measurement(row.trim_start_matches([' ', '<', '>', '≈', '≤', '≥']))
-    });
+            .then_some((baseline, size, count))
+    }).collect();
     bands.sort_by_key(|band|std::cmp::Reverse(band.2));
     let mut baselines=Vec::<(f64,f64)>::new();
     for (y,size,_) in bands { if baselines.iter().all(|&(oy,os)| (y-oy).abs()>=0.8*size.max(os)) {baselines.push((y,size));} }
@@ -533,10 +582,9 @@ impl WorkingParagraph {
             lists[slot].push(ch);
         }
         let mut existing = std::mem::take(&mut self.lines);
-        let bibliography = lh::reference_entry_label(Some(&self.raw_layout_label)).is_some();
         for cs in lists {
             if !cs.is_empty() {
-                for row in split_overlapping_lines(cs, styles, bibliography) {
+                for row in split_overlapping_lines(cs, styles, &self.raw_layout_label) {
                     let ordered=order_horizontal_line(row);
                     let b=union_boxes(&ordered.iter().map(char_visual).collect::<Result<Vec<_>,_>>()?)?;
                     self.lines.push(ParagraphFinderLine::new(b,ordered));
@@ -595,74 +643,7 @@ impl WorkingParagraph {
 fn split_algorithms(paragraphs: Vec<WorkingParagraph>, ids: &mut dyn DebugIdSource)
     -> Result<Vec<WorkingParagraph>, StageError>
 {
-    static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\d{1,3}\s*:\s*\S").unwrap());
-    static LOOP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:for\s+\w+\s+in\s+|while\s+.+[:{])").unwrap());
-    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:,\s+|//\s*|#\s*)([A-Za-z]{3,}\s+[A-Za-z]{2,}.*)$").unwrap());
-    let mut result = Vec::with_capacity(paragraphs.len());
-    for mut p in paragraphs {
-        if p.vertical || !is_body_layout_label(&p.raw_layout_label) || p.lines.len() < 4 {
-            result.push(p);
-            continue;
-        }
-        let texts = p.lines.iter().map(|line| text_chars(line.characters())).collect::<Vec<_>>();
-        if !STEP.is_match(&texts[0]) || texts.iter().filter(|s| STEP.is_match(s)).count() < 3
-            || !texts.iter().any(|s| LOOP.is_match(s))
-        {
-            result.push(p);
-            continue;
-        }
-        let lines = std::mem::take(&mut p.lines);
-        let mut groups = Vec::<(&str, Vec<ParagraphFinderLine>)>::new();
-        let mut accents = Vec::new();
-        let mut in_loop = false;
-        for (mut line, text) in lines.into_iter().zip(texts) {
-            if STEP.is_match(&text) { in_loop = false; }
-            if LOOP.is_match(&text) { in_loop = true; }
-            if in_loop && text.chars().all(|c| c.is_whitespace() || matches!(c, 'ˆ' | '^' | '˜' | '¯')) {
-                accents.push(line);
-                continue;
-            }
-            if !in_loop {
-                if STEP.is_match(&text) { groups.push(("algorithm_step", Vec::new())); }
-                let group = &mut groups.last_mut().expect("numbered first row").1;
-                group.append(&mut accents);
-                group.push(line);
-                continue;
-            }
-            let mut comment = None;
-            if let Some(capture) = COMMENT.captures(&text).and_then(|m| m.get(1)) {
-                let mut offset = 0;
-                let split = line.characters().iter().position(|ch| {
-                    let start = offset;
-                    offset += ch.char_unicode_cow().map_or(0, |s| s.len());
-                    start == capture.start()
-                });
-                if let Some(index) = split.filter(|&index| index > 0) {
-                    let suffix = line.characters_mut().split_off(index);
-                    let bounds = |cs: &[ParagraphFinderCharacter]| union_boxes(
-                        &cs.iter().map(char_visual).collect::<Result<Vec<_>, _>>()?);
-                    line.set_bounding_box(bounds(line.characters())?);
-                    comment = Some(ParagraphFinderLine::new(bounds(&suffix)?, suffix));
-                }
-            }
-            // A following unnumbered prose paragraph may share the detector box.
-            let code = comment.is_some() || LOOP.is_match(&text) || text.starts_with("if ")
-                || text.contains(['=', '←', '→', '<', '>']) || !accents.is_empty();
-            accents.push(line);
-            groups.push((if code { "algorithm_code" } else { "algorithm_step" }, std::mem::take(&mut accents)));
-            if let Some(line) = comment { groups.push(("algorithm_comment", vec![line])); }
-        }
-        if !accents.is_empty() { groups.push(("algorithm_code", accents)); }
-        for (i, (label, rows)) in groups.into_iter().enumerate() {
-            let mut part = p.clone();
-            if i > 0 { part.debug_id = id(ids)?; }
-            part.raw_layout_label = label.into();
-            part.lines = rows;
-            part.update(false)?;
-            result.push(part);
-        }
-    }
-    Ok(result)
+    algorithm::split(paragraphs, ids)
 }
 
 /// PDF glyph streams often omit the spaces between words. Match the fixed label
@@ -811,6 +792,10 @@ fn dummy(source: &ParagraphFinderCharacter, b: BoundingBox) -> ParagraphFinderCh
 
 /// Inserts synthetic whitespace characters inside and across lines.
 pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), StageError> {
+    add_spaces_for_layout(lines, false)
+}
+
+fn add_spaces_for_layout(lines: &mut [ParagraphFinderLine], caption: bool) -> Result<(), StageError> {
     for line in lines.iter_mut() {
         let cs = line.characters();
         let mut distances = vec![];
@@ -836,7 +821,12 @@ pub fn add_spaces_to_lines(lines: &mut [ParagraphFinderLine]) -> Result<(), Stag
                 // Fractional glyph advances can make two identical word spaces
                 // differ by hundredths of a point. Keep both sides of "0.37 mm and"
                 // separate without admitting the sub-point gaps inside words.
-                if ((d > 1. && d + 0.05 >= med) || Layout::is_newline(Some(ch), next))
+                let prose_gap = spacing::justified_word_gap(d, med, bb.y2 - bb.y)
+                    && ch.style() == next.style() && ch.link_anchor_id().is_none()
+                    && next.link_anchor_id().is_none()
+                    && ch.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_lowercase()))
+                    && next.char_unicode_cow().is_some_and(|s| s.starts_with(|c: char| c.is_ascii_lowercase()));
+                if (spacing::is_word_gap(d, med, caption) || prose_gap || Layout::is_newline(Some(ch), next))
                     && !(i == 0 && lh::drop_cap_pair(ch, next)) {
                     let x = bb.x2;
                     out.push(dummy(
@@ -1507,7 +1497,8 @@ fn process_page(
         p.split_lines(lp_page.styles())?;
     }
     for p in &mut paras {
-        add_spaces_to_lines(&mut p.lines)?;
+        let caption = crate::translation::llm_only::is_caption(Some(&p.raw_layout_label));
+        add_spaces_for_layout(&mut p.lines, caption)?;
         p.spacing()?;
         p.update(false)?;
     }
@@ -2187,6 +2178,67 @@ mod masthead_tests {
         assert_eq!(text_chars(line.characters()), "0.37 mm and");
     }
 
+    #[test]
+    fn near_equal_word_gaps_respect_caption_and_prose_link_boundaries() {
+        for (caption, linked_suffix, expected) in [
+            (true, "", "Schematic configuration of"),
+            (false, "", "Schematic configuration of"),
+            (true, "c", "Schematic configuration of"),
+            (false, "c", "Schematicconfiguration of"),
+        ] {
+            let mut line = row_at("Schematic", linked_suffix, 10., 0., 1.);
+            line.characters_mut().append(row_at("configuration", "", 10., 11.5544, 1.).characters_mut());
+            line.characters_mut().append(row_at("of", "", 10., 27.1678, 1.).characters_mut());
+            add_spaces_for_layout(std::slice::from_mut(&mut line), caption).unwrap();
+            assert_eq!(text_chars(line.characters()), expected, "caption={caption}, link={linked_suffix}");
+        }
+    }
+
+    #[test]
+    fn overlapping_caption_tail_keeps_cids_on_its_own_baseline() {
+        let mut styles = babeldoc_ir::StylePool::new();
+        for size in [10., 6.] {
+            styles.push(babeldoc_ir::CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: None, font_size: Some(size),
+            });
+        }
+        for (label, offset, style, left, text, expected) in [
+            ("figure_caption", 11.2, 0, 0., "is???.", 2),
+            ("figure_caption", 11.2, 0, 0., "at???.", 2),
+            ("figure_caption", 11.2, 0, 0., "by∂.", 2),
+            ("figure_caption", 11.2, 0, 0., "is .", 1),
+            ("figure_caption", 11.2, 0, 0., "is,.", 1),
+            ("figure_caption", 11.2, 0, 0., "is12.", 1),
+            ("figure_caption", 11.2, 0, 20., "is???.", 1),
+            ("plain text", 11.2, 0, 0., "is???.", 1),
+            ("figure_caption", 11.2, 1, 0., "is???.", 1),
+            ("figure_caption", 22., 0, 0., "is???.", 1),
+        ] {
+            let mut chars = row("Figure showing the signal", "", 60.).characters().clone();
+            let mut tail = row_at(text, "", 60. - offset, left, 1.).characters().clone();
+            for glyph in &mut tail {
+                glyph.set_style(babeldoc_ir::StyleId(style));
+                if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, decode, .. } = glyph.payload_mut() {
+                    // The ink overlaps the previous row, so projection alone cannot separate them.
+                    visual_bbox.y2 = 60.5;
+                    if matches!(decode, UnicodeDecodeStatus::Decoded { text } if text == "?") {
+                        *decode = UnicodeDecodeStatus::FallbackCid { cid: 104 };
+                    }
+                }
+            }
+            if text == "is???." { tail[4].set_style(babeldoc_ir::StyleId(1)); }
+            chars.extend(tail.iter().rev().cloned());
+            let mut paragraph = WorkingParagraph {
+                layout_id: LayoutId(1), raw_layout_label: label.into(), debug_id: "ABCDE".into(),
+                direct_chars: chars, lines: vec![], bounding_box: None, scope: RenderScope::PageMainStream,
+                unicode: None, vertical: false, first_line_indent: false, render_order: None,
+            };
+            paragraph.split_lines(&styles).unwrap();
+            assert_eq!(paragraph.lines.len(), expected, "{label} {offset} {style}");
+            if expected == 2 { assert_eq!(paragraph.lines[1].characters(), &tail); }
+        }
+    }
+
     pub(super) fn row(text: &str, linked_suffix: &str, y: f64) -> ParagraphFinderLine {
         row_at(text, linked_suffix, y, 0., 1.)
     }
@@ -2241,13 +2293,40 @@ mod masthead_tests {
             let mut tail = row(text, if link { text } else { "" }, 60. - offset);
             for ch in tail.characters_mut() { ch.set_style(babeldoc_ir::StyleId(style)); }
             chars.append(tail.characters_mut());
-            let rows = split_overlapping_lines(chars, &styles, reference);
+            let label = if reference { "reference_entry:1:0" } else { "plain text" };
+            let rows = split_overlapping_lines(chars, &styles, label);
             assert_eq!(rows.len(), expected, "{text} at offset {offset}");
             if expected == 2 {
                 assert_eq!(text_chars(&rows[0]), "A continuous sentence");
                 assert_eq!(text_chars(&rows[1]), text);
             }
         }
+    }
+
+    #[test]
+    fn decimal_value_is_kept_with_an_adjacent_assignment_continuation() {
+        let mut styles = babeldoc_ir::StylePool::new();
+        styles.push(babeldoc_ir::CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: None, font_size: Some(10.),
+        });
+        let split = |upper: &str, lower: &str, left: f64, label: &str| {
+            let mut chars = row_at("additionally examined around the continuously", "", 420.295, 70.866, 5.).characters().clone();
+            chars.extend(row_at(upper, "", 406.966, 70.866, 5.).characters().iter().cloned());
+            chars.extend(row_at(lower, "", 393.637, left, 5.).characters().iter().cloned());
+            split_overlapping_lines(chars, &styles, label)
+        };
+        let upper = "optimised configuration: RI1 = 1.452067, RI2 = ";
+        let lower = "1.449008, RI3 = 1.448929";
+        let lines = split(upper, lower, 70.866, "plain text");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(text_chars(&lines[1]), upper);
+        assert_eq!(text_chars(&lines[2]), lower);
+        // The two established prose rows remain separate in the negative cases.
+        assert_eq!(split(upper, "2025, RI3", 70.866, "plain text").len(), 2);
+        assert_eq!(split(upper.trim_end_matches("= "), lower, 70.866, "plain text").len(), 2);
+        assert_eq!(split(upper, lower, 100., "plain text").len(), 2);
+        assert_eq!(split(upper, lower, 70.866, "figure_caption").len(), 2);
+        assert_eq!(split("RI2 =", lower, 70.866, "plain text").len(), 1);
     }
 
     #[test]

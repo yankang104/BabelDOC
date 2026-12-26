@@ -23,7 +23,7 @@ You are an expert multilingual terminologist. Extract key terms from the text an
 3. Use minimal noun phrases (≤5 words unless a named entity). No generic academic nouns (e.g., model, case, property) unless part of a standard term.
 4. No mathematical items: variables (X1, a, ε), symbols (=, +, →, ⊥⊥, ∈), subscripts/superscripts, formula fragments, mappings (T: H1→H2), etc. Keep only natural-language concepts.
 5. Extract each term once. Keep order of first appearance.
-6. Read protected values inside the supplied <f> spans for context only. Each occurrence has its own ID, even when values match. Never extract the tags, their contents or <eq/> as terms.
+6. Read protected values inside the supplied <f> spans for context only. Each occurrence has its own ID, even when values match. Never extract the tags or their contents as terms.
 
 ### Translation Rules
 1. Use exact reference glossary translations when available.
@@ -220,12 +220,12 @@ fn reject_lone_variable_or_list_marker_as_glossary_input() {
 
 #[test]
 fn term_prompt_keeps_readable_formula_contents_for_context_only() {
-    let source = r#"The detection threshold is <f id="89">x &lt; y</f> near <eq/>."#;
+    let source = r#"The detection threshold is <f id="89">x &lt; y</f>."#;
     let batch = make_batch(0, vec![source.into()], 0, "zh", &[], &mut TrackingPage::default());
     let (rules, input) = batch.prompt.split_once("Input Text:\n```\n").unwrap();
     assert!(rules.contains("<f> spans") && !rules.contains("<f id="));
     assert!(rules.contains("for context only"));
-    assert!(rules.contains("<eq/>"));
+    assert!(!batch.prompt.contains("<eq/>"));
     assert!(!rules.contains("{1:"));
     assert_eq!(input.split_once("\n```").unwrap().0, source);
     assert_eq!(batch.prompt.matches("x &lt; y").count(), 1);
@@ -540,7 +540,10 @@ pub fn extract_document_facts(
         let unselected_page_before =
             selection_page_number > 1 && !selected_page(selection_page_number - 1);
         let unselected_page_after = !selected_page(selection_page_number + 1);
-        llm_only::mark_selection_edges(facts, unselected_page_before, unselected_page_after);
+        for (index, row) in facts.iter_mut().enumerate() {
+            (row.display_above, row.display_below) = math.adjacent_displays(number, index);
+        }
+        llm_only::mark_source_selection_edges(page, facts, unselected_page_before, unselected_page_after);
         for (index, (row, paragraph)) in facts.iter_mut().zip(page.paragraphs()).enumerate() {
             if row.non_prose { continue; }
             let non_prose = llm_only::non_prose_source(paragraph, math.is_display_part(number, index));
@@ -551,7 +554,6 @@ pub fn extract_document_facts(
                 continue;
             }
             row.source_page = Some(number);
-            (row.display_above, row.display_below) = math.adjacent_displays(number, index);
             let (mut parts, _) = paragraph_parts(paragraph, page.formulas(), number);
             for part in &mut parts {
                 if let ParagraphPart::Protected(marker) = part
@@ -562,13 +564,10 @@ pub fn extract_document_facts(
                     marker.assign_inline_id(id);
                 }
             }
-            let Some(mut input) = term_input(parts) else {
+            let Some(input) = term_input(parts) else {
                 row.unicode = None;
                 continue;
             };
-            if row.display_below.is_some() {
-                input.append_display();
-            }
             row.unicode = submitted_selected_text(
                 &input,
                 row.unselected_page_before,

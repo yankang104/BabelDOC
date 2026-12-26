@@ -105,6 +105,9 @@ pub(crate) fn period_ends_sentence(before: &str, after: &str) -> bool {
         .rsplit(|character: char| !character.is_alphabetic() && character != '.')
         .next()
         .unwrap();
+    if is_dotted_initialism(word) {
+        return false;
+    }
     if word.len() == 1 && word.starts_with(|character: char| character.is_ascii_uppercase()) {
         return false;
     }
@@ -136,6 +139,18 @@ pub(crate) fn period_ends_sentence(before: &str, after: &str) -> bool {
     )
 }
 
+fn is_dotted_initialism(word: &str) -> bool {
+    let mut parts = word.split('.');
+    let mut count = 0;
+    for part in &mut parts {
+        if part.len() != 1 || !part.as_bytes()[0].is_ascii_alphabetic() {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 pub fn caption_heading(text: &str) -> bool {
     static CAPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)^\s*(?:fig(?:ure)?\.?|table|图|表)\s*(?:[0-9]+[a-z]?|[ivxlcdm]+)\s*[:.：。]").unwrap()
@@ -155,9 +170,15 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
         return true;
     }
     if let Some(prefix) = end.strip_suffix('.') {
+        let last_word = prefix
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default();
         return !period_ends_sentence(prefix, "")
             && (start.starts_with(|symbol: char| symbol.is_lowercase() || symbol.is_numeric())
-                || start.starts_with('['));
+                || start.starts_with('[')
+                || (last_word.eq_ignore_ascii_case("i.i.d")
+                    && start.starts_with(char::is_uppercase)));
     }
     if end.ends_with(['?', '!', ':', ';', '。', '！', '？', '：', '；', '…']) {
         return false;
@@ -181,6 +202,32 @@ pub fn sentence_continues(left: &str, right: &str) -> bool {
     let acronym = !begins_with_parenthesized_label
         && first.chars().filter(|letter| letter.is_uppercase()).count() >= 2;
     (needs_object || acronym) && start.chars().any(char::is_lowercase)
+}
+
+#[cfg(test)]
+mod sentence_boundary_tests {
+    use super::{period_ends_sentence, sentence_continues};
+
+    #[test]
+    fn dotted_initialism_can_continue_into_an_uppercase_noun() {
+        let left = "We sample a standard i.i.d.";
+        let right = "Gaussian vector of length n.";
+        assert!(!period_ends_sentence("We sample a standard i.i.d", ""));
+        assert!(sentence_continues(left, right));
+    }
+
+    #[test]
+    fn ordinary_sentence_period_does_not_join_an_uppercase_next_sentence() {
+        assert!(period_ends_sentence("The method is tested", ""));
+        assert!(!sentence_continues("The method is tested.", "Gaussian vectors follow."));
+        assert!(!sentence_continues("They visited the U.S.", "However, they returned."));
+    }
+
+    #[test]
+    fn ordinary_lowercase_continuation_and_terminal_period_keep_existing_behavior() {
+        assert!(sentence_continues("The result depends on", "the sample size."));
+        assert!(!sentence_continues("The method is tested.", "the next experiment."));
+    }
 }
 
 fn publication_notice(text: &str) -> bool {

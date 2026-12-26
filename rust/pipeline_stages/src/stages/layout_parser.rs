@@ -1,4 +1,6 @@
 //! 0.6.4 model-box conversion and fallback lines. No Python objects or callbacks.
+mod numbered_formulas;
+
 use crate::shared::layout_helper::{decode_status_text, Layout, is_text_layout};
 use crate::{ProgressReporter, StageError};
 use babeldoc_ir::{
@@ -580,11 +582,12 @@ pub fn apply_model(document: &mut LayoutParserIrDocument, result: &PageResult) -
         }
     }
     if let Some(index) = result.index {
-        let layouts = regions.into_iter().enumerate().map(|(i, (label, bounds, detection))| {
+        let mut layouts: Vec<_> = regions.into_iter().enumerate().map(|(i, (label, bounds, detection))| {
             LayoutParserLayoutRegion::new(LayoutId(i as u32 + 1), box_value(bounds), label.to_owned(), detection)
         }).collect();
         let page = document.pages_mut().get_mut(index)
             .ok_or_else(|| StageError::failed("layout page index out of bounds"))?;
+        numbered_formulas::recover(&mut layouts, page.ungrouped_characters());
         page.set_layouts(layouts);
     }
     Ok(())

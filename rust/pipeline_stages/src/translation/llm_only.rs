@@ -42,6 +42,7 @@ fn illustration_sheet(rows: &[ParagraphFacts]) -> bool {
 fn interrupts_passage(row: &ParagraphFacts) -> bool {
     let label = row.layout_label.as_deref();
     row.title || is_list_item(label)
+        || matches!(label, Some("isolate_formula" | "formula_caption"))
         || matches!(label, Some("title" | "doc_title" | "paragraph_title" | "title_hybrid"))
         || (is_body(label) && !row.invisible_metadata && !row.non_prose
             && row.unicode.as_deref().is_none_or(|text| !caption_heading(text)))
@@ -69,15 +70,10 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
 }
 
 fn continues_body(left: &ParagraphFacts, right: &ParagraphFacts) -> bool {
-    if let Some(display) = left.display_below {
-        // A paragraph that follows one display and introduces another one is
-        // a new physical clause. Keep it as a separate passage item so prose
-        // cannot move across the first equation during passage reassembly.
-        if right.display_below.is_some() {
-            return false;
-        }
-        return right.display_above == Some(display)
-            && right.unicode.as_deref().is_some_and(super::math_context::explains_equation);
+    // Display glyphs stay on the source page. Prose may reorder within
+    // either side, but never across the equation itself.
+    if left.display_below.is_some() || right.display_above.is_some() {
+        return false;
     }
     super::paragraph_helpers::sentence_continues(
         left.unicode.as_deref().unwrap_or_default(), right.unicode.as_deref().unwrap_or_default(),
@@ -286,6 +282,8 @@ pub fn preserve_source_layout(label: Option<&str>) -> bool {
                     | "page_footer_hybrid"
                     | "affiliation"
                     | "algorithm_code"
+                    | "isolate_formula"
+                    | "formula_caption"
                     | "source_note"
             )
         )
@@ -377,7 +375,39 @@ fn body_candidate(p: &ParagraphFacts, author: bool) -> bool {
         && is_body(p.layout_label.as_deref())
 }
 
-pub fn mark_selection_edges(page: &mut [ParagraphFacts], before: bool, after: bool) {
+// The selected range may start at a short, distinctly styled run-in heading.
+// Its first sentence and the ensuing introduction belong to this page.
+fn starts_with_heading(paragraph: &StylesAndFormulasParagraph) -> bool {
+    use StylesAndFormulasParagraphContent::StyledSourceText;
+    let [StyledSourceText { value: heading }, StyledSourceText { value: body }, ..] =
+        paragraph.content().as_slice() else { return false; };
+    if heading.style() == body.style() || heading.characters().len() > 80 {
+        return false;
+    }
+    use crate::shared::layout_helper::CharacterLike;
+    let Some(head) = heading.characters().iter().map(CharacterLike::char_unicode_cow)
+        .collect::<Option<String>>() else { return false; };
+    let Some(title) = head.trim().strip_suffix('.') else { return false; };
+    title.starts_with(char::is_uppercase) && !title.contains(['.', ';', ','])
+        && (2..=8).contains(&title.split_whitespace().count())
+        && body.characters().iter().filter_map(CharacterLike::char_unicode_cow)
+            .find(|value| !value.trim().is_empty())
+            .is_some_and(|value| value.trim_start().starts_with(char::is_uppercase))
+}
+
+pub fn mark_source_selection_edges(
+    source: &StylesAndFormulasIrPage, page: &mut [ParagraphFacts], before: bool, after: bool,
+) {
+    mark_selection_edges(page, before, after);
+    if before && let Some((index, row)) = page.iter_mut().enumerate()
+        .find(|(_, row)| row.unselected_page_before)
+        && starts_with_heading(&source.paragraphs()[index])
+    {
+        row.unselected_page_before = false;
+    }
+}
+
+fn mark_selection_edges(page: &mut [ParagraphFacts], before: bool, after: bool) {
     let boundary = |row: &ParagraphFacts| {
         let label = row.layout_label.as_deref();
         row.title || is_list_item(label) || reference_layout(label)
@@ -386,12 +416,12 @@ pub fn mark_selection_edges(page: &mut [ParagraphFacts], before: bool, after: bo
     if before && let Some(first) = page.iter_mut().take_while(|row| !boundary(row))
         .find(|row| body_candidate(row, false))
     {
-        first.unselected_page_before = true;
+        first.unselected_page_before = first.display_above.is_none();
     }
     if after && let Some(last) = page.iter_mut().rev().take_while(|row| !boundary(row))
         .find(|row| body_candidate(row, false))
     {
-        last.unselected_page_after = true;
+        last.unselected_page_after = last.display_below.is_none();
     }
 }
 
@@ -457,7 +487,7 @@ pub(super) fn body_passages(
                 && matches!((left.box_x, right.box_x), (Some(first), Some(next)) if next - first > 40.0);
             let same_column = between.is_empty() && matches!((left.box_x, right.box_x),
                 (Some(first), Some(next)) if (next - first).abs() <= 40.0);
-            if (columns || same_column || left.display_below.is_some()) && continues_body(left, right) {
+            if (columns || same_column) && continues_body(left, right) {
                 connect(pair[0], pair[1]);
             }
         }
@@ -853,7 +883,7 @@ mod cross_column_tests {
     }
 
     #[test]
-    fn protected_body_interrupts_columns_and_displays_but_a_caption_or_equation_does_not() {
+    fn protected_body_and_equations_interrupt_columns_but_a_figure_caption_does_not() {
         let mut left = paragraph(7, "cross_column_body:0:start", "We measure the power and", 20., 40.);
         let mut right = paragraph(10, "cross_column_body:0:continuation", "neglect radiation.", 300., 560.);
         let mut middle = paragraph(8, "figure_caption", "Fig. 3. Multimode fiber.", 20., 580.);
@@ -874,12 +904,29 @@ mod cross_column_tests {
         assert!(!joined(&left, &middle, &right));
         // A numerator or denominator can retain the detector's plain-text label.
         middle.non_prose = true;
-        assert!(joined(&left, &middle, &right));
+        assert!(!joined(&left, &middle, &right));
         let pages = vec![vec![left.clone()], vec![middle.clone(), right.clone()]];
-        assert!(plan_body_batches(&pages, 1, None).iter().any(|plan| plan.joined));
-        middle.non_prose = false;
-        middle.layout_label = Some("isolate_formula".into());
-        assert!(joined(&left, &middle, &right));
+        assert!(plan_body_batches(&pages, 1, None).iter().all(|plan| !plan.joined));
+        for label in ["isolate_formula", "formula_caption"] {
+            middle.layout_label = Some(label.into());
+            assert!(preserve_source_layout(Some(label)));
+            assert!(interrupts_passage(&middle));
+        }
+    }
+
+    #[test]
+    fn only_a_display_between_fragments_blocks_a_continuation() {
+        let mut left = paragraph(1, "plain text", "We calculate the loss and", 20., 40.);
+        let mut right = paragraph(2, "plain text", "obtain the result.", 20., 610.);
+        left.display_above = Some(1);
+        right.display_below = Some(3);
+        assert!(continues_body(&left, &right));
+        right.display_above = Some(2);
+        assert!(!continues_body(&left, &right));
+        right.display_above = None;
+        right.display_below = None;
+        left.display_below = Some(2);
+        assert!(!continues_body(&left, &right));
     }
 
     #[test]

@@ -81,9 +81,19 @@ impl FormulaInput {
         self.inline_value().is_some_and(|value| {
             !value.trim().is_empty() && !UNREADABLE.is_match(&value)
                 && !value.chars().any(|ch| ch.is_control() || matches!(ch,
-                    '\u{fffd}' | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'
+                    '\u{fffc}' | '\u{fffd}' | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'
                     | '\u{100000}'..='\u{10fffd}'))
         })
+    }
+
+    /// U+FFFC is an object reference, never a transcription of the formula.
+    pub fn is_source_object(&self) -> bool {
+        self.encoded_inline_value() == Some("\u{fffc}")
+    }
+
+    pub fn bind_source_object(&mut self) {
+        self.token = format!("<f id=\"{}\">\u{fffc}</f>", self.id);
+        self.pattern = regex::escape(&self.token);
     }
 
     /// Bind a source occurrence before any request splitting or retries.
@@ -496,7 +506,9 @@ pub fn compose_input_text(parts: &[InputTextPart]) -> String {
                     if newline && output.strip_suffix(text).is_some_and(|left| {
                         crate::shared::layout_helper::split_word_at_line_end(left, text, next_text)
                     }) {
-                        output.pop();
+                        if crate::shared::layout_helper::is_discretionary_hyphen(text) {
+                            output.pop();
+                        }
                     } else if (distance >= median || newline) && !output.ends_with(' ') {
                         output.push(' ');
                     }
@@ -515,6 +527,27 @@ pub enum ParagraphPart<'source> {
 
 pub fn first_marker_id(paragraph: &StylesAndFormulasParagraph, absolute_page: usize) -> i64 {
     (paragraph.id().0 as i64) * 1000 + (absolute_page as i64) * 1_000_000 + 1
+}
+
+// A DOI can wrap exactly at the slash, leaving only its prefix in the protected
+// URL. Check the actual glyphs before adding a synthetic word boundary.
+fn wrapped_reference_doi(
+    origin: &ParagraphOrigin,
+    prefix: &[StylesAndFormulasCharacter],
+    suffix: &[StylesAndFormulasCharacter],
+) -> bool {
+    let ParagraphOrigin::DocumentText { raw_layout_label, .. } = origin else { return false };
+    if crate::shared::layout_helper::reference_entry_label(Some(raw_layout_label)).is_none() {
+        return false;
+    }
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:(?:https?://)?(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}/$").unwrap()
+    });
+    if !PREFIX.is_match(&raw_character_text(prefix)) { return false; }
+    let tail = raw_character_text(suffix);
+    tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && tail.bytes().any(|b| b.is_ascii_digit())
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._;()/:".contains(&b))
 }
 
 pub fn paragraph_parts<'source>(
@@ -536,6 +569,23 @@ pub fn paragraph_parts<'source>(
         Formula { id } if formulas.get(*id).continues_previous)) {
         let index = next_index;
         next_index += group.len();
+        // A graphic has no leading text glyph to carry the space. Scripted
+        // variables can also start after a real gap with no encoded space.
+        if index > 0 && let (StyledSourceText { value }, Formula { id }) = (&content[index - 1], &group[0])
+            && !*value.literal_reference()
+            && let Some(last) = value.characters().last()
+            && last.link_anchor_id().is_none()
+            && sf_char_text(last).ends_with(|c: char| c.is_ascii_alphabetic())
+        {
+            let left = last.bounding_box();
+            let right = &formulas.get(*id).bounding_box;
+            let em = left.y2 - left.y;
+            if em > 0. && right.x - left.x2 >= (em * 0.18).max(1.0)
+                && left.y < right.y2 && left.y2 > right.y
+            {
+                parts.push(ParagraphPart::Space);
+            }
+        }
         if index > 0
             && let Some(previous) = glyphs(index - 1).last()
             && let Some(current) = glyphs(index).first()
@@ -543,11 +593,24 @@ pub fn paragraph_parts<'source>(
             && current.bounding_box().y2 < previous.bounding_box().y
             && !sf_char_text(previous).ends_with(['-', '‐', '‑'])
             && !sf_char_text(current).starts_with([',', '.', ';', ')', ']'])
+            && !(sf_char_text(previous).ends_with('/')
+                && matches!((&content[index - 1], &group[0]), (Formula { .. }, StyledSourceText { .. }))
+                && wrapped_reference_doi(paragraph.origin(), glyphs(index - 1), glyphs(index)))
         {
             parts.push(ParagraphPart::Space);
         }
         let mut marker = match &group[0] {
             StyledSourceText { value } if !*value.literal_reference() => {
+                // A superscript can touch the conjunction after a quantity.
+                // Separate the words in the request only, never edit the PDF glyphs.
+                if index > 0 && let Formula { id } = &content[index - 1]
+                    && formulas.get(*id).expression.as_deref().is_some_and(|s| s.contains(|c: char| c.is_ascii_digit()))
+                    && value.characters().first().is_some_and(|ch| ch.link_anchor_id().is_none())
+                    && matches!(raw_character_text(&value.characters()[..value.characters().len().min(4)])
+                        .split_whitespace().next(), Some("and" | "or"))
+                {
+                    parts.push(ParagraphPart::Space);
+                }
                 let before_number = value.characters().last().is_some_and(|c| sf_char_text(c) == "_")
                     && matches!(content.get(next_index), Some(Formula { .. }))
                     && glyphs(next_index).first().is_some_and(|c| sf_char_text(c).starts_with(|v: char| v.is_ascii_digit()));
@@ -678,7 +741,8 @@ impl std::fmt::Display for MeasurementDifference {
 }
 
 impl TranslateInput {
-    pub fn append_display(&mut self) {
+    #[cfg(test)]
+    fn append_display(&mut self) {
         self.text.push_str(" <eq/>");
         self.placeholders.push(InputPlaceholder::Formula(FormulaInput {
             id: self.placeholders.last().map_or(1, |marker| marker.marker_id() + 1),
@@ -856,6 +920,7 @@ pub enum OutputError {
     UnknownMarker,
     InvalidBreak,
     InvalidDisplayPosition,
+    InvalidObjectOrder,
     MeasurementMismatch,
     InvalidReference,
     Unassigned,
@@ -876,6 +941,7 @@ impl OutputError {
             Self::UnknownMarker => "unknown_marker",
             Self::InvalidBreak => "invalid_passage_break",
             Self::InvalidDisplayPosition => "invalid_display_position",
+            Self::InvalidObjectOrder => "invalid_object_order",
             Self::MeasurementMismatch => "measurement_mismatch",
             Self::InvalidReference => "invalid_reference",
             Self::Unassigned => "unassigned_id",
@@ -1151,7 +1217,7 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
         return Err(OutputFailure::Marker { issue: OutputError::DuplicateMarker, index });
     }
     static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>|(?i:<\s*/?\s*f(?:[\s/][^<>]*>?|>|$))|\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:eq/|style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)"#).unwrap()
+        regex::Regex::new(r#"<f id="[1-9][0-9]*">[^<>]*</f>|(?i:<\s*/?\s*f(?:[\s/][^<>]*>?|>|$))|\{(?:v\d+|\d+:[^{}\r\n]*)\}|(?i:<\s*/?\s*(?:eq\b\s*/?\s*|style\b[^<>]*|b\d+\s*|ref-(?:part-)?\d+\s*/?\s*)>|<(?P<boundary>page|column)-break\b[^<>\r\n]*>?)"#).unwrap()
     });
     let mut literal_counts = std::collections::HashMap::<&str, usize>::new();
     for token in MARKER.find_iter(&input.text).map(|matched| matched.as_str()) {
@@ -1181,9 +1247,19 @@ fn marker_ranges(input: &TranslateInput, output: &str) -> Result<MarkerRanges, O
     markers.sort_unstable_by_key(|(range, _)| range.start);
     let mut cursor = 0;
     let mut previous_style = None;
+    let mut previous_object = None;
+    if output.matches('\u{fffc}').count() != input.text.matches('\u{fffc}').count() {
+        return Err(OutputFailure::Reply(OutputError::UnknownMarker));
+    }
     for (range, index) in &mut markers {
         if range.start < cursor {
             return Err(OutputFailure::Marker { issue: OutputError::InvalidStyle, index: *index });
+        }
+        if let InputPlaceholder::Formula(f) = &input.placeholders[*index] && f.is_source_object() {
+            if previous_object.is_some_and(|previous| previous > *index) {
+                return Err(OutputFailure::Marker { issue: OutputError::InvalidObjectOrder, index: *index });
+            }
+            previous_object = Some(*index);
         }
         if let InputPlaceholder::Rich(style) = &input.placeholders[*index] {
             if previous_style.is_some_and(|previous| previous > *index) {
@@ -1320,9 +1396,9 @@ pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> S
         rules.push("Read each inline <f> block for meaning. Translate only the text outside it.");
         rules.push("Copy each complete formula block exactly once with its original id, text, spaces and entities. Equal values with different ids are separate occurrences. Never merge them or repeat their values outside the blocks.");
         rules.push("Move whole blocks with their clauses when reordering. Keep each in the same input item and style span.");
-    }
-    if input.contains("<eq/>") {
-        rules.push("Each <eq/> stands for a displayed equation. Keep it once between the same clauses.");
+        if input.contains('\u{fffc}') || input.contains("\\ufffc") {
+            rules.push("A block containing the object replacement character (U+FFFC) points to a formula stored in the PDF. Preserve these blocks in their original relative order. Do not infer or spell out their contents.");
+        }
     }
     if has_context {
         rules.push("Use math_context for meaning only. Do not copy its contents.");
@@ -2150,6 +2226,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn physical_line_wrap_keeps_visible_hyphens_and_drops_soft_hyphens() {
+        let compose_wrapped = |left: &str, right: &str| {
+            let mut parts = left.chars().enumerate().map(|(index, character)| {
+                let x = index as f64;
+                InputTextPart::Character {
+                    text: character.to_string(),
+                    coords: Some((x, 10., x + 1., 20.)),
+                }
+            }).collect::<Vec<_>>();
+            parts.extend(right.chars().enumerate().map(|(index, character)| {
+                let x = index as f64;
+                InputTextPart::Character {
+                    text: character.to_string(),
+                    coords: Some((x, -1., x + 1., 9.)),
+                }
+            }));
+            compose_input_text(&parts)
+        };
+
+        assert_eq!(compose_wrapped("inverse-", "design"), "inverse-design");
+        assert_eq!(compose_wrapped("fine-", "tuning"), "fine-tuning");
+        assert_eq!(compose_wrapped("inverse\u{ad}", "design"), "inversedesign");
+    }
+
+    #[test]
+    fn wrapped_reference_doi_keeps_its_suffix_without_swallowing_word_spaces() {
+        use babeldoc_ir::{
+            BoundingBox, DebugId, Formula, LayoutId, ParagraphLayoutRole, RenderOrder,
+            SourceRenderMode, SourceVisibilitySignals, StylesAndFormulasCharacterPayload,
+            StylesAndFormulasParagraphContent as Part, StylesAndFormulasStyledSourceText,
+            UnicodeDecodeStatus,
+        };
+        let glyphs = |text: &str, bounds: BoundingBox| {
+            text.chars().map(|ch| StylesAndFormulasCharacter::new(
+                None, None, StyleId(0), bounds, RenderOrder::Original { order: 0, sub: 0 },
+                1., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: ch as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                    visual_bbox: bounds, scope: RenderScope::PageMainStream,
+                    render_mode: SourceRenderMode::Fill, visibility: SourceVisibilitySignals::default(),
+                },
+            )).collect()
+        };
+        let reference = "reference_entry:9:0";
+        let prefix = "https://doi.org/10.1109/";
+        let suffix = "CSNDSP60683.2024.10636389";
+        for (label, before, after, expected) in [
+            (reference, prefix, suffix, "https://doi.org/10.1109/CSNDSP60683.2024.10636389"),
+            (reference, prefix, " CSNDSP60683.2024.10636389", "https://doi.org/10.1109/ CSNDSP60683.2024.10636389"),
+            ("plain text", prefix, suffix, "https://doi.org/10.1109/ CSNDSP60683.2024.10636389"),
+            (reference, "https://example.org/", suffix, "https://example.org/ CSNDSP60683.2024.10636389"),
+            (reference, prefix, "Next author", "https://doi.org/10.1109/ Next author"),
+        ] {
+            let left = BoundingBox { x: 430., y: 314., x2: 524., y2: 324. };
+            let right = BoundingBox { x: 322., y: 302., x2: 450., y2: 312. };
+            let mut formulas = FormulaPool::new();
+            let id = formulas.push(Formula {
+                expression: Some(before.into()), continues_previous: false, bounding_box: left,
+                characters: glyphs(before, left), curves: vec![], forms: vec![],
+                x_offset: 0., y_offset: 0., x_advance: 0., protection_reasons: vec![],
+            });
+            let paragraph = StylesAndFormulasParagraph::new(
+                vec![], ParagraphId(0), ParagraphOrigin::DocumentText {
+                    debug_id: DebugId("test".into()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::OtherText { label: label.into() }, raw_layout_label: label.into(),
+                }, None, Some(StyleId(0)), vec![Part::Formula { id }, Part::StyledSourceText {
+                    value: StylesAndFormulasStyledSourceText::new(false, right, StyleId(0), glyphs(after, right)),
+                }], RenderScope::PageMainStream, Some(format!("{before} {after}")), false, false,
+                None, ParagraphOcrState::VisibleVector, None, None,
+            );
+            let (parts, _) = paragraph_parts(&paragraph, &formulas, 0);
+            let mut input = Vec::new();
+            for part in parts {
+                match part {
+                    ParagraphPart::Protected(marker) => {
+                        assert_eq!(marker.source_chars, before);
+                        assert_eq!(marker.composition_range, 0..1);
+                        input.push(InputTextPart::Text(marker.source_chars));
+                    }
+                    ParagraphPart::Space => input.push(InputTextPart::Text(" ".into())),
+                    ParagraphPart::Prose(_, value, _) => input.extend(character_fragments(value.characters())),
+                }
+            }
+            assert_eq!(compose_input_text(&input), expected, "{label} {before} {after}");
+        }
+    }
+
+    #[test]
     fn rejects_a_repeated_chinese_particle_and_accepts_a_corrected_reply() {
         let input = TranslateInput {
             text: r#"ci is the angle of the center of bin <f id="7">i</f>"#.into(),
@@ -2212,6 +2375,37 @@ mod tests {
             ParsedPart::Formula { composition_index: 3 },
             ParsedPart::Text("。".into()),
         ]));
+    }
+
+    #[test]
+    fn source_objects_replay_the_complete_range_in_order_without_duplicating_the_glyph() {
+        let mut left = inline_placeholder("", 31, 2, "", "formula image");
+        left.composition_range = 2..4;
+        left.bind_source_object();
+        let mut right = inline_placeholder("", 42, 6, "(cid:2)", "(cid:2)");
+        right.bind_source_object();
+        assert!(!left.has_readable_value() && !right.has_readable_value());
+        let a = left.token.clone();
+        let b = right.token.clone();
+        let row = TranslateInput {
+            text: format!("Compare {a} to {b}."),
+            placeholders: vec![InputPlaceholder::Formula(left), InputPlaceholder::Formula(right)],
+            original_tokens: vec![],
+        };
+        assert!(translation_rules(&row.text, &row.text, false).contains("U+FFFC"));
+        assert_eq!(parse_output(&row, &format!("比较{a}与{b}。")), Some(vec![
+            ParsedPart::Text("比较".into()),
+            ParsedPart::Formula { composition_index: 2 },
+            ParsedPart::Formula { composition_index: 3 },
+            ParsedPart::Text("与".into()),
+            ParsedPart::Formula { composition_index: 6 },
+            ParsedPart::Text("。".into()),
+        ]));
+        for wrong in [format!("比较{b}与{a}。"), format!("比较{a}。"), format!("比较{a}{a}与{b}。"),
+            format!("比较{a}与{b}。额外的\u{fffc}"), format!("比较{a}与{}。", b.replace("42", "43")),
+            format!("比较{a}与{}。", b.replace('\u{fffc}', "x"))] {
+            assert!(try_parse_output(&row, &wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -2336,6 +2530,20 @@ mod tests {
         assert!(checked_output(&input, r#"检查<f id="1">（四）</f>样品"#, false).is_err());
         let (output, _) = checked_output(&input, r#"检查<f id="1">(iv)</f>样品"#, false).unwrap();
         assert_eq!(output, r#"<f id="1">(iv)</f> 检查样品"#);
+    }
+
+    #[test]
+    fn invented_display_tags_are_rejected_but_source_literals_are_allowed() {
+        let mut input = TranslateInput {
+            text: "This gives".into(),
+            placeholders: Vec::new(),
+            original_tokens: Vec::new(),
+        };
+        for tag in ["<eq/>", "<eq />", "<EQ>", "</eq>"] {
+            assert!(checked_output(&input, &format!("可得{tag}"), false).is_err(), "{tag}");
+        }
+        input.text = "The literal <eq/> tag".into();
+        assert!(checked_output(&input, "字面标签 <eq/>", false).is_ok());
     }
 
     #[test]

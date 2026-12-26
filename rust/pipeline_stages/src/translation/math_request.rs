@@ -118,8 +118,7 @@ impl PassageMath {
             labels
         };
         scope.labels = labels(&item.input);
-        scope.adjacent = input.text[part.range.clone()].ends_with("<eq/>")
-            || (position == 0 && part.range.start == 0 && explains_equation(&prose))
+        scope.adjacent = (position == 0 && part.range.start == 0 && explains_equation(&prose))
             || (position + 1 == item.sources.len()
                 && part.range.end == input.text.len()
                 && introduces_equation(&prose));
@@ -178,7 +177,12 @@ impl ReadOnlyMath {
             if let Some(equations) = context["equations"].as_array() {
                 for equation in equations {
                     for line in equation["lines"].as_array().unwrap() {
-                        expressions.push(without_spaces(line.as_str().unwrap()));
+                        let value = without_spaces(line.as_str().unwrap());
+                        // An empty line or a lone punctuation mark cannot prove
+                        // that the model repeated a displayed equation.
+                        if !value.trim_matches(['.', ',', ';', ':', '(', ')', '[', ']', '{', '}']).is_empty() {
+                            expressions.push(value);
+                        }
                     }
                 }
             }
@@ -197,9 +201,18 @@ impl ReadOnlyMath {
 
     pub fn check(&self, input: &TranslateInput, reply: &str) -> Result<(), OutputError> {
         // Exclude only intact tokens. The output parser must see any changed value verbatim.
-        let translated = std::cell::LazyCell::new(|| without_spaces(&input.unmarked_text(reply)));
-        let source = std::cell::LazyCell::new(|| without_spaces(&input.unmarked_text(&input.text)));
+        let raw_reply = std::cell::LazyCell::new(|| input.unmarked_text(reply));
+        let raw_source = std::cell::LazyCell::new(|| input.unmarked_text(&input.text));
+        let translated = std::cell::LazyCell::new(|| without_spaces(&raw_reply));
+        let source = std::cell::LazyCell::new(|| without_spaces(&raw_source));
         let copied = |expression: &str| {
+            // A display row can be a single symbol or number. Match it as a
+            // token before compacting whitespace, never inside UV, 12, etc.
+            let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || matches!(c, 'Α'..='Ω' | 'α'..='ω');
+            if !expression.is_empty() && expression.chars().all(identifier) {
+                let count = |text: &str| text.split(|c| !identifier(c)).filter(|word| *word == expression).count();
+                return count(&raw_reply) > count(&raw_source);
+            }
             let copies = translated.matches(expression).count();
             copies > 0 && copies > source.matches(expression).count()
         };
@@ -282,6 +295,18 @@ mod tests {
         }));
         for changed in [r#"<f id="7">二维</f>边界框。"#, "{7:2D}边界框。"] {
             assert!(super::super::ordinary::try_parse_output(&input, changed).is_err());
+        }
+    }
+
+    #[test]
+    fn isolated_display_symbols_do_not_match_inside_an_unrelated_word_or_quantity() {
+        let contexts = [json!({"equations":[{"label":"(3)", "lines":["V", "2", "."]}]})];
+        let guard = ReadOnlyMath::from_contexts(&contexts);
+        let input = with_markers("The ultraviolet range has twelve bands.", &[]);
+        assert_eq!(guard.check(&input, "UV has 12 bands. Further results follow."), Ok(()));
+        assert_eq!(guard.check(&input, "检测到 UV 的频段。"), Ok(()));
+        for extra in ["额外的 V。", "额外的 2。"] {
+            assert_eq!(guard.check(&input, extra), Err(OutputError::CopiedMathContext));
         }
     }
 
