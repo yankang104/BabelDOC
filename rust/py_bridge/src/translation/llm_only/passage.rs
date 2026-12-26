@@ -303,6 +303,7 @@ impl PassageBatch {
     ) -> Option<Self> {
         let over_budget = |job: &ordinary::Job| {
             stage::is_body(job.layout_label.as_deref())
+                && !job.algorithm_row
                 && !job.is_reference()
                 && !job.vertical
                 && job.eligible
@@ -331,7 +332,7 @@ impl PassageBatch {
             let mut split = false;
             for (fragment, job) in jobs.iter().enumerate() {
                 let Some(input) = &job.input else { continue };
-                if input.text.chars().count() < min_length {
+                if !job.meets_min_length(&input.text, min_length) {
                     continue;
                 }
                 let (before, after) = selection_edges[fragment];

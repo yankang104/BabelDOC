@@ -214,13 +214,13 @@ class FormulaComparisonTest(IsolatedFormulaCacheTest):
 
         translator = Comparisons()
         result, text = layout.BodyQualityTest().run_pdf(
-            translator, [("Increase if x > 0 and decrease if x < 0.",)]
+            translator, [("Increase if f(x) > 0 and decrease if f(x) < 0.",)]
         )
         self.assertEqual(len(translator.inputs), 1)
         self.assertRegex(
             translator.inputs[0],
-            r'^Increase if <f id="[1-9][0-9]*">x &gt; 0</f> '
-            r'and decrease if <f id="[1-9][0-9]*">x &lt; 0</f>\.$',
+            r'^Increase if <f id="[1-9][0-9]*">f\(x\) &gt; 0</f> '
+            r'and decrease if <f id="[1-9][0-9]*">f\(x\) &lt; 0</f>\.$',
         )
         self.assertEqual(result.quality["outcome"], "complete")
-        self.assertEqual("".join(text.split()), "当x<0时减小，当x>0时增大。")
+        self.assertEqual("".join(text.split()), "当f(x)<0时减小，当f(x)>0时增大。")

@@ -174,9 +174,18 @@ class AutomaticCrossReferenceTest(unittest.TestCase):
             self.assertEqual(publisher.action, "https://example.org/interval")
             with pymupdf.open(source) as doc:
                 citation = doc[0].search_for("[1,2]")[0]
+                citation_with_transform_tolerance = pymupdf.Rect(
+                    citation.x0 - 0.001,
+                    citation.y0 - 0.001,
+                    citation.x1 + 0.001,
+                    citation.y1 + 0.001,
+                )
                 for link in (first, second):
                     self.assertEqual(link.action.page, 1)
-                    self.assertIn(link.area * doc[0].transformation_matrix, citation)
+                    self.assertIn(
+                        link.area * doc[0].transformation_matrix,
+                        citation_with_transform_tolerance,
+                    )
                 self.assertNotEqual(first.action, second.action)
 
     def test_wrapped_figure_at_sentence_end_keeps_both_mentions(self):

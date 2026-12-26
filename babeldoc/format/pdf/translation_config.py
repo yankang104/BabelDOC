@@ -330,6 +330,7 @@ class TranslationConfig:
         self.page_ranges = self.parse_pages(pages) if pages else None
         self.source_page_ranges = self.page_ranges
         self.source_page_count: int | None = None
+        self.source_selection_edges: dict[int, tuple[str | None, bool]] = {}
         self.debug = debug
         self.capture_stages = capture_stages
         self.capture_dir = Path(capture_dir) if capture_dir is not None else None

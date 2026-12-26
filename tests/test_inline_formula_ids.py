@@ -1,6 +1,7 @@
 """Exercise the Python registration callback without loading the native engine."""
 
 import copy
+import hashlib
 import sqlite3
 import tempfile
 import unittest
@@ -68,6 +69,29 @@ class InlineFormulaIdsTest(unittest.TestCase):
         (database,) = self.cache.iterdir()
         self.assertNotIn(b"Sensitive source text", database.read_bytes())
         self.assertNotIn(self.pdf.name.encode(), database.read_bytes())
+
+    def test_split_algorithm_step_does_not_reuse_a_layout_v2_id(self):
+        # Splitting two Sample instructions moved Normalize down one paragraph.
+        # The old position of its g now holds the second Sample distribution.
+        key = (12, 9, 1, 2)
+        (old_id,) = self.config().register_inline_formulas([key], [])
+        (database,) = self.cache.iterdir()
+        old_version = hashlib.sha256(self.pdf.read_bytes()).digest() + b"\x00layout-v2"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(
+                "UPDATE occurrences SET version = ? WHERE id = ?", (old_version, old_id)
+            )
+
+        (new_id,) = self.config().register_inline_formulas([key], [])
+        self.assertNotEqual(new_id, old_id)
+        self.assertEqual(self.config().register_inline_formulas([key], []), [new_id])
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT id FROM occurrences WHERE version = ?", (old_version,)
+                ).fetchall(),
+                [(old_id,)],
+            )
 
     def test_reserved_and_conflicting_batches_are_transactional(self):
         config = self.config()

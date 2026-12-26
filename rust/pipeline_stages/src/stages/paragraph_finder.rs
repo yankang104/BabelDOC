@@ -28,6 +28,9 @@ mod lists;
 mod page_roles;
 mod section_body;
 mod spacing;
+mod table_headers;
+#[cfg(test)]
+mod table_header_tests;
 pub(crate) use lists::list_marker_range;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.paragraph_finder";
@@ -87,6 +90,19 @@ fn char_scope(c: &ParagraphFinderCharacter) -> Option<&RenderScope> {
         ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } => Some(scope),
         ParagraphFinderCharacterPayload::SyntheticSpace { .. } => None,
     }
+}
+
+fn visible_source_ink(ch: &ParagraphFinderCharacter) -> Option<(&BoundingBox, &RenderScope)> {
+    use babeldoc_ir::SourceRenderMode;
+    let ParagraphFinderCharacterPayload::SourceGlyph {
+        visual_bbox: ink, scope, render_mode, visibility, ..
+    } = ch.payload() else { return None; };
+    if ink.x2 <= ink.x || ink.y2 <= ink.y || visibility.ca_zero || visibility.clipped
+        || visibility.occluded_by_bg || matches!(render_mode, SourceRenderMode::Invisible | SourceRenderMode::ClipOnly)
+    {
+        return None;
+    }
+    Some((ink, scope))
 }
 
 fn is_skipped_cid_122_125(c: &ParagraphFinderCharacter) -> bool {
@@ -899,7 +915,7 @@ pub fn process_with(
         colors: HashMap::new(),
     };
     let mut pf_pages = Vec::with_capacity(raw_pages.len());
-    let mut coverage = CropCoverage::default();
+    let mut coverage = TextCoverage::default();
     for page in raw_pages {
         context.check_cancelled()?;
         let mut page = process_page(
@@ -963,7 +979,7 @@ pub fn process_with(
                     })
             })
         });
-        if has_display_math || (coverage.cropped && !coverage.visible) {
+        if has_display_math || coverage.readable_table || (coverage.cropped && !coverage.visible) {
             return Ok(document.into_paragraph_finder(pf_pages));
         }
         return Err(StageError::ExtractText(
@@ -1214,7 +1230,8 @@ fn rejoin_clipped_text(paras: &mut Vec<WorkingParagraph>, layouts: &[ParagraphFi
 }
 
 #[derive(Default)]
-struct CropCoverage {
+struct TextCoverage {
+    readable_table: bool,
     cropped: bool,
     visible: bool,
 }
@@ -1243,6 +1260,11 @@ fn form_clips(page: &LayoutParserIrPage) -> HashMap<babeldoc_ir::XobjId, [f64; 4
     clips
 }
 
+fn is_table_region(label: &str) -> bool {
+    matches!(label, "table" | "table_text" | "table_cell" | "table_cell_hybrid" |
+        "wired_table_cell" | "wireless_table_cell" | "form_or_table_hybrid")
+}
+
 fn separate_table_caption(caption: &mut BoundingBox, table: &BoundingBox) {
     let center_x = (caption.x + caption.x2) / 2.;
     if !(table.x..=table.x2).contains(&center_x) { return; }
@@ -1261,7 +1283,7 @@ fn process_page(
     graphic_states: &mut GraphicStatePool,
     inputs: &mut ParagraphFinderInputs<'_>,
     palette: &mut Palette,
-    coverage: &mut CropCoverage,
+    coverage: &mut TextCoverage,
 ) -> Result<ParagraphFinderIrPage, StageError> {
     let mut pf_layouts: Vec<ParagraphFinderLayoutRegion> = std::mem::take(lp_page.layouts_mut())
         .into_iter()
@@ -1277,10 +1299,7 @@ fn process_page(
     let preserved_regions = pf_layouts.iter().filter(|region| {
         let label = region.class_name().as_str();
         matches!(label, "figure" | "image" | "figure_text" | "figure_text_hybrid")
-        || (inputs.config.preserve_table_text && matches!(label,
-            "table" | "table_text" | "table_cell" | "table_cell_hybrid" |
-            "wired_table_cell" | "wireless_table_cell" | "form_or_table_hybrid"
-        ))
+        || (inputs.config.preserve_table_text && is_table_region(label))
     }).map(|region| *region.bounding_box()).collect::<Vec<_>>();
     let clipped_lines = clipped_line_layouts(&pf_layouts, lp_page.cropbox());
     let text_boxes = pf_layouts
@@ -1392,6 +1411,19 @@ fn process_page(
         }
         characters.push(ch);
     }
+    // Check before moving characters. Fully clipped glyphs survive in the
+    // replay stream, but cannot account for visible content on another page.
+    if inputs.config.preserve_table_text && !coverage.readable_table {
+        coverage.readable_table = table_headers::has_readable_table(
+            &pf_layouts, &lp_page, crop, &characters, &pre_skipped,
+        );
+    }
+    let mut header_scopes = HashMap::new();
+    if inputs.config.preserve_table_text && !tables.is_empty() {
+        header_scopes = table_headers::preserved_rows(
+            &pf_layouts, &tables, lp_page.curves(), &characters, &pre_skipped,
+        );
+    }
     areas.sort_by(f64::total_cmp);
     let med = median(&areas);
 
@@ -1422,6 +1454,10 @@ fn process_page(
         let mut layout = layout.unwrap();
         if !*ch.vertical() && let Some(target)=clipped_lines.get(&layout.id) {layout=target.clone();}
         let b = char_visual(&ch)?;
+        if let Some(scope) = header_scopes.get(&layout.id) && char_scope(&ch) == Some(scope) {
+            skipped.push(ch);
+            continue;
+        }
         if inputs.config.preserve_table_text && let Some(caption) = table_captions.get(&layout.id)
             && tables.iter().any(|table| lh::table_owns_caption_edge_glyph(&b, caption, table))
         {
@@ -1685,11 +1721,20 @@ fn process_page(
             let id = ParagraphId((idx + 1) as u32);
             let mut link_destinations=p.lines.iter().flat_map(|line|line.characters()).filter_map(|ch|*ch.link_anchor_id()).filter(|id|*id<0).collect::<Vec<_>>();
             link_destinations.sort_unstable();link_destinations.dedup();
+            // Line kinds guide the split only. Preserve the row boundary without
+            // treating control words or comments as untranslatable source code.
+            let (layout_role, raw_layout_label) = match p.raw_layout_label.as_str() {
+                "algorithm_step" | "algorithm_code" | "algorithm_comment" => (
+                    ParagraphLayoutRole::OtherText { label: lh::ALGORITHM_ROW.into() },
+                    "plain text".into(),
+                ),
+                _ => (layout_role_from_label(&p.raw_layout_label), p.raw_layout_label),
+            };
             let origin = ParagraphOrigin::DocumentText {
                 debug_id: DebugId(p.debug_id),
                 layout_id: p.layout_id,
-                layout_role: layout_role_from_label(&p.raw_layout_label),
-                raw_layout_label: p.raw_layout_label,
+                layout_role,
+                raw_layout_label,
             };
             let content = p
                 .lines

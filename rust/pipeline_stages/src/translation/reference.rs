@@ -1,7 +1,7 @@
 //! Metadata, fragment markers, and link normalization for bibliography entries.
 
 use regex::Regex;
-use std::{ops::Range, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 /// The optional label can be localized, while the identifier keeps its source glyphs.
 pub struct InlineReference {
@@ -142,6 +142,65 @@ pub fn reference_title_range(text: &str) -> Option<Range<usize>> {
     Some(start..start + title.len())
 }
 
+// Keep the bibliography grammar in calendar order so a numeric month can
+// select the same spelling rules as a printed date.
+const MONTHS: [&str; 12] = [
+    "jan(?:uary)?", "feb(?:ruary)?", "mar(?:ch)?", "apr(?:il)?", "may", "jun(?:e)?",
+    "jul(?:y)?", "aug(?:ust)?", "sep(?:t(?:ember)?)?", "oct(?:ober)?", "nov(?:ember)?", "dec(?:ember)?",
+];
+const DAY: &str = r"(?:0?[1-9]|[12][0-9]|3[01])";
+
+fn day_and_month(day: &str, month: &str) -> String {
+    format!(r"(?:{day}\s+{month}\.?|{month}\.?\s+{day},?)\s+")
+}
+
+/// Exclude a localized month from the quantity check only when both complete
+/// inline tokens belong to that month in the source. Keep the reply intact.
+pub(super) fn measurement_date_text<'a>(source: &str, target: &'a str) -> Cow<'a, str> {
+    const YEAR_TOKEN: &str = r#"<f id="[1-9][0-9]*">[0-9]{4}</f>"#;
+    static DAY_TOKEN: LazyLock<String> = LazyLock::new(|| format!(r#"<f id="[1-9][0-9]*">{DAY}</f>"#));
+    static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"({YEAR_TOKEN})\s*年\s*(0?[1-9]|1[0-2])\s*月\s*({})\s*日", *DAY_TOKEN)).unwrap()
+    });
+    static ENGLISH: LazyLock<[Regex; 12]> = LazyLock::new(|| MONTHS.map(|month| {
+        let fields = day_and_month(&format!("({})", *DAY_TOKEN), &format!(r"(?i:\b{month})"));
+        Regex::new(&format!("{fields}({YEAR_TOKEN})")).unwrap()
+    }));
+    let mut prose = Cow::Borrowed(target);
+    if !target.contains('月') { return prose; }
+    for date in LOCAL.captures_iter(target) {
+        let (_, [year, month, day]) = date.extract();
+        let english = &ENGLISH[month.parse::<usize>().unwrap() - 1];
+        if english.captures_iter(source).any(|m| m.extract::<2>().1 == [day, year]) {
+            // Equal-width spaces preserve byte offsets for subsequent matches.
+            prose.to_mut().replace_range(date.get(2).unwrap().range(), &" ".repeat(month.len()));
+        }
+    }
+    prose
+}
+
+#[test]
+fn numeric_months_follow_their_day_and_year_markers() {
+    let day = r#"<f id="1">17</f>"#;
+    let year = r#"<f id="2">2023</f>"#;
+    let other_day = r#"<f id="3">17</f>"#;
+    let other_year = r#"<f id="4">2023</f>"#;
+    let source = format!("{day} Sept. {year} and December {other_day}, {other_year}, 9 mm");
+    let target = format!("{other_year}年12月{other_day}日和{year} 年 09 月 {day} 日，9 mm，新增 7");
+    let checked = measurement_date_text(&source, &target);
+    assert_eq!(checked, format!("{other_year}年  月{other_day}日和{year} 年    月 {day} 日，9 mm，新增 7"));
+    for unmatched in [
+        format!("{year}年12月{day}日"),
+        format!("{year}年9月{other_day}日"),
+        format!("{other_year}年9月{day}日"),
+        format!("{year}年9月"),
+        format!("{year}年9月17日"),
+        "需 9 个月".into(),
+    ] {
+        assert_eq!(measurement_date_text(&source, &unmatched), unmatched);
+    }
+}
+
 /// Source ranges to carry through a bibliography translation verbatim.
 pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
     static AUTHOR_FIRST: LazyLock<Regex> = LazyLock::new(|| {
@@ -167,10 +226,10 @@ pub fn reference_metadata_ranges(text: &str) -> Vec<Range<usize>> {
         let quantity = format!(r"\b\d+(?:[.,]\d+)?(?:\s*[-–—±]\s*\d+(?:[.,]\d+)?)?\s*-?{unit}");
         let link = r"(?i:(?:\bdoi:\s*)?(?:(?:https?://|www\.)[^\s<>]+|\b10\.\d{4,9}/[^\s<>]+))";
         let label = r"(?i:\b(?:art\.?\s+no|vol|no|pp?|article)(?:\.\s*|\s+))";
-        let month = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
-        let day = r"(?:0?[1-9]|[12][0-9]|3[01])";
-        let days = format!(r"{day}(?:\s*[–—-]\s*{day})?");
-        let date = format!(r"(?i:\b(?:{days}\s+{month}\.?\s+|{month}\.?\s+{days},?\s+|{month}(?:\.\s*|\s+))\d{{4}}[a-z]?\b)");
+        let month = format!("(?:{})", MONTHS.join("|"));
+        let days = format!(r"{DAY}(?:\s*[–—-]\s*{DAY})?");
+        let fields = day_and_month(&days, &month);
+        let date = format!(r"(?i:\b(?:{fields}|{month}(?:\.\s*|\s+))\d{{4}}[a-z]?\b)");
         let code = r"(?:[A-Z]\d+[-–—][A-Z]|[A-Za-z]\d{4,}|\d{4,}[A-Za-z])";
         let field = format!(
             r"(?:{label}(?:{code}|[A-Za-z]?\d+[A-Za-z]?)|\b{code})(?:\s*[–—-]\s*(?:{code}|\d+))*\b"

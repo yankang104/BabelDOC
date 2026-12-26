@@ -369,7 +369,9 @@ pub fn plan_passage_at_selection_edges(
                     markers: marker_start..marker_end,
                 });
             }
-            item.submitted = submitted;
+            // Every fragment belongs to the same sentence. A continuation
+            // cannot make a missing beginning on an omitted page complete.
+            item.submitted &= submitted;
         }
     }
     items
@@ -380,9 +382,23 @@ pub fn submitted_selected_text(
     unselected_page_before: bool,
     unselected_page_after: bool,
 ) -> Option<String> {
+    submitted_passage_text(&[input], unselected_page_before, unselected_page_after)
+}
+
+pub(super) fn submitted_passage_text(
+    inputs: &[&TranslateInput],
+    unselected_page_before: bool,
+    unselected_page_after: bool,
+) -> Option<String> {
     let mut submitted = String::new();
+    if !unselected_page_before && !unselected_page_after {
+        for input in inputs {
+            append_source(&mut submitted, &input.text);
+        }
+        return (!submitted.is_empty()).then_some(submitted);
+    }
     for item in plan_passage_at_selection_edges(
-        &[input],
+        inputs,
         unselected_page_before,
         unselected_page_after,
     ) {
@@ -426,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_page_does_not_submit_first_sentence_when_previous_page_is_unselected() {
+    fn confirmed_continuation_keeps_only_the_following_sentence_in_the_request() {
         let input = plain("As a result of the condition. The method succeeds.");
         let items = plan_passage_at_selection_edges(&[&input], true, false);
         assert_eq!(
@@ -437,6 +453,85 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["The method succeeds."]
         );
+    }
+
+    #[test]
+    fn selected_chain_cannot_readmit_an_incomplete_opening() {
+        let first = plain("of the measured");
+        let middle = plain("response across");
+        let last = plain("all samples. The detector was calibrated.");
+        let inputs = [&first, &middle, &last];
+        let selected = plan_passage_at_selection_edges(&inputs, true, false);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].sources.len(), 3);
+        assert!(!selected[0].submitted);
+        assert!(selected[1].submitted);
+        assert_eq!(selected[1].input.text, "The detector was calibrated.");
+        let whole = plan_passage(&inputs);
+        assert!(whole.iter().all(|item| item.submitted));
+        assert_eq!(whole[0].input.text, "of the measured response across all samples.");
+    }
+
+    #[test]
+    fn selected_page_submits_a_standalone_opening_to_translation_and_terms() {
+        for sentence in [
+            "7 observations were excluded.",
+            "p values were measured.",
+            "iPhones were used to record the measurements.",
+            "Spectrometers record spectra.",
+            "“The samples dried.”",
+            "测量已经完成。",
+            "As a result of the condition. The method succeeds.",
+        ] {
+            let input = plain(sentence);
+            let items = plan_passage_at_selection_edges(&[&input], false, true);
+            assert_eq!(items.len(), 1);
+            assert!(items[0].submitted, "{sentence}");
+            assert!(items[0].sources[0].covers_paragraph(&input));
+            assert_eq!(items[0].input.text, sentence);
+            assert_eq!(submitted_selected_text(&input, false, true).as_deref(), Some(sentence));
+        }
+    }
+
+    #[test]
+    fn selected_page_still_excludes_incomplete_openings_and_keeps_following_prose() {
+        for fragment in [
+            "of the parameters under investigation.",
+            "the measured values were stable.",
+            ", which agrees with the measurements.",
+            "The model was fitted using the central",
+            "The data are shown in Fig.",
+        ] {
+            assert_eq!(submitted_selected_text(&plain(fragment), true, false), None, "{fragment}");
+        }
+        let input = plain("The samples are dry. The value was calculated using the central");
+        let items = plan_passage_at_selection_edges(&[&input], false, true);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].submitted && !items[1].submitted);
+        assert_eq!(submitted_selected_text(&input, false, true).as_deref(), Some("The samples are dry."));
+    }
+
+    #[test]
+    fn opening_checks_visible_prose_and_keeps_the_joined_sentence_in_order() {
+        let mut left = plain("<i>The samples</i> are dry. We inspected the central");
+        left.placeholders.push(InputPlaceholder::Rich(RichInput {
+            id: 8,
+            composition_index: 0,
+            left: "<i>".into(),
+            right: "</i>".into(),
+            left_pattern: String::new(),
+            right_pattern: String::new(),
+            source_text: "The samples".into(),
+        }));
+        let right = plain("diameter of the beam. The last value was");
+        let items = plan_passage_at_selection_edges(&[&left, &right], false, true);
+        assert_eq!(items.len(), 3);
+        assert!(items[0].submitted && items[1].submitted && !items[2].submitted);
+        assert_eq!(items[0].input.text, "<i>The samples</i> are dry.");
+        assert_eq!(items[0].input.placeholders, left.placeholders);
+        assert_eq!(items[1].input.text, "We inspected the central diameter of the beam.");
+        assert_eq!(items[1].sources.iter().map(|s| s.fragment).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(items[2].input.text, "The last value was");
     }
 
     #[test]
@@ -537,6 +632,9 @@ mod tests {
         assert_eq!((joined.owner(0), joined.owner(1)), (0, 1));
         assert_eq!(joined.source_input(0, &left).placeholders, left.placeholders);
         assert_eq!(joined.source_input(1, &right).placeholders, right.placeholders);
+        let inputs = [&left, &right];
+        assert_eq!(submitted_passage_text(&inputs, false, false).unwrap(), format!("{} {}", left.text, right.text));
+        assert_eq!(submitted_passage_text(&inputs, true, false).unwrap(), format!("{} End.", joined.input.text));
     }
 
     #[test]

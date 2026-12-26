@@ -1,5 +1,5 @@
 use super::{StageError, TypesettingIrPage, ParagraphOrigin};
-use crate::shared::layout_helper::is_list_item;
+use crate::shared::layout_helper::{ALGORITHM_ROW, is_algorithm_row, is_list_item};
 use babeldoc_font_core::PrimaryFontFamily;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -203,6 +203,7 @@ pub(super) struct ParagraphPlan {
     pub preferred_scale: Option<f64>,
     pub alignment: Alignment,
     pub column_right: Option<f64>,
+    pub ruled_step: bool,
     pub single_line: bool,
 }
 
@@ -263,6 +264,21 @@ fn source_alignment(source: Rect, physical: &[Rect], column: Option<Rect>, size:
 
 fn rect(b: &babeldoc_ir::BoundingBox) -> Rect { (b.x, b.y, b.x2, b.y2) }
 
+// Pseudocode is split into many paragraphs, all owned by the original layout.
+// Only the matching pair of rules establishes a hard right edge for a step.
+fn ruled_step_right(page: &TypesettingIrPage, p: &babeldoc_ir::TypesettingParagraph, size: f64) -> Option<f64> {
+    let ParagraphOrigin::DocumentText { layout_id, .. } = p.origin() else { return None; };
+    let area = page.layouts().iter().find(|l| l.id() == layout_id)?.bounding_box();
+    let b = p.bounding_box().as_ref()?;
+    let tolerance = (0.5 * size).clamp(2., 6.);
+    if b.x < area.x - tolerance || b.x2 > area.x2 + tolerance
+        || b.y < area.y - tolerance || b.y2 > area.y2 + tolerance { return None; }
+    let paths = page.curves().iter().filter(|c| c.scope() == p.scope())
+        .map(|c| (c.bounding_box(), c.kind(), c.scope()));
+    let (_, top, bottom) = crate::shared::layout_helper::matching_rules(paths, area, tolerance, tolerance)?;
+    Some(top.x2.min(bottom.x2))
+}
+
 pub(super) fn page_plans(
     page: &TypesettingIrPage,
     visible_bounds: babeldoc_ir::BoundingBox,
@@ -279,6 +295,7 @@ pub(super) fn page_plans(
     let mut sizes = Vec::new();
     let records = page.paragraphs().iter().map(|p| {
         let label = match p.origin() {
+            origin if is_algorithm_row(origin) => ALGORITHM_ROW,
             ParagraphOrigin::DocumentText { raw_layout_label, .. } => raw_layout_label.as_str(),
             _ => "",
         };
@@ -293,7 +310,7 @@ pub(super) fn page_plans(
     let body_size = sizes.get(sizes.len() / 2).copied().unwrap_or(f64::INFINITY);
     let first_page = page_offset == 0 && page.page_number().0 == 0;
     let crop = rect(&visible_bounds);
-    records.into_iter().map(|(label, size, area, vertical, byline)| {
+    records.into_iter().zip(page.paragraphs()).map(|((label, size, area, vertical, byline), paragraph)| {
         let size = size.unwrap_or(10.);
         if byline {
             return ParagraphPlan {
@@ -322,7 +339,10 @@ pub(super) fn page_plans(
             ..Default::default()
         };
         if let Some(area) = area && !vertical {
-            if role.is_some() {
+            if label == ALGORITHM_ROW {
+                plan.column_right = ruled_step_right(page, paragraph, size);
+                plan.ruled_step = plan.column_right.is_some();
+            } else if role.is_some() {
                 let column = source_column(area, &columns, size, role == Some(Role::Title));
                 plan.column_right = column.map(|b| b.2.max(area.2));
                 if matches!(role, Some(Role::Title | Role::Heading | Role::Caption | Role::Footnote)) {

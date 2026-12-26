@@ -823,7 +823,11 @@ impl Parser {
                         let factor = 1. / 1000. * size;
                         let ll = [bbox[0] + b[0] * factor, bbox[1] + b[1] * factor];
                         let ur = [bbox[0] + b[2] * factor, bbox[1] + b[3] * factor];
-                        if (ur[0] - ll[0]) * (ur[1] - ll[1]) > 1. {
+                        // A real outline can be smaller than one square point. Using the
+                        // font-wide descent instead can move it onto another line.
+                        if ur[0] > ll[0] && ur[1] > ll[1]
+                            && ll.iter().chain(&ur).all(|v| v.is_finite())
+                        {
                             vb = [ll[0], ll[1], ur[0], ur[1]]
                         }
                     }
@@ -1100,4 +1104,59 @@ fn python_hypot(a: f64, b: f64) -> f64 {
 }
 fn is_space(s: &str) -> bool {
     crate::valid_text::is_space(s)
+}
+
+#[test]
+fn small_outlines_survive_font_reuse() {
+    use lopdf::{Stream, dictionary};
+
+    let mut pdf = Pdf::new();
+    let pages = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let content = pdf.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F 8 Tf 20 60 Td (. A) Tj ET".to_vec(),
+    ));
+    let kids: Vec<Object> = (0..2)
+        .map(|_| {
+            pdf.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "Contents" => content,
+            })
+            .into()
+        })
+        .collect();
+    pdf.set_object(pages, dictionary! {
+        "Type" => "Pages", "Kids" => kids, "Count" => 2,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F" => font } },
+    });
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+
+    for pages in [Some(vec![1]), None] {
+        let config = Config { pages, ..Config::default() };
+        let result = parse_loaded(pdf.clone(), config, &mut NoObserver).unwrap();
+        let page = result.document.pages().last().unwrap();
+        let chars = page.ungrouped_characters();
+        let ink = |index: usize| {
+            let ir::ParserCharacterPayload::SourceGlyph { visual_bbox, .. } = chars[index].payload();
+            *visual_bbox
+        };
+        // Helvetica period [87, 0, 191, 106] occupies less than one square point at 8 pt.
+        let dot = ink(0);
+        assert!((dot.x - 20.696).abs() < 1e-9, "{dot:?}");
+        assert!((dot.x2 - 21.528).abs() < 1e-9);
+        assert!((dot.y - 60.0).abs() < 1e-9);
+        assert!((dot.y2 - 60.848).abs() < 1e-9);
+        // A blank has no outline. Retain its fallback dimensions and the larger A's ink.
+        let space = ink(1);
+        if result.document.pages().len() == 1 {
+            assert!((space.y - 58.344).abs() < 1e-9); // Helvetica descent of -207.
+        }
+        assert!((space.y2 - space.y - 8.0).abs() < 1e-9);
+        assert!((space.x2 - space.x - 2.224).abs() < 1e-9);
+        assert!((ink(2).y2 - 65.744).abs() < 1e-9);
+    }
 }

@@ -296,7 +296,64 @@ pub fn publication_notice_fragments(page: &StylesAndFormulasIrPage) -> Vec<bool>
     protected
 }
 
-/// Text-only fallback for unlabelled publication furniture and bibliographies.
+/// A complete C-style block can arrive as one flattened body paragraph. Require
+/// both a parenthesized header and a terminated statement inside its braces.
+/// Quoted text and comments cannot supply structural punctuation.
+fn source_block(text: &str) -> bool {
+    if !text.ends_with('}') || !text.contains('{') || !text.contains(';') {
+        return false;
+    }
+    static LITERALS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"(?s)"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*.*?\*/|//[^\r\n]*"#,
+    ).unwrap());
+    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"^(?:[A-Za-z_]\w*(?:\s+|\s*[*&]+\s*))?[A-Za-z_]\w*\s*\(",
+    ).unwrap());
+    static STATEMENT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"^[A-Za-z_]\w*(?:\s*\([^;{}]*\)",                  // call
+        r"|\s+[-+]?\d[\w.]*",                                // operand literal
+        r"|(?:\s*\[[^;{}]+\])?\s*(?:\+\+|--|[-+*/%]?=[^=;{}][^;{}]*))$",
+    )).unwrap());
+    let code = LITERALS.replace_all(text, |m: &regex::Captures<'_>| {
+        if m[0].starts_with('/') { " " } else { "0" }
+    });
+    let code = code.trim_start();
+    let Some(header) = HEADER.find(code) else { return false; };
+    let code = &code[header.end() - 1..];
+    let mut delimiters = Vec::new();
+    let mut start = None;
+    let mut statement = false;
+    for (i, ch) in code.char_indices() {
+        match ch {
+            '(' => delimiters.push(')'),
+            '[' => delimiters.push(']'),
+            '{' => {
+                if start.is_none() && (!delimiters.is_empty() || !code[..i].trim_end().ends_with(')')) {
+                    return false;
+                }
+                delimiters.push('}');
+                start = Some(i + 1);
+            }
+            ')' | ']' | '}' => {
+                if delimiters.pop() != Some(ch) { return false; }
+                if ch == '}' {
+                    if !code[..i].trim_end().ends_with([';', '}', '{']) { return false; }
+                    if delimiters.is_empty() && i + 1 != code.len() { return false; }
+                    start = Some(i + 1);
+                }
+            }
+            ';' if delimiters.last() == Some(&'}') => {
+                if let Some(from) = start { statement |= STATEMENT.is_match(code[from..i].trim()); }
+                start = Some(i + 1);
+            }
+            _ if delimiters.is_empty() && !ch.is_whitespace() => return false,
+            _ => {}
+        }
+    }
+    statement && delimiters.is_empty()
+}
+
+/// Text-only fallback for unlabelled source blocks, publication furniture and bibliographies.
 /// Keep prose that merely mentions a URL, an institution or a funding agency.
 pub fn preserve_source_text(text: &str) -> bool {
     static METADATA: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
@@ -322,9 +379,32 @@ pub fn preserve_source_text(text: &str) -> bool {
     let without_format = text.contains(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'])
         .then(|| text.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], ""));
     let text = without_format.as_deref().unwrap_or(text).trim();
-    symbols_only(text) || publication_notice(text) || METADATA.is_match(text) || is_bibliography_block(text)
+    symbols_only(text) || source_block(text) || publication_notice(text) || METADATA.is_match(text) || is_bibliography_block(text)
         || (text.contains(',') && AFFILIATION.is_match(text)
             && !text.contains("received the ") && !text.contains("research interests"))
+}
+
+#[test]
+fn program_blocks_require_syntax_beyond_braces_and_semicolons() {
+    for text in [
+        "if (x < 0) { return -1; }",
+        "int choose(int x) { if (x < 0) { return -1; } return 0; }",
+        r#"while (ready()) { emit("};{"); }"#,
+        "for (i = 0; i < n; ++i) { values[i] += delta; }",
+        "void tick() { /* } */ counter++; }",
+    ] {
+        assert!(preserve_source_text(text), "{text}");
+    }
+    for text in [
+        "A = {x; x > 0}", "f(x) { x > 0; x < 1; }", "F(t) {a; b; c}", "F(t) {g(t); h(t)}",
+        "If x < 0, reject the sample.", "if x < 0 then", "end if",
+        "if (x < 0) { Reject the current sample; }", "if (x < 0) { reject(x) }",
+        "The code is if (x < 0) { return -1; }", "if (x < 0) { return -1; } in this case.",
+        "if (x < 0) { return -1;", "if (x < 0) { /* return -1; */ }",
+        r#"Show (x) { "call();" }"#, "F(x) { a; } followed by { b; }",
+    ] {
+        assert!(!preserve_source_text(text), "{text}");
+    }
 }
 
 /// Layout detectors sometimes merge a full bibliography column into plain text.
@@ -421,6 +501,23 @@ mod publication_notice_tests {
     }
 
     #[test]
+    fn program_blocks_stay_out_of_translation_and_terms_between_prose_rows() {
+        let doc = document(&[
+            ("plain text", "If the sample is negative, discard it.", 20., 280., 150., 10.),
+            ("plain text", "if (x < 0) { drop(x); }", 20., 200., 130., 10.),
+            ("plain text", "Keep the remaining samples.", 20., 260., 110., 10.),
+        ]);
+        let mut math = MathIndex::default();
+        math.add_document(&doc, 0);
+        let terms = term_extraction::extract_document_facts(&doc, &math, 0, &Default::default());
+        assert_eq!(terms[0].iter().map(|row| row.unicode.is_some()).collect::<Vec<_>>(), [true, false, true]);
+        let facts = llm_only::extract_paragraph_facts(&doc);
+        let sent = llm_only::plan_batches(&facts, 1).into_iter()
+            .flat_map(|batch| batch.paragraphs.into_iter().map(|id| id.index)).collect::<Vec<_>>();
+        assert_eq!(sent, [0, 2]);
+    }
+
+    #[test]
     fn split_copyright_is_absent_from_body_terms_and_context_without_changing_links() {
         let abstract_text = "Abstract: We investigate hollow-core fibers.";
         let doc = document(&[
@@ -435,7 +532,7 @@ mod publication_notice_tests {
         let mut math = MathIndex::default();
         math.add_document(&doc, 0);
         assert_eq!((0..6).filter(|&i| math.is_publication_notice(0, i)).collect::<Vec<_>>(), [1, 2, 3]);
-        let terms = term_extraction::extract_document_facts(&doc, &math, 0, |_| true);
+        let terms = term_extraction::extract_document_facts(&doc, &math, 0, &Default::default());
         let submitted = |page: &[llm_only::ParagraphFacts]| page.iter().enumerate()
             .filter_map(|(i, row)| row.unicode.as_ref().map(|_| i)).collect::<Vec<_>>();
         assert_eq!(submitted(&terms[0]), [0, 4, 5]);

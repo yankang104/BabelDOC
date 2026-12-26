@@ -7,6 +7,7 @@ edition = "2024"
 babeldoc-ir = { path = "../ir" }
 babeldoc-font-core = { path = "../font_core" }
 regex = "=1.13.1"
+unicode-normalization = "=0.1.25"
 aho-corasick = "=1.1.5"
 tiktoken-rs = "=0.12.1"
 serde_json = { workspace = true }

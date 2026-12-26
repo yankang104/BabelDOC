@@ -614,7 +614,8 @@ def test_read_only_display_equation_must_not_reappear_in_the_body():
                 assert '可得解' in text
 
 
-def translate_wrapped_reference(first, second, *, between=(), **options):
+def translate_wrapped_reference(first, second, *, between=(), expected_quality=None,
+                                expected_pdf=None, excluded=(), **options):
     from test_translation_layout import BodyQualityTest
 
     def translate_item(row, attempt):
@@ -622,15 +623,30 @@ def translate_wrapped_reference(first, second, *, between=(), **options):
                 .replace('Equation', '方程').replace('Eq.', '式').replace('trials', '次试验')
                 .replace('to obtain the result.', '得到结果。').replace('We stop.', '结束。'))
 
-    translator = PassageTranslator(translate_item)
+    prompts = []
+
+    class Recorder(PassageTranslator):
+        def llm_translate(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return super().llm_translate(prompt, **kwargs)
+
+    translator = Recorder(translate_item)
     sheets = [(first,), *between, (second, 'Q = kR'.ljust(52) + '(7)')]
-    result, text = BodyQualityTest().run_pdf(translator, sheets, layout=EquationLayout(), **options)
-    if options.get('pages'):
-        assert result.quality['pages'] == [int(page) for page in options['pages'].split(',')]
-        assert '(7)trialstoobtaintheresult.结束。' in ''.join(text.split())
-    else:
+    result, text = BodyQualityTest().run_pdf(
+        translator, sheets, layout=EquationLayout(), page_separator='\f', **options,
+    )
+    for prompt in prompts:
+        assert 'math_context' not in prompt and '<eq' not in prompt
+        assert 'Q=kR' not in ''.join(prompt.split())
+        assert all(phrase not in prompt for phrase in excluded)
+    if expected_quality is None:
         assert result.quality['unresolved'] == 0
+    else:
+        assert result.quality == expected_quality
+    if expected_pdf is None:
         assert '得到结果' in text
+    else:
+        assert [''.join(page.split()) for page in text.split('\f')] == expected_pdf
     return [row for request in translator.requests for row in request]
 
 
@@ -651,23 +667,41 @@ def test_wrapped_equation_reference_preserves_only_number_across_pages_and_parts
             assert 'We stop.' not in reference['input']
 
 
-def test_unrelated_trial_number_or_excluded_prefix_has_no_equation_context():
-    split = TranslationConfig.create_max_pages_per_part_split_strategy(1)
-    for strategy in (None, split):
-        for first, pages, between in [
-            ('Introduction. We calculate using', None, ()),
-            ('We calculate using Eq.', '2', ()),
-            ('We calculate using Equation', '1,3', [('Introduction.',)]),
-        ]:
-            rows = translate_wrapped_reference(
-                first, '(7) trials to obtain the result. We stop.', pages=pages, between=between,
-                split_strategy=strategy,
-            )
-            assert all('math_context' not in row for row in rows)
-            if pages:
-                assert [row['input'] for row in rows] == ['We stop.']
-            else:
-                assert any('trials' in row['input'] for row in rows)
+@pytest.mark.parametrize('split', [False, True], ids=['whole', 'one-page-parts'])
+def test_unrelated_trial_number_or_excluded_prefix_has_no_equation_context(split):
+    strategy = TranslationConfig.create_max_pages_per_part_split_strategy(1) if split else None
+    tail = '(7) trials to obtain the result. We stop.'
+    trials = r'\(<f id="[1-9][0-9]*">7</f>\) trials to obtain the result\.'
+    display = 'Q=kR(7)'
+
+    rows = translate_wrapped_reference(
+        'Introduction. We calculate using', tail, split_strategy=strategy,
+        expected_pdf=['引言。我们根据', '(7)次试验得到结果。结束。' + display],
+    )
+    introduction, joined, stop = rows
+    assert introduction['input'] == 'Introduction.' and stop['input'] == 'We stop.'
+    assert joined['layout_label'] == 'cross_page_sentence'
+    assert re.fullmatch('We calculate using ' + trials, joined['input'])
+
+    # The omitted page ends with the unfinished reference “Eq.”.
+    row, = translate_wrapped_reference(
+        'We calculate using Eq.', tail, pages='2', split_strategy=strategy,
+        excluded=('We calculate using', 'trials'),
+        expected_quality={'outcome': 'partial', 'translated': 0, 'unresolved': 1, 'pages': [2]},
+        expected_pdf=['WecalculateusingEq.', '(7)trialstoobtaintheresult.结束。' + display],
+    )
+    assert row['layout_label'] == 'plain text'
+    assert row['input'] == 'We stop.'
+
+    # The intervening page ends a sentence. Page 3 starts independently of page 1.
+    row, = translate_wrapped_reference(
+        'We calculate using Equation', tail, pages='1,3', between=[('Introduction.',)],
+        split_strategy=strategy, excluded=('We calculate using', 'Introduction.'),
+        expected_quality={'outcome': 'partial', 'translated': 1, 'unresolved': 1, 'pages': [1]},
+        expected_pdf=['WecalculateusingEquation', 'Introduction.', '(7)次试验得到结果。结束。' + display],
+    )
+    assert row['layout_label'] == 'plain text'
+    assert re.fullmatch(trials + r' We stop\.', row['input'])
 
 
 def test_separate_paragraph_keeps_equation_number_without_sending_the_display():

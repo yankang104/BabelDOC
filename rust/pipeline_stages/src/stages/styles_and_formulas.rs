@@ -31,27 +31,49 @@ mod inline_graphics;
 static TRANSLATABLE_FORMULA_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[, .]+$").expect("literal translatable punctuation regex")
 });
+const RELATION_SIGNS: &[char] = &['=', '<', '>', '≤', '≥', '≈', '≠'];
+// A PDF can decode a printed minus as a soft hyphen. It is a sign only
+// inside numeric syntax. Do not normalize source glyphs or prose hyphens.
+const EXPONENT: &str = r"(?:[Ee][+−\x{ad}-]?\d+)?";
+
+const POWER_OF_TEN: &str = r"10\s*(?:\^?\s*[−+\x{ad}-]\s*\d+|\^\s*\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)";
+const RELATION: &str = r"(?:<=|>=|!=|[=<>≤≥≈≠])";
+
+// A scalar relation in prose is translatable. Its type does not depend on
+// the length or capitalization of the name. Bind signs to numeric literals.
+static LABELED_VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let unit = crate::translation::ordinary::measurement_unit_pattern();
+    let scalar = format!(r"(?:[±+−\x{{ad}}-]\s*)?(?:\d+(?:,\d{{3}})*(?:\.\d+)?|\.\d+){EXPONENT}(?:\s*×\s*{POWER_OF_TEN})?");
+    regex::Regex::new(&format!(
+        r"\b(?P<label>[A-Za-z]+)(?:\s+\(\s*(?P<alias>\p{{L}})\s*\))?\s*(?P<op>{RELATION})\s*(?:(?P<value>{scalar}(?:\s*[±–—]\s*{scalar})?)(?:\s*{unit})?|[A-Za-z]+\b)"
+    )).unwrap()
+});
+
 static INLINE_PROTECTED_RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
-    let decimal = r"[+−±-]?\d+(?:,\d{3})*(?:\s*\.\s*\d+)?(?:[Ee][+−-]?\d+)?";
-    let power = r"10\s*(?:\^?\s*[−+-]\s*\d+|\^\s*\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)";
+    let decimal = format!(r"[+−±-]?\d+(?:,\d{{3}})*(?:\s*\.\s*\d+)?{EXPONENT}");
+    let power = POWER_OF_TEN;
     let unit = crate::translation::ordinary::measurement_unit_pattern();
     let product = format!(r"{decimal}\s*×(?:\s*(?:{power}|{decimal})(?:\s*{unit})?)?");
     let quantity = format!(r"{decimal}(?:\s*[±–—]\s*{decimal})?\s*{unit}");
-    let equation_quantity = format!(
-        r"(?:[\p{{L}}_][\p{{L}}\p{{N}}_]*(?:[₀₁₂₃₄₅₆₇₈₉]+)?\s*[=≈≤≥]\s*)?{quantity}"
-    );
     let bounded = r"(?i:(?:\b(?:min|max)\s*)?)[|∣]\s*[\p{L}\p{N}_]+(?:\s+[\p{L}\p{N}_]+)*\s*[|∣]";
     let relation = format!(r"{bounded}(?:\s*[=≈≤≥]\s*(?:{product}|{power}|{decimal}))?");
     regex::Regex::new(&format!(
-        r"{relation}|{product}|\b{power}|{equation_quantity}|[+−-]?\d+(?:,\d{{3}})*(?:\.\d+)?(?:[Ee][+−-]?\d+)?|[⁰¹²³⁴⁵⁶⁷⁸⁹]+",
+        r"{relation}|{product}|\b{power}|{quantity}|[+−-]?\d+(?:,\d{{3}})*(?:\.\d+)?{EXPONENT}|[⁰¹²³⁴⁵⁶⁷⁸⁹]+",
     ))
     .expect("protected inline formula runs")
 });
 static SERIES_SEPARATOR: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r",\s*(?:\.\s*\.\s*\.|…)\s*,").unwrap()
 });
+// Named operands are safe only when the entire paragraph is one assignment.
+// Allowing them in MATH_TERM would consume adjacent words in ordinary prose.
+static STANDALONE_ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let name = r"_*[A-Za-z][A-Za-z0-9_]*";
+    let operand = format!(r"[+−-]?(?:{name}|(?:\d+(?:\.\d+)?|\.\d+){EXPONENT})");
+    regex::Regex::new(&format!(r"^{name}\s*=\s*{operand}(?:\s*[-+−×*/∕÷·^]\s*{operand})*$")).unwrap()
+});
 static MATH_TERM: LazyLock<regex::Regex> = LazyLock::new(|| {
-    let number = r"\d+(?:,\d{3})*(?:\.\d+)?(?:[Ee][+−-]?\d+)?";
+    let number = format!(r"\d+(?:,\d{{3}})*(?:\.\d+)?{EXPONENT}");
     let letter = r"[A-Za-z\p{Greek}µΩℝℒℂℤℕ]";
     let variable = format!(r"[Δ∆δ]?{letter}(?:_\w+|\d+)?");
     let differential = r"d[flp-z\p{Greek}]";
@@ -70,9 +92,12 @@ static MATH_TERM: LazyLock<regex::Regex> = LazyLock::new(|| {
     let inner_product = format!(r"⟨\s*(?:{entry}|·)\s*,\s*(?:{entry}|·)\s*⟩");
     let product = format!(r"(?:{number})?(?:[A-Za-z]*[\p{{Greek}}µ]{letter}*|[A-Z][A-Za-z])");
     let operand = format!(r"(?:∆(?:{letter}\b)?|\b(?:{number}|[1-9]\d*D|{variable}|{product}|{differential}|lim)\b)[′″⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹₀-₉]*");
+    // In a chain the middle operand is bounded on both sides, even if its
+    // printed name would be an ordinary word elsewhere.
+    let chain = format!(r"\b{number}\s*{RELATION}\s*\p{{L}}+\s*{RELATION}\s*{entry}");
     let series = SERIES_SEPARATOR.as_str();
     regex::Regex::new(&format!(
-        r"{matrix}|{interval}|{mapping}|{indices}|{set}|{norm}|{inner_product}|{operand}|\b(?:arg\s*)?(?:min|max)\b|\b[A-Za-z]{{2,}}\(|\b(?:{FUNCTION_OPERATOR})\b|\b{letter}{{2}}[⁰¹²³⁴⁵⁶⁷⁸⁹]+|{series}|\.\s*\.(?:\s*\.)?|[()\[\],;…⟨⟩∥|√∑∏∫∂∇∞]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|<=|>=|!=|[-+−±×*/∕÷·^=<>≤≥≈≠∼∈∉⊂⊆←→]"
+        r"{chain}|{matrix}|{interval}|{mapping}|{indices}|{set}|{norm}|{inner_product}|{operand}|\b(?:arg\s*)?(?:min|max)\b|\b[A-Za-z]{{2,}}\(|\b(?:{FUNCTION_OPERATOR})\b|\b{letter}{{2}}[⁰¹²³⁴⁵⁶⁷⁸⁹]+|{series}|\.\s*\.(?:\s*\.)?|[()\[\],;…⟨⟩∥|√∑∏∫∂∇∞]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|<=|>=|!=|[-+−±×*/∕÷·^=<>≤≥≈≠∼∈∉⊂⊆←→]"
     )).expect("mathematical expression terms")
 });
 
@@ -298,7 +323,7 @@ fn protect_stacked_scripts(
 
 fn standalone_variable(text: &str, term: regex::Match<'_>, distinct_style: bool) -> bool {
     let symbol = term.as_str();
-    if symbol.starts_with(['Δ', '∆', 'δ', '{', '∥', '⟨', '[']) || symbol.contains('→')
+    if (symbol.starts_with(char::is_numeric) && symbol.matches(RELATION_SIGNS).count() >= 2) || symbol.starts_with(['Δ', '∆', 'δ', '{', '∥', '⟨', '[']) || symbol.contains('→')
         || (symbol.starts_with('(') && symbol.ends_with(')'))
         || (symbol.starts_with(char::is_numeric) && symbol.ends_with('D'))
     {
@@ -591,6 +616,19 @@ fn isolated_variable_style(characters: &[ParagraphFinderCharacter], start: usize
         && characters[end..].iter().find(visible).is_some_and(|glyph| glyph.style() != style)
 }
 
+// Both kinds of printed identifier must be one uninterrupted source run.
+fn contiguous_identifier_glyphs(glyphs: &[ParagraphFinderCharacter], styles: &StylePool) -> bool {
+    let Some(first) = glyphs.first() else { return false; };
+    let Some(size) = styles.get(*first.style()).font_size.filter(|size| *size > 0.) else { return false; };
+    let ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } = first.payload() else { return false; };
+    glyphs.iter().all(|ch| {
+        ch.style() == first.style() && ch.link_anchor_id() == first.link_anchor_id()
+            && !*ch.vertical() && ch.formula_layout_id().is_none()
+            && matches!(ch.payload(), ParagraphFinderCharacterPayload::SourceGlyph { scope: s, .. } if s == scope)
+            && (ch.bounding_box().y - first.bounding_box().y).abs() <= 0.05 * size
+    }) && glyphs.windows(2).all(|w| (w[1].bounding_box().x - w[0].bounding_box().x2).abs() < 0.12 * size)
+}
+
 fn named_identifiers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b(?:[A-Z][A-Za-z]+[0-9]+[A-Za-z]+|[1-9][0-9]{0,2}[Dd](?:[A-Z][A-Za-z]*)?)\b").unwrap()
@@ -614,35 +652,82 @@ pub fn is_named_identifier(text: &str) -> bool {
 // An underscore can join ordinary words. Only independent evidence of an
 // identifier warrants replaying the complete run instead of translating it.
 fn literal_identifier(left: &str, name: &str, right: &str) -> bool {
-    static CODE_CONTEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:file\s*name|parameter|variable|attribute|field|function|argument|identifier|key|flag|constant|directory|path)\s*(?:\(\s*)?(?:e\.g\.,?\s*)?$").unwrap()
-    });
-    static NUMBERED_COMPONENT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:layer|module|block|node|port|channel|sensor|device|unit)\s*\(?\s*$").unwrap()
-    });
-    static SET_VERB: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:set|setting|sets)\s+$").unwrap()
-    });
-    static TO_NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^\s+to\s+[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+−-]?\d+)?\b").unwrap()
-    });
     let before = left.trim_end();
     let after = right.trim_start();
-    let indexed = name.rsplit_once('_').is_some_and(|(_, tail)| tail.bytes().all(|b| b.is_ascii_digit()));
     let parts = name.split('_');
     let serial = parts.clone().count() >= 3 && parts.skip(1).all(|p| p.bytes().all(|b| b.is_ascii_digit()));
     let attached = left.ends_with(['/', '\\', '@']) || right.starts_with(['/', '\\', '@', '('])
         || right.strip_prefix('.').is_some_and(|s| s.starts_with(char::is_alphanumeric))
         || (before.ends_with('`') && after.starts_with('`'));
-    attached || name.starts_with("--") || name.contains('.')
-        || (SET_VERB.is_match(left) && TO_NUMBER.is_match(right))
-        || after.starts_with(['=', '≔']) || after.starts_with(":=") || CODE_CONTEXT.is_match(left)
-        || serial || (indexed && (NUMBERED_COMPONENT.is_match(left)
-            || (before.ends_with('(') && after.starts_with(')'))
-            || name.split('_').next().unwrap().contains(|c: char| c.is_ascii_digit())))
+    attached || name.starts_with("--") || name.starts_with("\u{ad}\u{ad}") || name.contains('.')
+        || after.starts_with(['=', '≔']) || after.starts_with(":=")
+        || serial
 }
 
+// Decide simple prose relations on the paragraph text. The byte ranges are
+// projected back onto the original lines before classifying any glyphs.
+#[derive(Debug)]
+struct RelationSpan {
+    span: Range<usize>,
+    label: Range<usize>,
+    value: Option<Range<usize>>,
+    alias: Option<Range<usize>>,
+    literal: bool,
+    boxed: bool,
+}
+
+// Parentheses can contain ordinary prose. Only treat a subsequent field as
+// part of a tuple when the group itself starts with a relation.
+fn in_expression_group(before: &str) -> bool {
+    let opening = ['(', '[', '{', '⟨'];
+    if before.ends_with(opening) { return true; }
+    if !before.ends_with([',', ';']) { return false; }
+    let Some((_, prefix)) = before.rsplit_once(opening) else { return false; };
+    !prefix.contains([')', ']', '}', '⟩'])
+        && LABELED_VALUE.find(prefix.trim_start()).is_some_and(|m| m.start() == 0)
+}
+
+fn relation_spans(text: &str) -> impl Iterator<Item = RelationSpan> + '_ {
+    LABELED_VALUE.captures_iter(text).filter_map(|field| {
+        let whole = field.get(0)?;
+        let before = text[..whole.start()].trim_end();
+        let right = &text[whole.end()..];
+        let after = right.trim_start();
+        let operator = |ch: char| "=<>≤≥≈≠+−±×*/∕÷·^-∈∉∑∏∫√∆".contains(ch);
+        let value = field.name("value").map(|v| v.range());
+        // An equality between symbolic operands can be an identity. A function,
+        // subscript, arithmetic expression or chain belongs to the math scanner.
+        if value.is_none() && (field.name("op")?.as_str() == "=" || right.starts_with('('))
+            || before.ends_with(operator) || after.starts_with(operator)
+            || in_expression_group(before) || before.ends_with([':', '|']) || after.starts_with(['}', ']'])
+            || SERIES_SEPARATOR.find(after).is_some_and(|m| m.start() == 0)
+            || right.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        { return None; }
+        let quoted = [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’'), ('`', '`')]
+            .iter().any(|&(l, r)| before.ends_with(l) && after.starts_with(r));
+        let stop = ['.', '!', '?', '。', '！', '？'];
+        let left = before.rsplit(stop).next().unwrap_or_default();
+        let right = after.split(stop).next().unwrap_or_default();
+        let standalone = !left.chars().chain(right.chars()).any(char::is_alphabetic);
+        Some(RelationSpan {
+            span: whole.range(), label: field.name("label")?.range(), value,
+            alias: field.name("alias").map(|a| a.range()), literal: quoted || standalone, boxed: false,
+        })
+    })
+}
+
+#[cfg(test)]
 fn extend_inline_protection(
+    characters: &[ParagraphFinderCharacter], is_formula: &mut [bool], is_corner_mark: &[bool],
+    styles: &StylePool, bibliography: bool, list_start: bool, regions: &[Range<usize>],
+    reasons: &mut [Vec<FormulaProtectionReason>],
+) {
+    let text = formula_text(characters).unwrap();
+    let fields = relation_spans(&text).collect::<Vec<_>>();
+    classify_inline_runs(characters, is_formula, is_corner_mark, styles, bibliography, list_start, regions, reasons, &fields);
+}
+
+fn classify_inline_runs(
     characters: &[ParagraphFinderCharacter],
     is_formula: &mut [bool],
     is_corner_mark: &[bool],
@@ -651,6 +736,7 @@ fn extend_inline_protection(
     list_start: bool,
     regions: &[Range<usize>],
     reasons: &mut [Vec<FormulaProtectionReason>],
+    fields: &[RelationSpan],
 ) {
     let mut text = String::new();
     let mut offsets = Vec::with_capacity(characters.len() + 1);
@@ -659,49 +745,31 @@ fn extend_inline_protection(
         text.push_str(character.char_unicode_cow().as_deref().unwrap_or_default());
     }
     offsets.push(text.len());
-    // A low ink box on a literal '_' is normal. It alone is not math evidence.
-    // Inspect source glyphs here, before '_' can also denote a rendered script.
+    // File, option and assignment syntax can identify a literal code span.
+    // Surrounding prose alone does not make a printed name a formula.
     if text.contains('_') && !bibliography {
         static IDENTIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
             // Match the printed option prefix and file suffixes before checking
             // the geometry of the entire run. A sentence-final dot stays prose.
-            regex::Regex::new(r"(?:--)?\b[A-Za-z][A-Za-z0-9]*(?:_+[A-Za-z0-9]+)+\b(?:\.[A-Za-z][A-Za-z0-9]*\b)*").unwrap()
+            regex::Regex::new(r"(?:--|\x{ad}\x{ad})?\b[A-Za-z][A-Za-z0-9]*(?:_+[A-Za-z0-9]+)+\b(?:\.[A-Za-z][A-Za-z0-9]*\b)*").unwrap()
         });
         for name in IDENTIFIER.find_iter(&text) {
             let start = offsets.partition_point(|offset| *offset < name.start());
             let end = offsets.partition_point(|offset| *offset < name.end());
             if offsets[start] != name.start() || offsets[end] != name.end()
-                || is_corner_mark[start..end].contains(&true) || end - start != name.len()
+                || is_corner_mark[start..end].contains(&true) || end - start != name.as_str().chars().count()
             { continue; }
-            let glyphs = &characters[start..end];
-            let first = &glyphs[0];
-            let Some(size) = styles.get(*first.style()).font_size.filter(|size| *size > 0.) else { continue; };
-            let ParagraphFinderCharacterPayload::SourceGlyph { scope, .. } = first.payload() else { continue; };
-            if glyphs.iter().all(|ch| {
-                ch.style() == first.style() && ch.link_anchor_id() == first.link_anchor_id()
-                    && !*ch.vertical() && ch.formula_layout_id().is_none()
-                    && matches!(ch.payload(), ParagraphFinderCharacterPayload::SourceGlyph { scope: s, .. } if s == scope)
-                    && (ch.bounding_box().y - first.bounding_box().y).abs() <= 0.05 * size
-            }) && glyphs.windows(2).all(|w| (w[1].bounding_box().x - w[0].bounding_box().x2).abs() < 0.12 * size) {
-                if literal_identifier(&text[..name.start()], name.as_str(), &text[name.end()..]) {
-                    is_formula[start..end].fill(true);
-                    static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
-                        regex::Regex::new(r"^\s*(?:=|:=|≔)\s*[+−-]?\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?\b").unwrap()
-                    });
-                    if let Some(value) = ASSIGNMENT.find(&text[name.end()..]) {
-                        let stop = offsets.partition_point(|o| *o < name.end() + value.end());
-                        if offsets[stop] == name.end() + value.end() && !is_corner_mark[end..stop].contains(&true) {
-                            is_formula[end..stop].fill(true);
-                        }
-                    }
-                } else {
-                    for (offset, byte) in name.as_str().bytes().enumerate() {
-                        let i = start + offset;
-                        if byte == b'_' && reasons[i].iter().all(|r| *r == FormulaProtectionReason::BboxMismatch) {
-                            is_formula[i] = false;
-                            reasons[i].clear();
-                        }
-                    }
+            if !contiguous_identifier_glyphs(&characters[start..end], styles)
+                || !literal_identifier(&text[..name.start()], name.as_str(), &text[name.end()..])
+            { continue; }
+            is_formula[start..end].fill(true);
+            static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+                regex::Regex::new(r"^\s*(?:=|:=|≔)\s*[+−-]?\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?\b").unwrap()
+            });
+            if let Some(value) = ASSIGNMENT.find(&text[name.end()..]) {
+                let stop = offsets.partition_point(|o| *o < name.end() + value.end());
+                if offsets[stop] == name.end() + value.end() && !is_corner_mark[end..stop].contains(&true) {
+                    is_formula[end..stop].fill(true);
                 }
             }
         }
@@ -775,6 +843,48 @@ fn extend_inline_protection(
         }
     }
     let mut math_text = std::borrow::Cow::Borrowed(text.as_str());
+    let boundary = |at| offsets.partition_point(|offset| *offset < at);
+    for field in fields {
+        let span = boundary(field.span.start)..boundary(field.span.end);
+        if offsets[span.start] != field.span.start || offsets[span.end] != field.span.end
+            || continues_overlaid_word(&characters[span.start..])
+            || regions.iter().any(|r| r.start < span.end && span.start < r.end)
+            || span.clone().any(|i| {
+                let alias = field.alias.as_ref().is_some_and(|a| a.contains(&offsets[i]));
+                is_corner_mark[i] || characters[i].link_anchor_id().is_some_and(|id| id > 0)
+                    || reasons[i].iter().any(|r| !matches!(r, FormulaProtectionReason::LayoutBox)
+                        && !(alias && *r == FormulaProtectionReason::FormulaFont))
+            })
+        { continue; }
+        let styled = !field.label.is_empty() && isolated_variable_style(characters,
+            boundary(field.label.start), boundary(field.label.end));
+        for i in span {
+            // An explicit layout region is authoritative, even for just one
+            // operand or sign. Do not infer the rest of a partially boxed run.
+            is_formula[i] = if field.boxed { has_formula_layout(&characters[i]) } else {
+                field.literal || styled || field.value.as_ref().is_some_and(|v| v.contains(&offsets[i]))
+            };
+            if !is_formula[i] { reasons[i].clear(); }
+        }
+        math_text.to_mut().replace_range(field.span.clone(), &"#".repeat(field.span.len()));
+    }
+    // A unary sign attached to a measured quantity starts that quantity.
+    // Exclude the preceding prose from the arithmetic scan (a ± b is binary).
+    if math_text.contains('±') {
+        static SIGNED_UNIT: LazyLock<regex::Regex> = LazyLock::new(|| {
+            let unit = crate::translation::ordinary::measurement_unit_pattern();
+            regex::Regex::new(&format!(r"±\s*\d+(?:\.\d+)?\s*(?:{unit}|◦[CF])")).unwrap()
+        });
+        for quantity in SIGNED_UNIT.find_iter(&text) {
+            let left = &text[..quantity.start()];
+            if (!left.trim().is_empty() && (!left.ends_with(char::is_whitespace) || !left.trim_end().ends_with(char::is_alphabetic)))
+                || math_text[quantity.range()].contains('#') { continue; }
+            let span = boundary(quantity.start())..boundary(quantity.end());
+            if characters[span.clone()].iter().any(has_formula_layout) { continue; }
+            is_formula[span].fill(true);
+            math_text.to_mut().replace_range(quantity.range(), &"#".repeat(quantity.len()));
+        }
+    }
     for reference in crate::translation::reference::inline_references(&text) {
         let mut range = reference.identifier;
         // A physical line can start with a body reference as well as a caption.
@@ -880,13 +990,13 @@ fn extend_inline_protection(
             is_formula[start..end].fill(true);
         }
     }
-    let mut measurement_text = std::borrow::Cow::Borrowed(text.as_str());
+    let mut measurement_text = std::borrow::Cow::Borrowed(math_text.as_ref());
     for (index, &script) in is_corner_mark.iter().enumerate().skip(1) {
         if script && text[offsets[index]..offsets[index + 1]].starts_with(|digit: char| digit.is_ascii_digit())
             && text[..offsets[index]].ends_with(char::is_alphabetic)
             && characters[index].bounding_box().y > characters[index - 1].bounding_box().y
         {
-            measurement_text.to_mut().replace_range(offsets[index]..offsets[index + 1], " ");
+            measurement_text.to_mut().replace_range(offsets[index]..offsets[index + 1], &" ".repeat(offsets[index + 1] - offsets[index]));
         }
     }
     let quantities = INLINE_PROTECTED_RUN.find_iter(&measurement_text).map(|matched| matched.range());
@@ -894,6 +1004,21 @@ fn extend_inline_protection(
     for run in quantities.chain(name) {
         let start = offsets.partition_point(|offset| *offset < run.start);
         let end = offsets.partition_point(|offset| *offset < run.end);
+        // A bare number between two letters of the same printed word is not
+        // a quantity. Never undo math, links, scripts or a measured unit.
+        if start > 0 && end < characters.len() && offsets[start] == run.start && offsets[end] == run.end
+            && text[run.clone()].bytes().all(|b| b.is_ascii_digit())
+            && text[..run.start].ends_with(|c: char| c.is_ascii_alphabetic())
+            && text[run.end..].starts_with(|c: char| c.is_ascii_alphabetic())
+            && !is_corner_mark[start..end].contains(&true)
+            && !is_formula[start - 1] && !is_formula[end] && reasons[start..end].iter().all(Vec::is_empty)
+            && !regions.iter().any(|r| r.start < end && start < r.end)
+            && characters[start].link_anchor_id().is_none_or(|id| id == 0)
+            && contiguous_identifier_glyphs(&characters[start - 1..=end], styles)
+        {
+            is_formula[start..end].fill(false);
+            continue;
+        }
         is_formula[start..end].fill(true);
     }
     let alphanumeric = |index: usize| {
@@ -958,6 +1083,7 @@ fn classify_characters_in_composition(
     bibliography: bool,
     list_start: bool,
     regions: &[Range<usize>],
+    fields: &[RelationSpan],
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
         return Ok((Vec::new(), first_is_bullet_so_far));
@@ -1002,10 +1128,13 @@ fn classify_characters_in_composition(
             .as_ref()
             .is_some_and(|id| formula_font_ids.contains(id));
         let vertical_formula = *character.vertical();
-        let bbox_mismatch = actual.x > visual.x2
-            || actual.x2 < visual.x
-            || actual.y > visual.y2
-            || actual.y2 < visual.y;
+        // Connector and dash punctuation can be drawn entirely below the
+        // baseline. A vertical ink offset alone says nothing about math.
+        static CONNECTOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"^[\p{Pc}\p{Pd}]$").unwrap()
+        });
+        let bbox_mismatch = actual.x > visual.x2 || actual.x2 < visual.x
+            || ((actual.y > visual.y2 || actual.y2 < visual.y) && !CONNECTOR.is_match(unicode));
         let mut is_formula = character_formula
             || font_formula
             || vertical_formula
@@ -1092,8 +1221,8 @@ fn classify_characters_in_composition(
     if !bibliography {
         protect_stacked_scripts(characters, &mut is_formula_tags, &mut corner_mark_flags, styles);
     }
-    extend_inline_protection(characters, &mut is_formula_tags, &corner_mark_flags, styles,
-        bibliography, list_start, regions, &mut char_reasons);
+    classify_inline_runs(characters, &mut is_formula_tags, &corner_mark_flags, styles,
+        bibliography, list_start, regions, &mut char_reasons, fields);
 
     Ok((
         is_formula_tags
@@ -1542,7 +1671,9 @@ fn linked_url_ranges(
 
 fn caption_panel_labels(text: &str) -> Vec<Range<usize>> {
     static LETTERS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^\s*[A-Za-z](?:\s*[,，]\s*[A-Za-z])*\s*$").unwrap()
+        let letter = r"[A-Za-z][′″‴'’]*";
+        let panel = format!(r"{letter}(?:\s*[-‐‑–—]\s*{letter})?");
+        regex::Regex::new(&format!(r"^\s*{panel}(?:\s*[,，]\s*{panel})*\s*$")).unwrap()
     });
     let mut openings = Vec::new();
     let mut labels = Vec::new();
@@ -1553,7 +1684,9 @@ fn caption_panel_labels(text: &str) -> Vec<Range<usize>> {
             continue;
         }
         if let Some((start, letters)) = openings.pop() {
-            if !text[..start].ends_with(char::is_alphanumeric) && LETTERS.is_match(&text[letters..offset]) {
+            if !text[..start].ends_with(char::is_alphanumeric)
+                && !text[end..].trim_start().starts_with(RELATION_SIGNS)
+                && LETTERS.is_match(&text[letters..offset]) {
                 labels.push(start..end);
             }
         } else if let Some((start, letter)) = text[..offset].char_indices().next_back()
@@ -1565,18 +1698,59 @@ fn caption_panel_labels(text: &str) -> Vec<Range<usize>> {
     labels
 }
 
-fn inline_label_ranges(lines: &[LocalComposition], preceding: Option<&str>, caption: bool) -> Vec<Vec<Range<usize>>> {
+#[derive(Default)]
+struct InlineLine {
+    protected: Vec<Range<usize>>,
+    relations: Vec<RelationSpan>,
+}
+
+fn inline_ranges(lines: &[LocalComposition], preceding: Option<&str>, caption: bool, styles: &StylePool) -> Vec<InlineLine> {
     let mut text = String::new();
     let mut positions = Vec::new();
+    let mut rows = Vec::new();
     for (row, line) in lines.iter().enumerate() {
         let LocalComposition::Line { characters, .. } = line else { continue };
         if row > 0 { text.push(' '); }
+        let start = text.len();
         for (index, glyph) in characters.iter().enumerate() {
             positions.push((text.len(), row, index, *glyph.link_anchor_id()));
             if let Some(symbol) = glyph.char_unicode_cow() { text.push_str(&symbol); }
         }
+        rows.push((row, start..text.len()));
     }
-    let mut ranges = vec![Vec::new(); lines.len()];
+    let mut ranges = (0..lines.len()).map(|_| InlineLine::default()).collect::<Vec<_>>();
+    if !caption && let [LocalComposition::Line { characters, .. }] = lines
+        && text.contains('=') && STANDALONE_ASSIGNMENT.is_match(text.trim())
+        && !characters.iter().any(|c| has_formula_layout(c) || c.link_anchor_id().is_some_and(|id| id > 0))
+        // Validate operands separately. Synthetic spaces between them are fine,
+        // but a raised index or a gap inside an apparent name breaks the run.
+        && characters.split(|c| !c.char_unicode_cow().is_some_and(|s|
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+            .all(|run| run.len() < 2 || contiguous_identifier_glyphs(run, styles))
+    {
+        ranges[0].protected.push(0..characters.len());
+        return ranges;
+    }
+    if text.contains(RELATION_SIGNS) {
+        for field in relation_spans(&text) {
+            let start = positions.partition_point(|p| p.0 < field.span.start);
+            let end = positions.partition_point(|p| p.0 < field.span.end);
+            let boxed = positions[start..end].iter().any(|&(_, row, i, _)| {
+                matches!(&lines[row], LocalComposition::Line { characters, .. } if has_formula_layout(&characters[i]))
+            });
+            for (row, line) in rows.iter().skip_while(|(_, r)| r.end <= field.span.start)
+                .take_while(|(_, r)| r.start < field.span.end) {
+                let clip = |r: &Range<usize>| {
+                    let pos = |i: usize| i.clamp(line.start, line.end) - line.start;
+                    pos(r.start)..pos(r.end)
+                };
+                ranges[*row].relations.push(RelationSpan {
+                    span: clip(&field.span), label: clip(&field.label), value: field.value.as_ref().map(clip),
+                    alias: field.alias.as_ref().map(clip), literal: field.literal, boxed,
+                });
+            }
+        }
+    }
     let prefix = preceding.filter(|left| continues_equation_reference(left, &text));
     let explicit = equation_mentions(&text, prefix);
     let mut include_label = |label: Range<usize>, needs_link: bool| {
@@ -1587,7 +1761,7 @@ fn inline_label_ranges(lines: &[LocalComposition], preceding: Option<&str>, capt
         }
         for run in positions[start..end].chunk_by(|left, right| left.1 == right.1) {
             let (_, row, first, _) = run[0];
-            ranges[row].push(first..run[run.len() - 1].2 + 1);
+            ranges[row].protected.push(first..run[run.len() - 1].2 + 1);
         }
     };
     for label in parenthesized_labels(&text) {
@@ -1736,10 +1910,9 @@ fn classify(
             attach_detached_math(&mut existing);
         }
         let mut protected_ranges = linked_url_ranges(&existing, &config.link_uris);
-        if !bibliography {
-            for (line, labels) in protected_ranges.iter_mut().zip(inline_label_ranges(&existing, preceding, caption)) {
-                line.extend(labels);
-            }
+        let inline = if bibliography { Vec::new() } else { inline_ranges(&existing, preceding, caption, page.styles()) };
+        for (line, info) in protected_ranges.iter_mut().zip(&inline) {
+            line.extend_from_slice(&info.protected);
         }
         for (index, comp) in existing.into_iter().enumerate() {
             let LocalComposition::Line {
@@ -1770,6 +1943,7 @@ fn classify(
                 bibliography,
                 list_item && index == 0,
                 &regions,
+                inline.get(index).map_or(&[], |info| info.relations.as_slice()),
             )?;
             if !bibliography {
                 protect_scripted_symbols(&characters, &mut tags, page, fonts);
@@ -2109,18 +2283,6 @@ fn linked_numeric_reference(characters: &[ParagraphFinderCharacter]) -> bool {
             .all(|ch| ch.is_ascii_digit() || ch.is_whitespace() || "[]()–—-.,;".contains(ch))
 }
 
-fn linked_numeric_source(character: &StylesAndFormulasCharacter) -> bool {
-    let Some(anchor) = *character.link_anchor_id() else {
-        return false;
-    };
-    let text = character.char_unicode_cow().unwrap_or_default();
-    !text.is_empty()
-        && *character.link_anchor_id() == Some(anchor)
-        && text.chars().all(|ch| {
-            ch.is_ascii_digit() || ch.is_whitespace() || "[]()–—-.,;".contains(ch)
-        })
-}
-
 fn translatable(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
@@ -2369,8 +2531,9 @@ fn run_styles(
                         let anchor = ch.link_anchor_id().filter(|id| *id > 0);
                         // Keep every text-link boundary attached to its source glyphs. A
                         // translated rich-text segment inherits this anchor in Translation.
-                        let literal = !(in_bibliography && anchor.is_some())
-                            && linked_numeric_source(&ch);
+                        // The source run already knows whether it is a numeric link.
+                        // Punctuation alone must not become a new formula occurrence.
+                        let literal = !in_bibliography && *value.literal_reference();
                         let link = if anchor.is_none()
                             && ch.char_unicode_cow().is_some_and(|text| text.trim().is_empty())
                         {
@@ -2794,25 +2957,26 @@ mod layout_regression_tests {
     }
 
     #[test]
-    fn underscore_names_require_code_or_numbered_component_context() {
+    fn words_with_connectors_need_structural_evidence_to_be_code() {
         for (text, expected) in [
             ("The CNN Model and dense layer with Softmax activation.", vec![]),
             ("Results_and_discussion. The output_layer.", vec![]),
             ("The CNN_Model.", vec![]),
-            ("A layer (Dense_3) with Softmax.", vec!["Dense_3"]),
+            ("A layer (Dense_3) with Softmax.", vec!["3"]),
             ("The file name (e.g., IMG_1550_9) is a label.", vec!["IMG_1550_9"]),
             ("Use random_state = 42 for the split.", vec!["random_state = 42"]),
             ("A method termed CNN_Model. Compare CNN_Model with the CNN model.", vec![]),
-            ("The RNN_Architecture uses a second block (Conv_7).", vec!["Conv_7"]),
-            ("Use the parameter batch_size and the identifier user_name.", vec!["batch_size", "user_name"]),
+            ("The RNN_Architecture uses a second block (Conv_7).", vec!["7"]),
+            ("Use the parameter batch_size and the identifier user_name.", vec![]),
             ("Use `output_layer` and `attention_head`.", vec!["`output_layer`", "`attention_head`"]),
             ("A caption with Sample_2 and Results_summary.", vec!["2"]),
+            ("Compare (Output_12) and Port_30 in a 1-dimensional array.", vec!["12", "30", "1"]),
             ("The feature x_i is an input.", vec!["x_i"]),
             ("Open raw_data.csv or log_45_6.tar.gz.", vec!["raw_data.csv", "log_45_6.tar.gz"]),
             ("Pass --max_depth and --batch_size=16 to the program.", vec!["--max_depth", "--batch_size=16"]),
-            ("Set learning_rate to 0.01.", vec!["learning_rate", "0.01"]),
+            ("Set learning_rate to 0.01.", vec!["0.01"]),
             ("Set learning_rate to a suitable value.", vec![]),
-            ("Use the identifier data__value.", vec!["data__value"]),
+            ("Use the identifier data__value.", vec![]),
         ] {
             let (styles, chars) = make_line(text);
             assert_eq!(protected_objects(styles, chars), expected, "{text}");
@@ -2821,14 +2985,20 @@ mod layout_regression_tests {
 
     #[test]
     fn low_ink_alone_does_not_turn_prose_into_math_or_freeze_connectives() {
-        let (styles, mut chars) = make_line("Review the training_data and ABC_Network.");
-        for c in &mut chars {
-            if matches!(c.payload(), ParagraphFinderCharacterPayload::SourceGlyph { decode: UnicodeDecodeStatus::Decoded { text }, .. } if text == "_")
-                && let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = c.payload_mut() {
-                visual_bbox.y = -2.; visual_bbox.y2 = -1.;
+        for text in ["Review the training_data and ABC_Network.", "Use field cloud_depth and parameter ocean_flow.",
+            "Read _prefix and suffix_ with a double__gap.", "Use charge-coupled sensors or air-cooled devices.",
+            "The variable Lower_Bound and the path Rain_Forest are discussed."] {
+            let (styles, mut chars) = make_line(text);
+            for ch in &mut chars {
+                if let ParagraphFinderCharacterPayload::SourceGlyph {
+                    decode: UnicodeDecodeStatus::Decoded { text }, visual_bbox, ..
+                } = ch.payload_mut() && (text == "_" || text == "-") {
+                    visual_bbox.y = -2.;
+                    visual_bbox.y2 = -1.;
+                }
             }
+            assert_eq!(protected_objects(styles, chars), Vec::<String>::new(), "{text}");
         }
-        assert!(protected_objects(styles, chars).is_empty());
         let (styles, chars) = make_line("1.5, and12.4");
         let mut protect = vec![true; chars.len()];
         let mut reasons = vec![vec![super::FormulaProtectionReason::FormulaFont]; chars.len()];
@@ -2894,7 +3064,7 @@ mod layout_regression_tests {
             (true, "Fiber at 1550nm. Journal A17-B, e4521, 76542Q (2018d).", ""),
             (false, "Compare UV2graph and Arc4Lab with a model.", "UV2graph|Arc4Lab"),
             (false, "Shown in Fig2B for 10 samples and12.4486 trials.", "2B|10|12.4486"),
-            (false, "Dens1ty of99.63% at20K In30V.", "1|99.63%|20K|30V"),
+            (false, "Dens1ty of99.63% at20K In30V.", "99.63%|20K|30V"),
         ] {
             let (styles, characters) = make_line(text);
             let mut protected = vec![false; characters.len()];
@@ -2905,6 +3075,54 @@ mod layout_regression_tests {
             let spans = marked.split('|').filter(|span| !span.is_empty()).collect::<Vec<_>>();
             assert_eq!(spans.join("|"), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn a_number_inside_a_continuous_word_is_not_a_separate_formula() {
+        for name in ["best1bin", "quill742beam", "mesh42to7grid", "Dens1ty", "word2Vec"] {
+            let (styles, chars) = make_line(&format!("Use {name} with 12 samples and 10nm."));
+            assert_eq!(protected_objects(styles, chars), ["12", "10nm"], "{name}");
+        }
+        let (styles, mut chars) = make_line("Read leaf12notes.");
+        for glyph in &mut chars["Read leaf".len()..] {
+            let b = *glyph.bounding_box();
+            let shifted = BoundingBox { x: b.x + 3., x2: b.x2 + 3., ..b };
+            glyph.set_bounding_box(shifted);
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() {
+                *visual_bbox = shifted;
+            }
+        }
+        assert_eq!(protected_objects(styles, chars), ["12"]);
+        let (styles, chars) = make_line("Read version 12.7 and 10nm at https://example.org/flux27band.");
+        assert_eq!(protected_objects(styles, chars), ["12.7", "10nm", "https://example.org/flux27band"]);
+    }
+
+    #[test]
+    fn a_script_link_or_break_does_not_establish_word_continuity() {
+        let text = "Use the best1bin strategy.";
+        let start = text.find("best1bin").unwrap();
+        let digit = start + 4;
+        for case in ["rise", "script", "linked digit", "linked word", "bibliography"] {
+            let (mut styles, mut chars) = make_line(text);
+            let bounds = *chars[digit].bounding_box();
+            match case {
+                "rise" => chars[digit].set_bounding_box(BoundingBox { y: 2., y2: 12., ..bounds }),
+                "script" => chars[digit].set_style(styles.push(CharacterStyle {
+                    graphic_state: GraphicStateId(0), font_key: Some("CMR7".into()), font_size: Some(7.),
+                })),
+                "linked digit" => chars[digit].set_link_anchor_id(Some(7)),
+                "linked word" => for glyph in &mut chars[start..start + 8] { glyph.set_link_anchor_id(Some(7)); },
+                _ => (),
+            }
+            let role = if case == "bibliography" { "reference_entry:9:0" } else { "plain text" };
+            let kept = protected_in_paragraph(styles, vec![chars], role);
+            assert!(!kept.iter().any(|part| part.contains("best1bin")), "{case} in {kept:?}");
+            if case != "bibliography" { assert!(kept.iter().any(|part| part.contains('1')), "{case} in {kept:?}"); }
+        }
+        let (styles, first) = make_line("Use the best1");
+        let (_, second) = make_line("bin strategy.");
+        assert!(!protected_in_paragraph(styles, vec![first, second], "plain text").iter()
+            .any(|part| part.contains("best1bin")));
     }
 
     #[test]
@@ -2937,6 +3155,142 @@ mod layout_regression_tests {
             let (styles, characters) = make_line(text);
             assert_eq!(protected_in_paragraph(styles, vec![characters], role).concat(), expected);
         }
+    }
+
+    #[test]
+    fn caption_panels_keep_both_ends_and_their_printed_primes() {
+        let text = "Images (a), (a′), (a′′), (a–c), (a′–c′), (a′′–c′′) and (D″–F″, h) show g(r,s).";
+        let (styles, chars) = make_line(text);
+        assert_eq!(protected_in_paragraph(styles, vec![chars], "figure_caption"),
+            ["(a)", "(a′)", "(a′′)", "(a–c)", "(a′–c′)", "(a′′–c′′)", "(D″–F″, h)", "g(r,s)"]);
+        for text in ["Plot f(a–c) separately.", "The delay (t) = 16 ms.", "Use (x + y) as the argument."] {
+            assert!(super::caption_panel_labels(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn one_condition_can_be_explanatory_quoted_or_mathematical() {
+        for name in ["x", "xx", "X", "rate", "RATE", "SNR", "Error"] {
+            for op in ["<", "<=", "≤", "≠", ">=", "≥", "=", "!="] {
+                for space in ["", " "] {
+                    let relation = format!("{name}{space}{op}{space}0");
+                    let (styles, chars) = make_line(&format!("If {relation}, print \"{relation}\"."));
+                    assert_eq!(protected_objects(styles, chars), ["0", &relation], "{relation}");
+                    let (styles, chars) = make_line(&relation);
+                    assert_eq!(protected_objects(styles, chars), [relation]);
+                }
+            }
+        }
+        for expression in ["0 < rate < 1", "0 < x < 1", "x₁ < 0", "x² < 0", "f(x) < 0", "x + y = 2"] {
+            let (styles, chars) = make_line(&format!("The proof uses {expression} throughout."));
+            assert_eq!(protected_objects(styles, chars), [expression]);
+        }
+        let (styles, mut chars) = make_line("If x < 0, stop.");
+        for glyph in &mut chars[3..8] { glyph.set_formula_layout_id(Some(babeldoc_ir::LayoutId(2))); }
+        assert_eq!(protected_objects(styles, chars), ["x < 0"]);
+    }
+
+    #[test]
+    fn standalone_assignment_keeps_named_operands_in_one_formula() {
+        for expression in ["counter = counter + 1", "total=subtotal+delta", "output = input",
+            "next_2 = prior_1 − 2.5e-3", "rate = 2 + 3", "R = f(x)"] {
+            let (styles, chars) = make_line(expression);
+            assert_eq!(protected_objects(styles, chars), [expression], "{expression}");
+        }
+    }
+
+    #[test]
+    fn standalone_assignment_does_not_capture_instructions_or_wrapped_prose() {
+        for text in ["Set rate = 2 + 3.", "Initialize counter = 0", "Set counter = counter + 1",
+            "counter = counter + 1 then stop", "If loss < tolerance, stop."] {
+            let (styles, chars) = make_line(text);
+            let spans = protected_in_paragraph(styles, vec![chars], "algorithm_step");
+            assert!(!spans.join("").contains(char::is_alphabetic), "{text}: {spans:?}");
+        }
+        let (styles, prefix) = make_line("Set");
+        let (_, tail) = make_line("rate = 2 + 3");
+        let spans = protected_in_paragraph(styles, vec![prefix, tail], "plain text");
+        assert!(!spans.join("").contains("rate"), "{spans:?}");
+    }
+
+    #[test]
+    fn standalone_assignment_respects_existing_boxes_links_and_captions() {
+        let (styles, mut chars) = make_line("output = input");
+        assert_eq!(protected_in_paragraph(styles.clone(), vec![chars.clone()], "figure_caption"), ["="]);
+        chars[0].set_link_anchor_id(Some(7));
+        assert_eq!(protected_objects(styles.clone(), chars.clone()), ["="]);
+        chars[0].set_link_anchor_id(None);
+        chars[7].set_formula_layout_id(Some(babeldoc_ir::LayoutId(3)));
+        assert_eq!(protected_objects(styles, chars), ["="]);
+    }
+
+    #[test]
+    fn prose_relations_follow_sentences_across_physical_lines() {
+        for (text, expected) in [
+            ("Images taken with reference wavelength (λ) = 1500 nm.", "1500"),
+            ("Stop when the current loss < tolerance.", ""),
+            ("Stop when the current x < 0.", "0"),
+            ("The measured temperature = 20 ± 1 °C.", "20 ± 1"),
+            ("The wavelength = 1450–1500 nm.", "1450–1500"),
+            ("Allow a ±1 °C deviation.", "±1 °C"),
+            ("Allow a ± 1 °C deviation.", "± 1 °C"),
+            ("We trained a subset (with validation split = 0.15).", "0.15"),
+            ("Selected data (where average error < 0.02) are shown.", "0.02"),
+            ("Set (s = 2, t = 9), then compare.", "(s = 2, t = 9)"),
+            ("The expression a ± b is unchanged.", "a ± b"),
+            ("Consider the following relation. x < 0", "x < 0"),
+        ] {
+            let (styles, chars) = make_line(text);
+            assert_eq!(protected_objects(styles.clone(), chars.clone()).join("|"), expected, "{text}");
+            if !text.contains(super::RELATION_SIGNS) { continue; }
+            for (i, _) in text.chars().enumerate().filter(|(_, c)| *c == ' ') {
+                // A value physically split in two has two source fragments. Check their
+                // original glyphs independently, without joining them into one tag.
+                let split = text.char_indices().nth(i).unwrap().0;
+                let start = text.find(expected).unwrap();
+                if expected != "20 ± 1" && (start..start + expected.len()).contains(&split) { continue; }
+                let rows = vec![chars[..i].to_vec(), chars[i+1..].to_vec()];
+                let parts = protected_in_paragraph(styles.clone(), rows, "plain text");
+                assert_eq!(parts.join(" "), expected, "{text} at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_layout_box_limits_inference_to_the_original_glyphs() {
+        for (span, expected) in [(5..6, "x"), (7..8, "<"), (9..10, "0"), (5..10, "x < 0")] {
+            let (styles, mut chars) = make_line("When x < 0, stop.");
+            for c in &mut chars[span] { c.set_formula_layout_id(Some(babeldoc_ir::LayoutId(3))); }
+            assert_eq!(protected_objects(styles, chars), [expected]);
+        }
+    }
+
+    #[test]
+    fn prose_relations_leave_the_operator_and_unit_for_translation() {
+        for (text, expected) in [
+            ("rate = 0.001, batch size = 20, and beta value = 0.9.", "0.001|20|0.9"),
+            ("The reference wavelength (λ) = 1500 nm.", "1500"),
+            ("The run (with mean = 4, deviation = 0.3) finished.", "4|0.3"),
+            ("The SNR = 10 dB and the amplitude = ±0.5.", "10|±0.5"),
+            ("The offset = ± 0.25 V.", "± 0.25"),
+            ("The threshold = 1.5 × 10⁻³ was used.", "1.5 × 10⁻³"),
+            ("A delay (t)=16ms, distance=−2.75 mm and speed <= 0.25 m/s.", "16|−2.75|0.25"),
+            ("Accept batches with loss ≤ 1.25e−3 or error < 0.01.", "1.25e−3|0.01"),
+            ("The tolerance = 1.5e\u{ad}3 or 1.5e-3.", "1.5e\u{ad}3|1.5e-3"),
+            ("A charge\u{ad}coupled device needs a time-of-flight sensor.", ""),
+            ("The reference wavelength = 1500 nm was used.", "1500"),
+            ("Use intensity≥-0.2 and count=1,024.", "-0.2|1,024"),
+            ("When x = 1550 nm, use g(t) = 4 and x_i = 3.", "1550|g(t) = 4|x_i = 3"),
+            ("If x < 0, stop. Otherwise check 0 ≤ t < 10.", "0|0 ≤ t < 10"),
+            ("Use random_state = 42 or --max_depth=16.", "random_state = 42|--max_depth=16"),
+            ("Use \u{ad}\u{ad}buffer_limit=8 for this run.", "\u{ad}\u{ad}buffer_limit=8"),
+        ] {
+            let (styles, chars) = make_line(text);
+            assert_eq!(protected_objects(styles, chars).join("|"), expected, "{text}");
+        }
+        let (styles, mut chars) = make_line("Check speed = 20 mm before continuing.");
+        for glyph in &mut chars[6..19] { glyph.set_formula_layout_id(Some(babeldoc_ir::LayoutId(2))); }
+        assert_eq!(protected_objects(styles, chars), ["speed = 20 mm"]);
     }
 
     #[test]
@@ -3017,9 +3371,21 @@ mod layout_regression_tests {
     }
 
     #[test]
+    fn algorithm_labels_do_not_grow_formula_boundaries() {
+        for text in ["Stop when e < 0.01", "Stop when loss < tolerance", "Discard batches with < 5 samples.",
+            "Keep samples with 0 < energy < cap.", "Initialize counter = 0", "Set x = 0 and continue."] {
+            let (styles, chars) = make_line(text);
+            let original = protected_objects(styles.clone(), chars.clone());
+            for role in ["algorithm_step", "algorithm_comment"] {
+                assert_eq!(protected_in_paragraph(styles.clone(), vec![chars.clone()], role), original, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn mathematical_conditions_keep_variables_operators_and_operands_together() {
         for (text, expected) in [
-            ("Increase U if x > 0 and decrease U if x < 0.", "U|x > 0|U|x < 0"),
+            ("Increase U if x > 0 and decrease U if x < 0.", "U|0|U|0"),
             ("Use E=mc² and y = (x + 2)/3.", "E=mc²|y = (x + 2)/3"),
             ("Use y = ((x + 2)/(x - 1))².", "y = ((x + 2)/(x - 1))²"),
             ("Set σ = √(x² + y²) or S = ∑(x_i - y_i)².", "σ = √(x² + y²)|S = ∑(x_i - y_i)²"),
@@ -3042,7 +3408,7 @@ mod layout_regression_tests {
             ("Compare x_i, y² and x₁.", "x_i|y²|x₁"),
             ("A method I use for a fiber’s FEM and XAI models.", ""),
             ("See Fig. B and Section V, then read C. Smith on X-ray images.", ""),
-            ("See, e.g., the values of U, i.e., for x > 0.", "U|x > 0"),
+            ("See, e.g., the values of U, i.e., for x > 0.", "U|0"),
             ("Compare x, y, U.", "x|y|U"),
             ("Bada, J.  L. & Protsch, R.  Proc.  natn.  Acad. Set  U.S.A", ""),
             ("Rumelhart, D. E., Hinton, G. E. & Williams, R. J. in Parallel", ""),
@@ -4035,11 +4401,11 @@ mod layout_regression_tests {
             ("The values are 0.950, 0.960 and 0.970.", "0.950|0.960|0.970"),
             ("Compare 1,3 and 7, then repeat.", "1|3|7"),
             ("The current I increases with U.", "I|U"),
-            ("When x = 1550 nm, the transmission increases.", "x = 1550 nm"),
+            ("When x = 1550 nm, the transmission increases.", "1550"),
             ("Use U = IR at 25 °C.", "U = IR|25 °C"),
             ("Measure 10 ± 0.5 mm, 5–10 GHz and 3.2 m/s².", "10 ± 0.5 mm|5–10 GHz|3.2 m/s²"),
             ("A device of 2.8 × 5.5 μm with a spacing of 7 × 10⁻³ m.", "2.8 × 5.5 μm|7 × 10⁻³ m"),
-            ("When x = 1,000, y = −3.25 and z = 95%, proceed.", "x = 1,000|y = −3.25|z = 95%"),
+            ("When x = 1,000, y = −3.25 and z = 95%, proceed.", "1,000|−3.25|95"),
             ("Use f(x,y), g(x,y) and h(x,y) separately.", "f(x,y)|g(x,y)|h(x,y)"),
             ("The functions f(x,y), g(x,y) and h(x,y) are evaluated separately.", "f(x,y)|g(x,y)|h(x,y)"),
         ] {
@@ -4110,7 +4476,7 @@ mod layout_regression_tests {
             }).collect::<Vec<_>>();
             let found = formulas.iter().map(|formula| formula_text(&formula.characters).unwrap()).collect::<Vec<_>>();
             assert_eq!(formulas.len(), 2, "{head} {tail}: {found:?}");
-            assert!(continues_inline_formula(formulas[0], formulas[1]).unwrap());
+            assert!(continues_inline_formula(formulas[0], formulas[1]).unwrap(), "{head} {tail}: {found:?}");
             assert_eq!(formula_text(&formulas[1].characters).unwrap(), lower, "{head} {tail}");
         }
     }
@@ -4349,4 +4715,3 @@ mod layout_regression_tests {
         assert!(is_formula[text.chars().count() - 1]);
     }
 }
-

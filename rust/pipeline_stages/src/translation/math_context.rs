@@ -46,8 +46,7 @@ pub fn inline_formula_keys(
             {
                 continue;
             }
-            // Use exactly the grouping used by both request builders, including
-            // continuations spanning multiple source compositions.
+            // Use the same source boundaries as the two request builders.
             for part in paragraph_parts(paragraph, page.formulas(), absolute_page).0 {
                 if let ParagraphPart::Protected(marker) = part {
                     let range = marker.composition_range;
@@ -1255,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn split_parts_share_absolute_inline_sources_and_grouped_composition_ranges() {
+    fn every_formula_including_a_continuation_keeps_its_own_source_key() {
         use crate::runtime::shared_context::SharedContextRoot;
         use babeldoc_ir::{
             DebugId, Formula, FormulaPool, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
@@ -1300,21 +1299,22 @@ mod tests {
         root.index_part(&document, 20);
         root.index_part(&document, 30);
         let first = inline_formula_keys(&document, 20);
-        assert_eq!(first, [(23, 2, 1, 3), (23, 2, 3, 4)]);
+        assert_eq!(first, [(23, 2, 1, 2), (23, 2, 2, 3), (23, 2, 3, 4)]);
         assert_eq!(root.math_index(&document).reserved_inline_ids(), [2]);
-        root.register_inline_formulas(&first, &[1, 3]).unwrap();
+        root.register_inline_formulas(&first, &[1, 3, 4]).unwrap();
         let terms = root.math_index(&document);
-        assert_eq!(terms.inline_id(23, 2, 1, 3), Some(1));
+        assert_eq!(terms.inline_id(23, 2, 1, 2), Some(1));
         let second = inline_formula_keys(&document, 30);
-        root.register_inline_formulas(&second, &[4, 5]).unwrap();
+        root.register_inline_formulas(&second, &[5, 6, 7]).unwrap();
         let body = root.math_index(&document);
-        assert_eq!(body.inline_id(23, 2, 1, 3), Some(1));
-        assert_eq!(body.inline_id(23, 2, 3, 4), Some(3));
-        assert_eq!(body.inline_id(33, 2, 1, 3), Some(4));
-        assert_eq!(body.inline_id(33, 2, 3, 4), Some(5));
-        assert_eq!(body.inline_id(23, 2, 1, 2), None);
+        for (page, ids) in [(23, [1, 3, 4]), (33, [5, 6, 7])] {
+            for (i, id) in ids.into_iter().enumerate() {
+                assert_eq!(body.inline_id(page, 2, i + 1, i + 2), Some(id));
+            }
+            assert_eq!(body.inline_id(page, 2, 1, 3), None);
+        }
         root.start_math_index(HashMap::new());
-        assert_eq!(root.math_index(&document).inline_id(23, 2, 1, 3), None);
+        assert_eq!(root.math_index(&document).inline_id(23, 2, 1, 2), None);
     }
 
     fn equation(label: &str, line: &str, baseline: f64) -> Equation {

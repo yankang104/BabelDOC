@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use babeldoc_font_core::FontFace;
 use babeldoc_ir::{
     BoundingBox, CharacterStyle, FormulaPool, GraphicOp, GraphicOpError, GraphicOpPool, GraphicState,
-    GraphicStatePool, LayoutId,
+    CurveKind, GraphicStatePool, LayoutId, RenderScope,
     LayoutParserLayoutRegion, ParagraphFinderCharacter, ParagraphFinderCharacterPayload,
     ParagraphFinderLayoutRegion, ParagraphFinderParagraph, ParagraphFinderParagraphContent,
     StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload, StylesAndFormulasLayoutRegion,
@@ -432,6 +432,34 @@ pub fn flat_curve_overlaps_box(curve_box: &BoundingBox, bounds: &BoundingBox) ->
     overlap / width >= 0.85 && middle >= bounds.y - 2.0 && middle <= bounds.y2 + 2.0
 }
 
+/// Find visible horizontal strokes at opposite edges of a layout. Detector
+/// bounds may be imprecise, but the two PDF paths must agree on both ends.
+/// Returns the common render scope, upper rule and lower rule, in that order.
+pub(crate) fn matching_rules<'a>(
+    curves: impl Iterator<Item = (&'a BoundingBox, &'a CurveKind, &'a RenderScope)> + Clone,
+    area: &BoundingBox,
+    x_tolerance: f64,
+    y_tolerance: f64,
+) -> Option<(&'a RenderScope, &'a BoundingBox, &'a BoundingBox)> {
+    if area.x2 <= area.x || area.y2 - area.y <= 2. * y_tolerance {
+        return None;
+    }
+    let rules = curves.filter(|(b, kind, _)| {
+        matches!(kind, CurveKind::Path { stroke_path: true, render_in_normal_mode: true, .. })
+            && (0.0..=0.5).contains(&(b.y2 - b.y)) && b.x2 > b.x
+            && (b.x - area.x).abs() <= x_tolerance && (b.x2 - area.x2).abs() <= x_tolerance
+    });
+    for (top, _, scope) in rules.clone().filter(|(b, _, _)| (b.y - area.y2).abs() <= y_tolerance) {
+        if let Some((bottom, _, _)) = rules.clone().find(|(b, _, s)| {
+            *s == scope && b.y2 < top.y && (b.y - area.y).abs() <= y_tolerance
+                && (b.x - top.x).abs() <= 1. && (b.x2 - top.x2).abs() <= 1.
+        }) {
+            return Some((scope, top, bottom));
+        }
+    }
+    None
+}
+
 pub fn calculate_y_iou_for_boxes(
     box1: &BoundingBox,
     box2: &BoundingBox,
@@ -549,6 +577,16 @@ const DEFAULT_LAYOUT_PRIORITY: &[&str] = &[
     "figure",
     "image",
 ];
+
+/// A physical row stays independent for layout and sentence planning, even
+/// though its paragraph and request both carry the normal plain-text label.
+pub const ALGORITHM_ROW: &str = "algorithm_row";
+
+pub fn is_algorithm_row(origin: &babeldoc_ir::ParagraphOrigin) -> bool {
+    matches!(origin, babeldoc_ir::ParagraphOrigin::DocumentText {
+        layout_role: babeldoc_ir::ParagraphLayoutRole::OtherText { label }, ..
+    } if label == ALGORITHM_ROW)
+}
 
 pub fn is_list_item(label: Option<&str>) -> bool {
     matches!(label, Some("list_item" | "list_item_hybrid"))

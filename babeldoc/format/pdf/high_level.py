@@ -32,6 +32,7 @@ from babeldoc.format.pdf.page_geometry import original_crops
 from babeldoc.format.pdf.pdf_links import PdfLinks
 from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.split_manager import SplitManager
+from babeldoc.format.pdf.split_manager import selection_edges
 from babeldoc.format.pdf.translation_config import TranslateResult
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.format.pdf.translation_config import TranslationSummary
@@ -595,6 +596,7 @@ def do_translate(
             return result
         if not (translation_config.skip_translation or translation_config.only_parse_generate_pdf):
             translation_config.bind_inline_formula_source(original_pdf_path)
+            translation_config.source_selection_edges = selection_edges(translation_config)
         run_context = create_document_run_context(translation_config)
         run_context.shared_context.start_math_index(links.internal_destinations())
         peak_memory_usage = 0

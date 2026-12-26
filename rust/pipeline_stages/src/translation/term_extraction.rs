@@ -2,8 +2,8 @@ use babeldoc_ir::StylesAndFormulasIrDocument;
 use super::{author_names, llm_only, paragraph_helpers::caption_heading};
 use super::{
     math_context::MathIndex,
-    ordinary::{InputPlaceholder, InputTextPart, ParagraphPart, TranslateInput, prose_fragments, compose_input_text, paragraph_parts},
-    passage::{append_source, submitted_selected_text},
+    ordinary::{InputPlaceholder, InputTextPart, ParagraphPart, TranslateInput, character_fragments, compose_input_text, paragraph_parts},
+    passage::{submitted_passage_text, submitted_selected_text},
 };
 use crate::translation::{
     glossary::Glossary,
@@ -232,6 +232,41 @@ fn term_prompt_keeps_readable_formula_contents_for_context_only() {
 }
 
 #[test]
+fn printed_underscores_are_source_text_even_with_wide_tracking() {
+    use babeldoc_ir::{BoundingBox, RenderOrder, RenderScope, SourceRenderMode, SourceVisibilitySignals,
+        StyleId, StylesAndFormulasCharacter, StylesAndFormulasCharacterPayload, StylesAndFormulasStyledSourceText,
+        UnicodeDecodeStatus};
+    use super::ordinary::inline_placeholder;
+    for (source, gap) in [
+        ("Delta_Index Layer_", 0.), ("Delta_Index Layer_", 2.5),
+        ("Results_and_discussion uses --max_depth with validation_set", 0.),
+        ("`sample_data` or random_state = 42", 0.),
+        ("https://a.org/word_list.pdf or a_b@example.org", 0.),
+        ("A_1, a_b, x_i, Dense_3, a__b, __name__", 0.),
+    ] {
+        let mut x = 0.;
+        let glyphs = source.chars().enumerate().map(|(i, ch)| {
+            if ch == '_' { x += gap; }
+            let b = BoundingBox { x, y: 0., x2: x + 5., y2: 10. };
+            x = b.x2 + if ch == '_' { gap } else { 0. };
+            StylesAndFormulasCharacter::new(None, None, StyleId(0), b,
+                RenderOrder::Original { order: i as i64, sub: 0 }, 1., false, None, false, None,
+                StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: ch as i64, decode: UnicodeDecodeStatus::Decoded { text: ch.to_string() },
+                    visual_bbox: b, scope: RenderScope::PageMainStream,
+                    render_mode: SourceRenderMode::Fill, visibility: SourceVisibilitySignals::default(),
+                })
+        }).collect();
+        let prose = StylesAndFormulasStyledSourceText::new(false,
+            BoundingBox { x: 0., y: 0., x2: x, y2: 10. }, StyleId(0), glyphs);
+        let input = term_input(vec![ParagraphPart::Prose(0, &prose),
+            ParagraphPart::Protected(inline_placeholder("", 7, 1, "42", "42"))]).unwrap();
+        let prefix = input.text.strip_suffix(r#"<f id="7">42</f>"#).unwrap();
+        assert_eq!(prefix.replace(' ', ""), source.replace(' ', ""));
+    }
+}
+
+#[test]
 fn one_unreadable_protected_value_excludes_the_whole_term_paragraph() {
     use super::ordinary::inline_placeholder;
     let parts = |last| vec![
@@ -243,8 +278,10 @@ fn one_unreadable_protected_value_excludes_the_whole_term_paragraph() {
     assert_eq!(term_input(parts("RI₂")).unwrap().text, r#"<f id="41">RI₂</f> <f id="87">RI₂</f>"#);
 }
 
-#[test]
-fn protected_body_still_separates_term_extraction_passages() {
+#[cfg(test)]
+fn term_test_document(
+    first: &[(&str, bool)], second: &[(&str, bool)], columns: bool,
+) -> StylesAndFormulasIrDocument {
     use babeldoc_ir::{
         BoundingBox, DebugId, Formula, FormulaPool, LayoutId, PageNumber, PageObjectId,
         PageOcrSignals, ParagraphId, ParagraphLayoutRole, ParagraphOcrState, ParagraphOrigin,
@@ -257,6 +294,11 @@ fn protected_body_still_separates_term_extraction_passages() {
     let page = |number, lines: &[(&str, bool)]| {
         let mut formulas = FormulaPool::new();
         let paragraphs = lines.iter().enumerate().map(|(index, &(text, unreadable))| {
+            let (bounds, label) = match (columns, index) {
+                (true, 0) => (BoundingBox { x2: 135., ..bounds }, "cross_column_body:1:start"),
+                (true, 1) => (BoundingBox { x: 165., ..bounds }, "cross_column_body:1:continuation"),
+                _ => (bounds, "plain text"),
+            };
             let characters = text.chars().map(|ch| StylesAndFormulasCharacter::new(
                 None, None, StyleId(0), bounds, RenderOrder::Original { order: 0, sub: 0 },
                 1., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
@@ -278,7 +320,7 @@ fn protected_body_still_separates_term_extraction_passages() {
             StylesAndFormulasParagraph::new(
                 vec![], ParagraphId(index as u32), ParagraphOrigin::DocumentText {
                     debug_id: DebugId(index.to_string()), layout_id: LayoutId(0),
-                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into(),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label.into(),
                 }, Some(bounds), Some(StyleId(0)), content, RenderScope::PageMainStream,
                 Some(text.into()), false, false, None, ParagraphOcrState::VisibleVector, None, None,
             )
@@ -288,18 +330,55 @@ fn protected_body_still_separates_term_extraction_passages() {
             Default::default(), formulas, vec![], vec![], vec![], paragraphs, vec![], vec![], vec![],
         )
     };
-    let left = "To find out the re-";
-    let right = "neglect the small amount of radiation.";
-    let document = StylesAndFormulasIrDocument::new(
-        vec![page(1, &[(left, false)]), page(2, &[("flectance at the interface.", true), (right, false)])],
+    StylesAndFormulasIrDocument::new(
+        vec![page(1, first), page(2, second)],
         vec![PageObjectId(1), PageObjectId(2)], Default::default(), Default::default(),
         Default::default(), Default::default(), Default::default(),
+    )
+}
+
+#[test]
+fn protected_body_still_separates_term_extraction_passages() {
+    let left = "To find out the re-";
+    let right = "neglect the small amount of radiation.";
+    let document = term_test_document(
+        &[(left, false)], &[("flectance at the interface.", true), (right, false)], false,
     );
-    let facts = extract_document_facts(&document, &MathIndex::default(), 0, |_| true);
+    let facts = extract_document_facts(&document, &MathIndex::default(), 0, &Default::default());
     assert_eq!(facts[0][0].unicode.as_deref(), Some(left));
     assert_eq!(facts[1][0].unicode, None);
     assert!(!facts[1][0].non_prose);
     assert_eq!(facts[1][1].unicode.as_deref(), Some(right));
+}
+
+#[test]
+fn selected_chain_excludes_entire_opening_from_terms_after_filtering() {
+    let edges = llm_only::SelectionEdges::from([(2, (Some("We measured the diameter".into()), false))]);
+    for prefix in [vec![], vec![("https://example.com", false)]] {
+        let mut left = prefix;
+        left.push(("of the optical", false));
+        let document = term_test_document(&left, &[("fibre. The detector was calibrated.", false)], false);
+        let extract = |selection| {
+            extract_document_facts(&document, &MathIndex::default(), 0, selection)
+                .into_iter().flatten().filter_map(|row| row.unicode).collect::<Vec<_>>()
+        };
+        assert_eq!(extract(&edges), ["The detector was calibrated."]);
+        assert_eq!(extract(&Default::default()), ["of the optical fibre. The detector was calibrated."]);
+    }
+}
+
+#[test]
+fn selected_chain_excludes_entire_unfinished_ending_from_terms() {
+    let lines = [("The fibre was dry. We recorded the", false), ("diameter of the", false)];
+    for (document, last_page) in [
+        (term_test_document(&lines[..1], &lines[1..], false), 3),
+        (term_test_document(&lines, &[], true), 2),
+    ] {
+        let edges = llm_only::SelectionEdges::from([(last_page, (None, true))]);
+        let facts = extract_document_facts(&document, &MathIndex::default(), 0, &edges);
+        assert_eq!(facts[0][0].unicode.as_deref(), Some("The fibre was dry."));
+        assert_eq!(facts.iter().flatten().filter(|row| row.unicode.is_some()).count(), 1);
+    }
 }
 
 #[test]
@@ -508,7 +587,7 @@ fn term_input(parts: Vec<ParagraphPart<'_>>) -> Option<TranslateInput> {
     for part in parts {
         match part {
             ParagraphPart::Space => fragments.push(InputTextPart::Text(" ".into())),
-            ParagraphPart::Prose(_, prose, before_number) => fragments.extend(prose_fragments(prose.characters(), before_number)),
+            ParagraphPart::Prose(_, prose) => fragments.extend(character_fragments(prose.characters())),
             ParagraphPart::Protected(marker) => {
                 if !marker.has_readable_value() {
                     return None;
@@ -530,21 +609,17 @@ pub fn extract_document_facts(
     doc: &StylesAndFormulasIrDocument,
     math: &MathIndex,
     page_offset: usize,
-    selected_page: impl Fn(usize) -> bool,
+    edges: &llm_only::SelectionEdges,
 ) -> Vec<Vec<TermParagraphFacts>> {
     let mut pages = llm_only::extract_paragraph_facts(doc);
+    // Keep the source text for boundary detection. Marked values are for the
+    // request only and may hide the actual beginning or end of a fragment.
+    let mut inputs = Vec::with_capacity(pages.len());
     for (facts, page) in pages.iter_mut().zip(doc.pages()) {
-        let number = page_offset
-            + page.page_number().0 as usize;
-        let selection_page_number = number + 1;
-        let unselected_page_before =
-            selection_page_number > 1 && !selected_page(selection_page_number - 1);
-        let unselected_page_after = !selected_page(selection_page_number + 1);
-        for (index, row) in facts.iter_mut().enumerate() {
-            (row.display_above, row.display_below) = math.adjacent_displays(number, index);
-        }
-        llm_only::mark_source_selection_edges(page, facts, unselected_page_before, unselected_page_after);
+        let number = page_offset + page.page_number().0 as usize;
+        let mut prepared = vec![None; facts.len()];
         for (index, (row, paragraph)) in facts.iter_mut().zip(page.paragraphs()).enumerate() {
+            (row.display_above, row.display_below) = math.adjacent_displays(number, index);
             if row.non_prose { continue; }
             let non_prose = llm_only::non_prose_source(paragraph, math.is_display_part(number, index));
             row.non_prose = non_prose || row.unicode.as_deref().is_some_and(caption_heading);
@@ -564,16 +639,12 @@ pub fn extract_document_facts(
                     marker.assign_inline_id(id);
                 }
             }
-            let Some(input) = term_input(parts) else {
+            prepared[index] = term_input(parts).filter(|input| !input.text.is_empty());
+            if prepared[index].is_none() {
                 row.unicode = None;
-                continue;
-            };
-            row.unicode = submitted_selected_text(
-                &input,
-                row.unselected_page_before,
-                row.unselected_page_after,
-            );
+            }
         }
+        inputs.push(prepared);
     }
     if let Some(first) = pages.first_mut().filter(|_| page_offset == 0 && doc.pages()[0].page_number().0 == 0) {
         let page = &doc.pages()[0];
@@ -585,15 +656,34 @@ pub fn extract_document_facts(
             for (index, _) in byline.rows { first[index].unicode = None; }
         }
     }
+    for (facts, page) in pages.iter_mut().zip(doc.pages()) {
+        let number = page_offset + page.page_number().0 as usize + 1;
+        llm_only::mark_source_selection_edges(page, facts, number, edges);
+    }
     let (passages, _) = llm_only::body_passages(&pages, |_, _| false);
     for chain in passages {
-        let mut sentence = String::new();
-        for part in &chain {
-            let fragment = pages[part.page][part.index].unicode.take().unwrap();
-            append_source(&mut sentence, &fragment);
-        }
         let first = chain[0];
-        pages[first.page][first.index].unicode = Some(sentence);
+        let last = chain.last().unwrap();
+        let fragments = chain.iter().map(|part| {
+            inputs[part.page][part.index].as_ref().expect("eligible term paragraph")
+        }).collect::<Vec<_>>();
+        let selected = submitted_passage_text(
+            &fragments,
+            pages[first.page][first.index].unselected_page_before,
+            pages[last.page][last.index].unselected_page_after,
+        );
+        for part in chain {
+            inputs[part.page][part.index] = None;
+            pages[part.page][part.index].unicode = None;
+        }
+        pages[first.page][first.index].unicode = selected;
+    }
+    for (row, input) in pages.iter_mut().flatten().zip(inputs.into_iter().flatten()) {
+        if row.unicode.is_some() && let Some(input) = input {
+            row.unicode = submitted_selected_text(
+                &input, row.unselected_page_before, row.unselected_page_after,
+            );
+        }
     }
     pages
 }

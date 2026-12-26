@@ -16,8 +16,8 @@ class InlineFormulaIds:
         with source.open("rb") as stream:
             self.source_digest = hashlib.file_digest(stream, "sha256").digest()
         # Bump when paragraph ordering or protected composition boundaries change.
-        # A v1 ordinal must never silently claim the ID of a different glyph range.
-        self._version = self.source_digest + b"\x00layout-v2"
+        # Splitting algorithm steps changes which glyphs occupy a v2 ordinal.
+        self._version = self.source_digest + b"\x00layout-v3"
         self._database = cache_folder / "inline_formula_ids.sqlite3"
 
     def register(self, keys: list[SourceKey], reserved: list[int]) -> list[int]:

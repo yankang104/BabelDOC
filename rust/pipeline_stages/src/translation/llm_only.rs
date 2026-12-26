@@ -41,7 +41,7 @@ fn illustration_sheet(rows: &[ParagraphFacts]) -> bool {
 
 fn interrupts_passage(row: &ParagraphFacts) -> bool {
     let label = row.layout_label.as_deref();
-    row.title || is_list_item(label)
+    row.title || row.algorithm_row || is_list_item(label)
         || matches!(label, Some("isolate_formula" | "formula_caption"))
         || matches!(label, Some("title" | "doc_title" | "paragraph_title" | "title_hybrid"))
         || (is_body(label) && !row.invisible_metadata && !row.non_prose
@@ -62,7 +62,7 @@ pub fn continues_across_pages(pages: &[Vec<ParagraphFacts>], a: ParagraphId, b: 
     }
     if !adjacent || pages[a.page][a.index + 1..].iter()
         .chain(&pages[b.page][..b.index]).any(interrupts_passage)
-        || [left, right].iter().any(|p| p.title || !is_body(p.layout_label.as_deref()))
+        || [left, right].iter().any(|p| p.title || p.algorithm_row || !is_body(p.layout_label.as_deref()))
     {
         return false;
     }
@@ -81,7 +81,7 @@ fn continues_body(left: &ParagraphFacts, right: &ParagraphFacts) -> bool {
 }
 
 const PROMPT_TEMPLATE: &str = r#"$role_block
-Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, signs and citations. Translate styled prose but leave code and protected values unchanged. Never invent tags.
+Translate all prose into fluent, professional $lang_out. $paragraph_rule Preserve meaning, data, units, numeric signs and citations. Translate styled prose but leave code and protected values unchanged. Never invent tags.
 $marker_rule
 Keep each protected occurrence in the same item. Never exchange IDs, even for identical values. Keep each style pair once around the corresponding translation, with its original <style id='id'> and </style> tags. Do not split, nest or repeat style spans.
 $special_rules
@@ -198,6 +198,7 @@ pub struct ParagraphFacts {
     pub debug_id: Option<String>,
     pub unicode: Option<String>,
     pub layout_label: Option<String>,
+    pub algorithm_row: bool,
     pub cid: bool,
     pub pure_numeric: bool,
     pub placeholder_only: bool,
@@ -238,6 +239,12 @@ pub struct BatchPlan {
     pub id: usize,
     pub paragraphs: Vec<ParagraphId>,
     pub token_count: usize,
+}
+
+/// A complete control row can be shorter than the prose cutoff (e.g. "else").
+/// Formula-only, numeric and invisible rows still go through the normal filters.
+pub fn meets_min_length(text: &str, minimum: usize, algorithm_row: bool) -> bool {
+    (algorithm_row && !text.trim().is_empty()) || text.chars().count() >= minimum
 }
 
 pub fn is_body(label: Option<&str>) -> bool {
@@ -281,7 +288,6 @@ pub fn preserve_source_layout(label: Option<&str>) -> bool {
                     | "page_footer"
                     | "page_footer_hybrid"
                     | "affiliation"
-                    | "algorithm_code"
                     | "isolate_formula"
                     | "formula_caption"
                     | "source_note"
@@ -326,6 +332,7 @@ pub fn paragraph_facts_from_ir(
         debug_id,
         unicode: paragraph.unicode().clone(),
         layout_label,
+        algorithm_row: crate::shared::layout_helper::is_algorithm_row(paragraph.origin()),
         cid: is_cid_paragraph(paragraph, formulas),
         pure_numeric: is_pure_numeric_paragraph(paragraph),
         placeholder_only: is_placeholder_only_paragraph(paragraph),
@@ -364,6 +371,7 @@ pub fn stage_total(pages: &[Vec<ParagraphFacts>]) -> usize {
 
 fn body_candidate(p: &ParagraphFacts, author: bool) -> bool {
     !p.invisible_metadata
+        && !p.algorithm_row
         && p.debug_id.is_some()
         && p.unicode
             .as_ref()
@@ -395,28 +403,40 @@ fn starts_with_heading(paragraph: &StylesAndFormulasParagraph) -> bool {
             .is_some_and(|value| value.trim_start().starts_with(char::is_uppercase))
 }
 
+// Keyed by 1-based original page number, even when the PDF is split. Left
+// text is local boundary evidence only and never enters a planned request.
+pub type SelectionEdges = std::collections::HashMap<usize, (Option<String>, bool)>;
+
 pub fn mark_source_selection_edges(
-    source: &StylesAndFormulasIrPage, page: &mut [ParagraphFacts], before: bool, after: bool,
+    source: &StylesAndFormulasIrPage, page: &mut [ParagraphFacts], number: usize, edges: &SelectionEdges,
 ) {
-    mark_selection_edges(page, before, after);
-    if before && let Some((index, row)) = page.iter_mut().enumerate()
-        .find(|(_, row)| row.unselected_page_before)
+    let Some((previous, after)) = edges.get(&number) else { return; };
+    mark_selection_edges(page, previous.as_deref(), *after);
+    if let Some((index, row)) = page.iter_mut().enumerate().find(|(_, row)| row.unselected_page_before)
         && starts_with_heading(&source.paragraphs()[index])
     {
         row.unselected_page_before = false;
     }
 }
 
-fn mark_selection_edges(page: &mut [ParagraphFacts], before: bool, after: bool) {
+fn mark_selection_edges(page: &mut [ParagraphFacts], before: Option<&str>, after: bool) {
     let boundary = |row: &ParagraphFacts| {
         let label = row.layout_label.as_deref();
-        row.title || is_list_item(label) || reference_layout(label)
+        row.title || row.algorithm_row || is_list_item(label) || reference_layout(label)
             || matches!(label, Some("title" | "doc_title" | "paragraph_title" | "title_hybrid"))
     };
-    if before && let Some(first) = page.iter_mut().take_while(|row| !boundary(row))
+    if let Some(left) = before
+        && let Some(first) = page.iter_mut().take_while(|row| !boundary(row))
         .find(|row| body_candidate(row, false))
     {
-        first.unselected_page_before = first.display_above.is_none();
+        // There is no IR for an omitted page. Its last extraction block can
+        // be a display with a separate equation number, rather than prose.
+        let numbered_display = left.trim_end().rsplit_once('\n').is_some_and(|(body, label)| {
+            super::cross_references::is_equation_label(label)
+                && body.contains(['=', '≈', '≡', '∑', '∫', '≤', '≥'])
+        });
+        first.unselected_page_before = first.display_above.is_none() && !numbered_display
+            && super::paragraph_helpers::sentence_continues(left, first.unicode.as_deref().unwrap_or_default());
     }
     if after && let Some(last) = page.iter_mut().rev().take_while(|row| !boundary(row))
         .find(|row| body_candidate(row, false))
@@ -560,7 +580,7 @@ pub fn plan_body_batches(
                 continue;
             }
             let text = paragraph.unicode.as_deref().unwrap_or_default();
-            if text.chars().count() < min_text_length
+            if !meets_min_length(text, min_text_length, paragraph.algorithm_row)
                 || paragraph.pure_numeric
                 || paragraph.placeholder_only
             {
@@ -796,6 +816,51 @@ mod cross_column_tests {
     }
 
     #[test]
+    fn algorithm_rows_keep_separate_plain_text_requests_even_at_page_edges() {
+        let mut rows = vec![
+            paragraph(0, "plain text", "while training continues do", 20., 90.),
+            paragraph(1, "plain text", "estimate the error", 30., 70.),
+            paragraph(2, "plain text", "else", 20., 50.),
+            paragraph(3, "plain text", "end while", 20., 30.),
+        ];
+        for row in &mut rows { row.algorithm_row = true; }
+        mark_selection_edges(&mut rows, Some("We iterate"), true);
+        assert!(rows.iter().all(|p| !p.unselected_page_before && !p.unselected_page_after));
+        let plans = plan_batches(&[rows], 5);
+        assert!(plans.iter().all(|plan| !plan.joined));
+        assert_eq!(plans.iter().flat_map(|p| &p.paragraphs).map(|id| id.index).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(!meets_min_length("else", 5, false));
+    }
+
+    #[test]
+    fn only_an_unfinished_previous_page_can_exclude_an_opening() {
+        for text in ["5 trials were completed.", "z scores were computed.", "iPads were used.", "Trials ended."] {
+            let mut page = [paragraph(0, "text", text, 20., 150.)];
+            mark_selection_edges(&mut page, Some("The experiment ended."), false);
+            assert!(!page[0].unselected_page_before, "{text}");
+            mark_selection_edges(&mut page, None, false);
+            assert!(!page[0].unselected_page_before, "{text}");
+        }
+        let mut page = [paragraph(0, "text", "of a new fibre.", 20., 150.)];
+        mark_selection_edges(&mut page, Some("We measured the diameter"), false);
+        assert!(page[0].unselected_page_before);
+        mark_selection_edges(&mut page, Some("The measurements ended."), false);
+        assert!(!page[0].unselected_page_before);
+    }
+
+    #[test]
+    fn a_numbered_display_at_the_end_of_an_omitted_page_is_a_prose_boundary() {
+        let mut page = [paragraph(0, "text", "where H denotes the signal power", 20., 150.)];
+        mark_selection_edges(&mut page, Some("H = Z + B,\n(3b)"), false);
+        assert!(!page[0].unselected_page_before);
+        // A parenthesized reference in running text is not a display.
+        mark_selection_edges(&mut page, Some("This follows from Eq.\n(3b)"), false);
+        assert!(page[0].unselected_page_before);
+        mark_selection_edges(&mut page, Some("The value = 9 and we explain"), false);
+        assert!(page[0].unselected_page_before);
+    }
+
+    #[test]
     fn selected_page_keeps_complete_interior_paragraphs_and_references() {
         let mut page = vec![
             paragraph(0, "figure_caption", "A diagram", 20., 170.),
@@ -804,7 +869,7 @@ mod cross_column_tests {
             paragraph(3, "text", "This continues on", 20., 70.),
             paragraph(4, "page_footer", "Footer", 20., 20.),
         ];
-        mark_selection_edges(&mut page, true, true);
+        mark_selection_edges(&mut page, Some("This continues"), true);
         let flags = |row: &ParagraphFacts| (row.unselected_page_before, row.unselected_page_after);
         assert_eq!(page.iter().map(flags).collect::<Vec<_>>(),
             [(false, false), (true, false), (false, false), (false, true), (false, false)]);
@@ -813,7 +878,7 @@ mod cross_column_tests {
             paragraph(1, "text", "A complete sentence.", 20., 120.),
             paragraph(2, "reference_entry:1:0", "A book title", 20., 80.),
         ];
-        mark_selection_edges(&mut section, true, true);
+        mark_selection_edges(&mut section, Some("This continues"), true);
         assert!(section.iter().all(|row| flags(row) == (false, false)));
     }
 

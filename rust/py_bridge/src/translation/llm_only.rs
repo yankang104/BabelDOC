@@ -180,7 +180,6 @@ impl BatchFailure {
             Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy each complete protected span from this item exactly once, preserving its ID and contents. Keep every occurrence even when values match.".into()),
             Self::Reply(OutputError::DuplicateMarker | OutputError::InvalidStyle) => Some("The previous reply repeated or damaged a marker. Use each source ID exactly once. Keep each styled phrase in one complete pair of tags. Leave unstyled text outside those tags.".into()),
             Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its tags. Use only the complete protected span for that occurrence.".into()),
-            Self::Reply(OutputError::DuplicateChineseParticle) => Some("The previous reply repeated the same Chinese grammatical particle. Translate the sentence naturally and use each grammatical particle only where needed.".into()),
             Self::Measurement { fragment, difference, .. } => Some(format!("{MEASUREMENT_REPAIR}\nPhysical fragment {fragment}: {difference}. Restore missing literals, omit extra ones. A dash means none. Do not copy this diagnostic.")),
             Self::MissingGlossaryTerm(entry) => Some(format!("Translate the full clause containing \"{}\". Use the complete term \"{}\" exactly as given. Keep any associated quantity with it.", entry.source, entry.target)),
             _ => None,
@@ -396,6 +395,7 @@ fn pages_and_jobs(
             debug_id: job.debug_id.clone(),
             unicode: job.unicode_present.then(|| job.text.clone()),
             layout_label: job.layout_label.clone(),
+            algorithm_row: job.algorithm_row,
             cid: job.cid,
             pure_numeric: job.pure_numeric,
             placeholder_only: job.placeholder_only || !job.eligible,
@@ -572,19 +572,10 @@ pub fn process(
             .and_then(|value| value.extract::<bool>())
             .unwrap_or(false),
     )?;
+    let edges = config.getattr("source_selection_edges")?.extract::<stage::SelectionEdges>()?;
     for (page_index, page) in document.pages().iter().enumerate() {
-        let selection_page_number =
-            page_offset + u64::from(page.page_number().0) + 1;
-        let unselected_page_before = selection_page_number > 1
-            && !config
-                .call_method1("should_translate_source_page", (selection_page_number - 1,))?
-                .extract::<bool>()?;
-        let unselected_page_after = !config
-            .call_method1("should_translate_source_page", (selection_page_number + 1,))?
-            .extract::<bool>()?;
-        stage::mark_source_selection_edges(
-            page, &mut facts[page_index], unselected_page_before, unselected_page_after,
-        );
+        let number = page_offset as usize + page.page_number().0 as usize + 1;
+        stage::mark_source_selection_edges(page, &mut facts[page_index], number, &edges);
     }
     let first_title = jobs.iter().find(|job| job.title_paragraph).map(|job| {
         (
@@ -691,7 +682,7 @@ pub fn process(
                 skipped_count += 1;
                 continue;
             };
-            if !joined && input.text.chars().count() < min_length {
+            if !joined && !job.meets_min_length(&input.text, min_length) {
                 skipped_count += 1;
                 continue;
             }
@@ -725,7 +716,7 @@ pub fn process(
                 // The existing batch planner uses the natural paragraph text.
                 // Charge the dispatcher for the actual marked inputs it sends.
                 batch.token_count = work_jobs.iter().filter(|job| {
-                    job.input.as_ref().is_some_and(|input| input.text.chars().count() >= min_length)
+                    job.input.as_ref().is_some_and(|input| job.meets_min_length(&input.text, min_length))
                 }).map(|job| job.token_count).sum();
                 PassageFlow::Separate
             }
@@ -752,7 +743,7 @@ pub fn process(
         let title = title_value.map(|(id, text)| (id.as_str(), text.as_str()));
         let local_title = local_title_value.map(|(id, text)| (id.as_str(), text.as_str()));
         let prompt = stage::render_batch_prompt(
-            &roles,
+            &ordinary::prompt_roles(&roles, work_jobs.iter().any(|job| job.algorithm_row)),
             &lang,
             &serialized,
             &matching_text,
@@ -1074,7 +1065,7 @@ pub fn process(
                         slot.input = Some(input.text.clone());
                         slot.original_placeholders = input.original_tokens.clone();
                         slot.placeholders = ordinary::tracking_placeholders(&input);
-                        if input.text.chars().count() < min_length {
+                        if !job.meets_min_length(&input.text, min_length) {
                             progress.report(1, None).map_err(|e| e.into_python())?;
                             continue;
                         }
@@ -1144,7 +1135,7 @@ pub fn process(
                         let single = BodyRequest {
                             kind: "llm-single",
                             text: issue.render_repair_prompt(
-                                &roles,
+                                &ordinary::prompt_roles(&roles, job.algorithm_row),
                                 &lang,
                                 &ordinary_stage::glossary_block(job.glossary_text(&input), &glossaries),
                                 context,

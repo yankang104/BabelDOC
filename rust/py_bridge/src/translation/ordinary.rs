@@ -263,7 +263,7 @@ fn build_input(
         match &content[0] {
             StylesAndFormulasParagraphContent::StyledSourceText { .. } => {
                 return Ok(Some(stage::TranslateInput {
-                    text: stage::readable_prose(unicode).into_owned(),
+                    text: unicode.to_owned(),
                     placeholders: vec![],
                     original_tokens: originals,
                 }));
@@ -302,7 +302,7 @@ fn build_input(
                 parts.push(InputTextPart::Text(marker.token.clone()));
                 placeholders.push(stage::InputPlaceholder::Formula(marker));
             }
-            stage::ParagraphPart::Prose(index, value, before_number) => {
+            stage::ParagraphPart::Prose(index, value) => {
                 let next_index = index + 1;
                 let source_text = raw_character_text(value.characters());
                 let linked = value.characters().iter().any(|ch| ch.link_anchor_id().is_some_and(|id| id > 0));
@@ -368,11 +368,11 @@ fn build_input(
                     .map_err(access)?;
                     next_id = placeholder.id + 2;
                     parts.push(InputTextPart::Text(placeholder.left.clone()));
-                    parts.extend(stage::prose_fragments(value.characters(), before_number));
+                    parts.extend(character_fragments(value.characters()));
                     parts.push(InputTextPart::Text(placeholder.right.clone()));
                     placeholders.push(stage::InputPlaceholder::Rich(placeholder));
                 } else {
-                    parts.extend(stage::prose_fragments(value.characters(), before_number));
+                    parts.extend(character_fragments(value.characters()));
                 }
             }
         }
@@ -615,6 +615,7 @@ pub(crate) struct Job {
     pub(crate) vertical: bool,
     pub(crate) unicode_present: bool,
     pub(crate) layout_label: Option<String>,
+    pub(crate) algorithm_row: bool,
     pub(crate) cid: bool,
     pub(crate) pure_numeric: bool,
     pub(crate) placeholder_only: bool,
@@ -634,7 +635,19 @@ pub(crate) struct Job {
     reference: Option<Arc<Vec<ReferenceFragment>>>,
 }
 
+pub(crate) fn prompt_roles(roles: &str, algorithm_rows: bool) -> Cow<'_, str> {
+    if algorithm_rows {
+        Cow::Owned(format!("{roles}\nIn pseudocode, treat instructions and control words such as if, then, while, do and end if as translatable prose. Preserve all protected mathematical spans."))
+    } else {
+        Cow::Borrowed(roles)
+    }
+}
+
 impl Job {
+    pub(crate) fn meets_min_length(&self, text: &str, minimum: usize) -> bool {
+        babeldoc_pipeline_stages::translation::llm_only::meets_min_length(text, minimum, self.algorithm_row)
+    }
+
     pub(crate) fn is_reference(&self) -> bool {
         self.reference.is_some()
     }
@@ -1069,6 +1082,7 @@ pub(crate) fn collect(
             };
             let vertical = *paragraph.vertical();
             let (debug_id, label, title_paragraph) = origin_fields(paragraph.origin());
+            let algorithm_row = babeldoc_pipeline_stages::shared::layout_helper::is_algorithm_row(paragraph.origin());
             let notice = math_index.is_publication_notice(absolute_page, paragraph_index);
             let title_paragraph = title_paragraph && !notice
                 && !(absolute_page == 0 && cover_title == Some(paragraph_index))
@@ -1112,6 +1126,7 @@ pub(crate) fn collect(
                     displays: (None, None),
                     unicode_present: unicode.is_some(),
                     layout_label: label,
+                    algorithm_row,
                     cid,
                     pure_numeric,
                     placeholder_only,
@@ -1251,6 +1266,7 @@ pub(crate) fn collect(
                     displays,
                     unicode_present: preserved.is_none(),
                     layout_label: label,
+                    algorithm_row,
                     cid,
                     pure_numeric,
                     placeholder_only,
@@ -1279,6 +1295,7 @@ pub(crate) fn collect(
                     displays: (None, None),
                     unicode_present: false,
                     layout_label: label,
+                    algorithm_row,
                     cid,
                     pure_numeric: false,
                     placeholder_only,
@@ -1420,7 +1437,7 @@ pub fn process(
             math_context,
         );
         single_request_prompt(
-            &roles, &lang_out, &stage::glossary_block(job.glossary_text(input), &glossaries),
+            &prompt_roles(&roles, job.algorithm_row), &lang_out, &stage::glossary_block(job.glossary_text(input), &glossaries),
             context, text, repair,
         )
     };
@@ -1492,7 +1509,7 @@ pub fn process(
                         .input
                         .as_ref()
                         .expect("eligible job has a translate input");
-                    if input.text.chars().count() < min_length {
+                    if !job.meets_min_length(&input.text, min_length) {
                         slot.pdf_unicode = Some(job.text.clone());
                         slot.input = Some(input.text.clone());
                         slot.original_placeholders = input.original_tokens.clone();
@@ -1952,7 +1969,7 @@ mod tests {
         Job {
             page: ordinal as usize, paragraph: 3, debug_id: Some(format!("p{ordinal}")),
             text: input.text.clone(), tracker_unicode: input.text.clone(), vertical: false,
-            unicode_present: true, layout_label: Some(format!("reference_entry:7:{ordinal}")),
+            unicode_present: true, layout_label: Some(format!("reference_entry:7:{ordinal}")), algorithm_row: false,
             cid: false, pure_numeric: false, placeholder_only: false, invisible_metadata: false,
             box_y2: None, title_paragraph: false, token_count: 0, math_context: None,
             displays: (None, None), title: None, local_title: None, eligible: true, preserved: None,

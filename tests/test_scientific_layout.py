@@ -150,7 +150,8 @@ class ScientificLayoutTest(unittest.TestCase):
 
     def test_formula_and_variables_keep_their_meaning_inside_one_marker(self):
         for sentence, expected in [
-            ("x > 0 and x < 0", "<f>x &gt; 0</f> and <f>x &lt; 0</f>"),
+            ("x > 0 and x < 0", "x > <f>0</f> and x < <f>0</f>"),
+            ("f(x) > 0 and f(x) < 0", "<f>f(x) &gt; 0</f> and <f>f(x) &lt; 0</f>"),
             ("U and i in a fiber", "<f>U</f> and <f>i</f> in a fiber"),
             ("E=mc²", "<f>E=mc²</f>"),
             ("y = (x + 2)/3", "<f>y = (x + 2)/3</f>"),
@@ -260,13 +261,28 @@ class ScientificLayoutTest(unittest.TestCase):
         accent = next(glyph for glyph in glyphs if glyph["c"] == "ˆ")
         self.assertAlmostEqual(accent["origin"][0] - letters[-1]["origin"][0], 1, delta=0.2)
 
+    def test_unit_exponent_survives_in_prose_and_protected_quantities(self):
+        for relation in ("was", "="):
+            with self.subTest(relation=relation):
+                inputs, text, _ = self.render(
+                    "plain text", [(25, 40, 10, f"The acceleration {relation} 1 m/s².")],
+                    [("The acceleration", "加速度")],
+                )
+                self.assertEqual(len(inputs), 1)
+                self.assertIn("m/s²", inputs[0])
+                self.assertIn("加速度", text)
+                self.assertIn("1m/s²", "".join(text.split()))
+
     def test_spaced_decimal_keeps_only_its_own_digits_before_a_comma(self):
         inputs, text, _ = self.render(
             "plain text",
             [(25, 40, 10, "Measured indices above 0. 950, 1 and 2.")],
             [("above", "高于"), ("and", "和")],
         )
-        self.assert_formula_input(inputs, "Measured indices above <f>0.950</f>, <f>1</f> and <f>2</f>.")
+        # The source contains a printed space. Neither serialization nor
+        # typesetting should delete a glyph from the recognized object.
+        self.assert_formula_input(inputs, "Measured indices above <f>0. 950</f>, <f>1</f> and <f>2</f>.")
+        self.assertIn("0. 950", text.replace("\xa0", " "))
         self.assertEqual("".join(text.split()), "实测折射率高于0.950,1和2.")
 
     def test_drop_cap_varies_with_type_size_and_position(self):

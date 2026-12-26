@@ -117,6 +117,7 @@ dependencies = [
  "rtree_compat",
  "serde_json",
  "tiktoken-rs",
+ "unicode-normalization",
 ]
 
 [[package]]

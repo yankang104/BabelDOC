@@ -162,14 +162,16 @@ class RejectingTranslator(BodyTranslator):
 
 class BodyQualityTest(unittest.TestCase):
     def run_pdf(self, translator, sheets=(("Apples are red.", "Oceans are blue."),), *, layout=None,
-                auto_extract_glossary=False, pool_max_workers=1, page_separator="", **options):
+                auto_extract_glossary=False, pool_max_workers=1, page_separator="", footers=(), **options):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             source = Path(directory) / "body.pdf"
             with pymupdf.open() as pdf:
-                for lines in sheets:
+                for index, lines in enumerate(sheets):
                     page = pdf.new_page(width=340, height=180)
                     for y, line in zip((40, 90, 140), lines, strict=False):
                         page.insert_text((25, y), line, fontsize=10)
+                    if footers:
+                        page.insert_text((25, 175), footers[index], fontsize=8)
                 # Cache replays must use the same file digest, including the PDF trailer.
                 pdf.save(source, no_new_id=True)
             result = translate(TranslationConfig(
@@ -932,6 +934,107 @@ class BodyQualityTest(unittest.TestCase):
             self.assertEqual(result.quality["pages"], [2])
             self.assertEqual("".join(text.split()), "withfruit.苹果是红色的。")
 
+    def test_selection_uses_previous_sentence_end_for_terms_and_body(self):
+        class WithFooter(FixedLayout):
+            def handle_document(self, *args, **kwargs):
+                for page, result in super().handle_document(*args, **kwargs):
+                    result.names[1] = "page_footer"
+                    result.boxes.append(YoloBox(xyxy=np.array([20., 164., 300., 179.]), conf=np.float64(1), cls=1))
+                    yield page, result
+
+        class Recorder(LocalTranslator):
+            def __init__(self):
+                self.terms, self.inputs = [], []
+
+            def llm_translate(self, prompt, **options):
+                if "Input Text:" in prompt:
+                    self.terms.append(prompt.split("Input Text:")[1].split("```")[1].strip())
+                    return "[]"
+                rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
+                self.inputs.extend(row["input"] for row in rows)
+                return json.dumps([{
+                    "id": row["id"],
+                    "output": row["input"].replace("were measured.", "已测量。").replace("Apples are red.", "苹果是红色的。"),
+                } for row in rows])
+
+        for strategy in (None, TranslationConfig.create_max_pages_per_part_split_strategy(1)):
+            for subject, footers in [("8 samples", ()), ("p values", ()), ("iPads", ()), ("Both signals", ()),
+                                     ("p values", ("40 Review copy", "Review copy 41"))]:
+                with self.subTest(split=bool(strategy), subject=subject, footers=footers):
+                    recorder = Recorder()
+                    sheets = [("Previous study ended.",), (subject + " were measured. Apples are red.",)]
+                    _, text = self.run_pdf(recorder, sheets, pages="2", split_strategy=strategy,
+                                           layout=WithFooter() if footers else None, footers=footers,
+                                           auto_extract_glossary=True, only_include_translated_page=True)
+                    for stream in (recorder.inputs, recorder.terms):
+                        self.assertEqual(sum("were measured." in row for row in stream), 1, stream)
+                        self.assertFalse(any("Previous study" in row for row in stream))
+                    self.assertIn("已测量。", "".join(text.split()))
+
+    def test_boundary_text_uses_column_order_and_skips_tables_and_running_margins(self):
+        from babeldoc.format.pdf.split_manager import edge_text
+
+        with pymupdf.open() as pdf:
+            first = pdf.new_page(width=380, height=500)
+            first.insert_text((24, 26), "Journal of testing", fontsize=9)
+            first.insert_text((278, 26), "40 of 65", fontsize=9)
+            first.insert_text((24, 335), "The left column ended.", fontsize=10)
+            first.insert_text((210, 180), "The estimate depends on", fontsize=10)
+            first.insert_text((24, 350), "Table 1. Results.", fontsize=9)
+            for x in (24, 174, 324):
+                first.draw_line((x, 360), (x, 440))
+            for y in (360, 400, 440):
+                first.draw_line((24, y), (324, y))
+            for x, y, value in [(32, 380, "Item"), (185, 380, "Value"),
+                                (32, 420, "Outcome"), (185, 420, "No change.")]:
+                first.insert_text((x, y), value, fontsize=9)
+            first.insert_text((24, 480), "Review copy 40", fontsize=9)
+            second = pdf.new_page(width=380, height=500)
+            second.insert_text((24, 26), "Journal of testing", fontsize=9)
+            second.insert_text((278, 26), "41 of 65", fontsize=9)
+            second.insert_text((24, 130), "the number of observations.", fontsize=10)
+            second.insert_text((215, 85), "Another paragraph.", fontsize=10)
+            second.insert_text((220, 480), "Review copy 41", fontsize=9)
+            self.assertEqual(edge_text(pdf[0], last=True), "The estimate depends on")
+            self.assertEqual(edge_text(pdf[1], last=False), "the number of observations.")
+
+    def test_boundary_text_matches_folios_at_either_end(self):
+        from babeldoc.format.pdf.split_manager import edge_text
+
+        for first, second in [
+            ("Review copy 40", "Review copy 41"),
+            ("40 Review copy", "41 Review copy"),
+            ("40 Review copy", "Review copy 41"),
+            ("Review copy 40", "41 Review copy"),
+        ]:
+            with self.subTest(first=first, second=second), pymupdf.open() as pdf:
+                for footer, body in [(first, "Measurements ended."), (second, "p values were recorded.")]:
+                    page = pdf.new_page(width=380, height=500)
+                    page.insert_text((24, 185), body, fontsize=10)
+                    page.insert_text((24, 477), footer, fontsize=9)
+                self.assertEqual(edge_text(pdf[0], last=True), "Measurements ended.")
+
+    def test_near_margin_counts_are_not_running_page_numbers(self):
+        from babeldoc.format.pdf.split_manager import edge_text
+
+        for one, two in [("3 observations were excluded.", "4 observations were excluded."),
+                         ("The sample size was 85", "The sample size was 230")]:
+            with self.subTest(one=one, two=two), pymupdf.open() as pdf:
+                for line in (one, two):
+                    page = pdf.new_page(width=380, height=500)
+                    page.insert_text((24, 477), line, fontsize=10)
+                self.assertEqual(edge_text(pdf[0], last=True), one)
+
+    def test_boundary_text_preserves_real_near_margin_prose_and_empty_page(self):
+        from babeldoc.format.pdf.split_manager import edge_text
+
+        with pymupdf.open() as pdf:
+            pdf.new_page(width=380, height=500)
+            page = pdf.new_page(width=380, height=500)
+            page.insert_text((24, 26), "3 samples were excluded.", fontsize=9)
+            self.assertEqual(edge_text(pdf[0], last=True), "")
+            self.assertEqual(edge_text(pdf[1], last=False), "3 samples were excluded.")
+
     def test_split_boundary_uses_body_text_after_a_caption(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             source = Path(directory) / "split.pdf"
@@ -1186,6 +1289,98 @@ class BodyQualityTest(unittest.TestCase):
             self.assertTrue(all(page.strip() for page in text.split("\f")))
         self.assertEqual(len(translator.requests), 1)
         self.assertEqual(cache.writes, ["batch"])
+
+    def test_algorithm_physical_rows_keep_original_formula_boundaries(self):
+        class OneBlock:
+            def handle_document(self, pages, pdf, config, save_debug_image):
+                for page in pages:
+                    yield page, YoloResult({0: "plain text"}, boxes=[
+                        YoloBox(xyxy=np.array([15., 20., 320., 175.]), conf=np.float64(1), cls=0),
+                    ])
+
+        lines = ["Input: observations", "Output: estimates", "for each batch",
+                 "Stop when error < 0.01", "Stop when loss < tolerance", "Initialize x = 0",
+                 "Record the peak.", "record the minimum.", "Return x", "R = f(x)", "end for"]
+
+        def translate_row(row, _attempt):
+            return {"for each batch": "对每个批次", "end for": "结束循环"}.get(row["input"], "译文 " + row["input"])
+
+        translator = PassageTranslator(translate_row)
+        _, rendered = self.run_pdf(translator, [("\n".join(lines),)], layout=OneBlock())
+        sent = [row for batch in translator.requests for row in batch]
+        self.assertEqual([row["layout_label"] for row in sent], ["plain text"] * (len(lines) - 1))
+        self.assertEqual([re.sub(r'<f id="\d+">', '<f>', row["input"]) for row in sent], [
+            *lines[:3], "Stop when error < <f>0.01</f>", "Stop when loss < tolerance",
+            "Initialize x = <f>0</f>", *lines[6:8], "Return <f>x</f>", "end for",
+        ])
+        for expected in ("对每个批次", "R=f(x)", "结束循环"):
+            self.assertIn(expected, "".join(rendered.split()))
+
+        controls = ["Input: samples", "Output: estimates", "while running do", "if F is not a vector space then",
+                    "Project the sample.", "else", "Keep the sample.", "end if", "end while"]
+        translator = PassageTranslator(lambda row, _: "否则" if row["input"] == "else" else "译文 " + row["input"])
+        _, rendered = self.run_pdf(translator, [("\n".join(controls),)], layout=OneBlock())
+        sent = [row for batch in translator.requests for row in batch]
+        self.assertEqual([row["layout_label"] for row in sent], ["plain text"] * len(controls))
+        self.assertEqual([re.sub(r'<f id="\d+">(.*?)</f>', r'\1', row["input"]) for row in sent], controls)
+        self.assertRegex(sent[3]["input"], r'^if <f id="\d+">F</f> is not a vector space then$')
+        self.assertIn("否则", "".join(rendered.split()))
+
+    def test_labeled_values_and_math_are_replayed_at_the_returned_positions(self):
+        def reply(row, _attempt):
+            fields = re.findall(r'<f id="\d+">.*?</f>', row["input"])
+            if row["input"].startswith("The delay"):
+                return f"先检查{fields[1]}，延迟为{fields[0]} ms。"
+            return f"如果误差小于{fields[0]}，就停止。"
+
+        translator = PassageTranslator(reply)
+        result, text = self.run_pdf(translator, [(
+            "The delay = 15 ms. First check f(x) < 0.", "If the error < 0.01, stop.",
+        )])
+        (batch,) = translator.requests
+        self.assertEqual([re.sub(r'<f id="\d+">', '<f>', row["input"]) for row in batch], [
+            "The delay = <f>15</f> ms. First check <f>f(x) &lt; 0</f>.",
+            "If the error < <f>0.01</f>, stop.",
+        ])
+        self.assertEqual(result.quality["unresolved"], 0)
+        self.assertEqual("".join(text.split()), "先检查f(x)<0，延迟为15ms。如果误差小于0.01，就停止。")
+
+    def test_same_condition_as_prose_and_as_a_quoted_literal(self):
+        def reply(row, _attempt):
+            value, literal = re.findall(r'<f id="\d+">.*?</f>', row["input"])
+            return f"如果 x 小于 {value}，则输出“{literal}”。"
+
+        translator = PassageTranslator(reply)
+        result, text = self.run_pdf(translator, [('If x < 0, print "x < 0".',)])
+        (item,), = translator.requests
+        self.assertEqual(re.sub(r'<f id="\d+">', '<f>', item["input"]),
+                         'If x < <f>0</f>, print "<f>x &lt; 0</f>".')
+        self.assertEqual(result.quality["unresolved"], 0)
+        self.assertEqual("".join(text.split()), "如果x小于0，则输出“x<0”。")
+
+    def test_t11_contiguous_words_and_underscores_are_sent_as_printed(self):
+        def translate_item(row, _attempt):
+            return (row["input"].removeprefix("The ").replace(" uses the ", "采用")
+                    .replace(" strategy.", "策略。").replace(" tracks ", "跟踪").replace(" daily.", "。"))
+
+        translator = PassageTranslator(translate_item)
+        result, text = self.run_pdf(translator, [
+            ("The CNN_Model uses the best1bin strategy.", "Delta_Index tracks quill742beam daily."),
+        ])
+        (first, second), = translator.requests
+        self.assertEqual(first["input"], "The CNN_Model uses the best1bin strategy.")
+        self.assertEqual(second["input"], "Delta_Index tracks quill742beam daily.")
+        self.assertEqual(result.quality["outcome"], "complete")
+        self.assertEqual("".join(text.split()), "CNN_Model采用best1bin策略。Delta_Index跟踪quill742beam。")
+
+    def test_t11_plain_paragraph_preserves_printed_underscores_without_formula_tags(self):
+        source = "We read lower_case and Other_Field."
+        translator = PassageTranslator(lambda row, _: row["input"].replace("We read ", "读取").replace(" and ", "和"))
+        result, text = self.run_pdf(translator, [(source,)])
+        (item,), = translator.requests
+        self.assertEqual(item["input"], source)
+        self.assertEqual(result.quality["outcome"], "complete")
+        self.assertEqual("".join(text.split()), "读取lower_case和Other_Field.")
 
     def test_damaged_cross_page_marker_reports_its_id_and_original_fragment(self):
         class DamagedMarker(LocalTranslator):
@@ -1996,17 +2191,17 @@ class BodyQualityTest(unittest.TestCase):
                 return answer.replace("&gt;", "&lt;") if len(self.conditions) == 1 else answer
 
         translator, cache = Conditions(), BodyCache()
-        sheets = [("Increase if x > 0 and decrease if x < 0.", "Oceans are blue.")]
+        sheets = [("Increase if f(x) > 0 and decrease if f(x) < 0.", "Oceans are blue.")]
         options = {"body_cache": cache}
         result, text = self.run_pdf(translator, sheets, **options)
-        self.assertRegex(translator.conditions[0], r'Increase if <f id="[1-9]\d*">x &gt; 0</f> and decrease if <f id="[1-9]\d*">x &lt; 0</f>\.')
+        self.assertRegex(translator.conditions[0], r'Increase if <f id="[1-9]\d*">f\(x\) &gt; 0</f> and decrease if <f id="[1-9]\d*">f\(x\) &lt; 0</f>\.')
         self.assertEqual(result.quality["unresolved"], 0)
-        self.assertIn("当x<0时减小，当x>0时增大。", "".join(text.split()))
+        self.assertIn("当f(x)<0时减小，当f(x)>0时增大。", "".join(text.split()))
         self.assertEqual(len(translator.conditions), 2)
         self.assertEqual(*translator.conditions)
         self.assertEqual([kind for kind, _ in translator.requests], ["batch", "llm-single"])
         for kind, prompt in cache.values:
-            self.assertEqual(prompt.count("x &gt; 0"), 1, kind)
+            self.assertEqual(prompt.count("f(x) &gt; 0"), 1, kind)
             self.assertNotIn("formula_placeholders_hint", prompt)
             self.assertNotIn("Formula placeholder hint", prompt)
         self.assertEqual(self.run_pdf(translator, sheets, **options)[1], text)
