@@ -30,6 +30,8 @@ mod section_body;
 mod spacing;
 mod table_headers;
 #[cfg(test)]
+mod math_row_tests;
+#[cfg(test)]
 mod table_header_tests;
 pub(crate) use lists::list_marker_range;
 
@@ -447,9 +449,94 @@ fn split_overlapping_lines(cs: Vec<ParagraphFinderCharacter>, styles: &babeldoc_
     for (y,size,_) in bands { if baselines.iter().all(|&(oy,os)| (y-oy).abs()>=0.8*size.max(os)) {baselines.push((y,size));} }
     if baselines.len()<2 {return vec![cs];}
     baselines.sort_by(|a,b|b.0.total_cmp(&a.0));let mut lines=vec![vec![];baselines.len()];
-    for ch in cs {let origin=ch.bounding_box().y;let index=baselines.partition_point(|&(y,_)|y>origin).clamp(1,baselines.len()-1);
-        let row=if (baselines[index-1].0-origin).abs()<=(baselines[index].0-origin).abs(){index-1}else{index};lines[row].push(ch);}
+    // Decide ownership while the original paint sequence is still available,
+    // then move the glyphs without cloning their drawing data.
+    let rows = cs.iter().map(|ch| {
+        let origin = ch.bounding_box().y;
+        let index = baselines.partition_point(|&(y, _)| y > origin).clamp(1, baselines.len() - 1);
+        let row = if (baselines[index - 1].0 - origin).abs() <= (baselines[index].0 - origin).abs() {
+            index - 1
+        } else {
+            index
+        };
+        top_anchored_math_row(ch, &cs, &baselines, row, styles).unwrap_or(row)
+    }).collect::<Vec<_>>();
+    for (ch, row) in cs.into_iter().zip(rows) {
+        lines[row].push(ch);
+    }
     lines
+}
+
+fn top_anchored_math_row(
+    glyph: &ParagraphFinderCharacter,
+    characters: &[ParagraphFinderCharacter],
+    baselines: &[(f64, f64)],
+    origin_row: usize,
+    styles: &babeldoc_ir::StylePool,
+) -> Option<usize> {
+    if *glyph.vertical()
+        || glyph.link_anchor_id().is_some()
+        || glyph.formula_layout_id().is_some()
+        || !glyph.char_unicode_cow().is_some_and(|text| matches!(text.as_ref(), "[" | "]" | "√"))
+    {
+        return None;
+    }
+    let RenderOrder::Original { order, .. } = glyph.render_order() else {
+        return None;
+    };
+    let (ink, scope) = visible_source_ink(glyph)?;
+    // A top-anchored extension paints down into the next row. A normal
+    // bracket rising above its own baseline, or a delimiter enclosing both
+    // rows, must not be reassigned by the position of its center alone.
+    let &(lower, _) = baselines.get(origin_row + 1)?;
+    if ink.y2 >= baselines[origin_row].0 || ink.y > lower || ink.y2 <= lower {
+        return None;
+    }
+    let center = (ink.y + ink.y2) * 0.5;
+    let target_row = baselines
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| {
+            (left.0 - center).abs().total_cmp(&(right.0 - center).abs())
+        })?
+        .0;
+    if target_row != origin_row + 1
+        || (baselines[target_row].0 - center).abs() + 1.0
+            >= (baselines[origin_row].0 - center).abs()
+    {
+        return None;
+    }
+    let size = styles.get(*glyph.style()).font_size?;
+    let bounds = glyph.bounding_box();
+    let mut first_support = None;
+    for peer in characters {
+        let RenderOrder::Original { order: peer_order, .. } = peer.render_order() else {
+            continue;
+        };
+        if !(1..=2).contains(&order.abs_diff(*peer_order))
+            || *peer.vertical()
+            || (peer.bounding_box().y - lower).abs() > 0.25
+            || !matches!(visible_source_ink(peer), Some((_, peer_scope)) if scope == peer_scope)
+        {
+            continue;
+        }
+        let peer_bounds = peer.bounding_box();
+        let gap = if bounds.x2 < peer_bounds.x {
+            peer_bounds.x - bounds.x2
+        } else if peer_bounds.x2 < bounds.x {
+            bounds.x - peer_bounds.x2
+        } else {
+            0.
+        };
+        let peer_size = styles.get(*peer.style()).font_size.unwrap_or(size);
+        if gap <= 0.75 * size.max(peer_size) {
+            if first_support.is_some_and(|prior| prior != *peer_order) {
+                return Some(target_row);
+            }
+            first_support = Some(*peer_order);
+        }
+    }
+    None
 }
 
 /// Stage-local working paragraph before freezing into `ParagraphFinderParagraph`.
@@ -2309,6 +2396,65 @@ mod masthead_tests {
         }).collect();
         let width = text.chars().count() as f64 * character_width;
         ParagraphFinderLine::new(BoundingBox { x: x_start, y, x2: x_start + width, y2: y + 1. }, chars)
+    }
+
+    // Two rows 15.727 pt apart. The extension font paints downwards from
+    // the top of a delimiter, while the surrounding text uses a baseline.
+    fn math_rows(symbol: &str, origin: f64, bottom: f64, top: f64, mode: &str) -> Vec<String> {
+        let mut styles = babeldoc_ir::StylePool::new();
+        styles.push(babeldoc_ir::CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: None, font_size: Some(10.),
+        });
+        let mut chars = row_at("upper(x)", "", 55.727, 100., 1.).characters().clone();
+        let order = if mode == "unrelated" { 70. } else { 9. };
+        let mut mark = row_at(symbol, "", origin, order, 1.).characters()[0].clone();
+        mark.set_bounding_box(BoundingBox { x: 9., x2: 10., y: origin, y2: origin + 10. });
+        if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = mark.payload_mut() {
+            *visual_bbox = BoundingBox { x: 9., x2: 10., y: bottom, y2: top };
+        }
+        if mode == "link" { mark.set_link_anchor_id(Some(3)); }
+        if mode == "display" { mark.set_formula_layout_id(Some(LayoutId(5))); }
+        chars.push(mark);
+        let mut lower = row_at("lower(y)", "", 40., 10., 1.).characters().clone();
+        if mode == "gap" {
+            for c in &mut lower {
+                c.bounding_box_mut().x += 60.;
+                c.bounding_box_mut().x2 += 60.;
+            }
+        }
+        chars.extend(lower);
+        split_overlapping_lines(chars, &styles, "plain text")
+            .iter().map(|line| text_chars(line)).collect()
+    }
+
+    #[test]
+    fn top_anchored_math_follows_the_ink_and_neighbor() {
+        for (symbol, origin, bottom, top) in [
+            ("[", 50.998, 33.52, 51.46),
+            ("√", 48.430, 38.92, 48.90),
+            ("]", 50.998, 33.52, 51.46),
+        ] {
+            let rows = math_rows(symbol, origin, bottom, top, "");
+            assert_eq!(rows, ["upper(x)".to_string(), format!("{symbol}lower(y)")]);
+        }
+    }
+
+    #[test]
+    fn top_anchored_math_preserves_ambiguous_or_unrelated_rows() {
+        for (symbol, origin, bottom, top, mode) in [
+            ("[", 55.727, 54., 63., ""),        // normal square bracket
+            ("[", 50.998, 33.52, 51.46, "link"),
+            ("√", 48.430, 38.92, 48.90, "display"),
+            ("{", 55.727, 33., 58., ""),       // brace spans both rows
+            ("√", 50.998, 47., 55., ""),       // upper row's own math
+            ("]", 50.998, 33.52, 51.46, "gap"),
+            ("[", 50.998, 33.52, 51.46, "unrelated"),
+            ("²", 50.998, 33.52, 51.46, ""),
+            ("₂", 50.998, 33.52, 51.46, ""),
+        ] {
+            let rows = math_rows(symbol, origin, bottom, top, mode);
+            assert_eq!(rows, [format!("upper(x){symbol}"), "lower(y)".to_string()], "{mode}");
+        }
     }
 
     #[test]
