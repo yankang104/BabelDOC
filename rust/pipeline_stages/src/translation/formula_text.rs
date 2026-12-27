@@ -971,6 +971,7 @@ mod tests {
             fonts.push(FontResource {
                 id: FontId(fonts.len()), source_key: key.into(), name: name.into(),
                 encoding_length: 2, font_subtype: None, type3_em_height: None, xref_id: None,
+                inferred_equals: None,
                 style_flags: FontStyleFlags { bold: None, italic: None, monospace: None, serif: None },
             })
         };

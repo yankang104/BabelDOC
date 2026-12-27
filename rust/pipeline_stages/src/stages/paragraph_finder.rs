@@ -492,6 +492,11 @@ fn top_anchored_math_row(
     if ink.y2 >= baselines[origin_row].0 || ink.y > lower || ink.y2 <= lower {
         return None;
     }
+    // If the ink also reaches the following baseline, assigning this glyph
+    // to either lower row from its midpoint would be ambiguous.
+    if baselines.get(origin_row + 2).is_some_and(|&(y, _)| ink.y <= y) {
+        return None;
+    }
     let center = (ink.y + ink.y2) * 0.5;
     let target_row = baselines
         .iter()

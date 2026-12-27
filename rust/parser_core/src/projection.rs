@@ -48,6 +48,7 @@ pub(super) enum Buffered {
         advance: f64,
         cid: u32,
         decode: Option<String>,
+        inferred_equal: bool,
         font: Option<String>,
         font_descent: f64,
         font_xref: i64,
@@ -443,6 +444,7 @@ impl Parser {
                 name: b.font_name.clone(),
                 encoding_length: b.encoding_length as i64,
                 font_subtype: (f.xref != 0).then(|| b.font_subtype.clone()),
+                inferred_equals: (!b.inferred_equals.is_empty()).then(|| b.inferred_equals.clone()),
                 type3_em_height: b
                     .type3_metrics
                     .as_ref()
@@ -698,6 +700,7 @@ impl Parser {
                                     advance: adv,
                                     cid,
                                     decode,
+                                    inferred_equal: b.inferred_equals.binary_search(&cid).is_ok(),
                                     // The decoding backend for a missing resource has no
                                     // usable PDF font key. Preserve that fact in the style.
                                     font: if f.name == "UNKNOW" && f.xref == 0 {
@@ -758,6 +761,52 @@ impl Parser {
         }
         Ok(())
     }
+    // A separate slash or third bar may be painted before or after the glyph.
+    // Do not promote such a composite to a standalone text '='. Only inferred
+    // glyphs enter this check, never symbols supplied by the document's map.
+    pub(super) fn check_overprinted_equals(&mut self) {
+        if self.inferred_equals.is_empty() { return; }
+        let chars = &mut self.ungrouped_characters;
+        for (index, text_index) in self.inferred_equals.drain(..) {
+            let ir::ParserCharacterPayload::SourceGlyph { visual_bbox: b, .. } = chars[index].payload();
+            let x = (b.x + b.x2) * 0.5;
+            let y = (b.y + b.y2) * 0.5;
+            let w = b.x2 - b.x;
+            let h = b.y2 - b.y;
+            let drawn = self.curves.iter().any(|curve| {
+                // The CTM has already projected both boxes into page space.
+                // An overprint may come from a parent or sibling Form XObject.
+                let line = curve.bounding_box();
+                let width = line.x2 - line.x;
+                let height = line.y2 - line.y;
+                // A short underline can sit below the ink. Scale the distance
+                // with the glyph, retaining flat_curve_formula_score's 4 pt
+                // reach for small text. Exclude long table rules and slashes.
+                let overlap = line.x2.min(b.x2) - line.x.max(b.x);
+                let underline = height <= 2. && width > 2. * height
+                    && overlap >= 0.85 * width.max(w)
+                    && (line.y + line.y2) * 0.5 >= b.y - (1.25 * h).max(4.);
+                line.x <= x && x <= line.x2 && width <= 1.5 * w
+                    && line.y <= b.y2 + h && (line.y2 >= b.y - h || underline) && height <= 4. * h
+                    && matches!(curve.kind(), ir::CurveKind::Path { .. })
+            });
+            let printed = chars.iter().enumerate().any(|(i, ch)| {
+                if i == index { return false; }
+                let ir::ParserCharacterPayload::SourceGlyph { visual_bbox: r,
+                    render_mode, visibility, decode, .. } = ch.payload();
+                r.x <= x && x <= r.x2 && r.y <= y && y <= r.y2
+                    && !visibility.ca_zero && !visibility.clipped
+                    && *render_mode != ir::SourceRenderMode::Invisible
+                    && !matches!(decode, ir::UnicodeDecodeStatus::Decoded { text } if text == "=" || text.trim().is_empty())
+            });
+            if drawn || printed {
+                let ir::ParserCharacterPayload::SourceGlyph { cid, decode, .. } = chars[index].payload_mut();
+                *decode = ir::UnicodeDecodeStatus::FallbackCid { cid: *cid as u32 };
+                self.valid_text.last_mut().unwrap()[text_index] = format!("(cid:{cid})");
+            }
+        }
+    }
+
     fn graphic(
         &mut self,
         snap: &Snapshot,
@@ -796,6 +845,7 @@ impl Parser {
                     advance,
                     cid,
                     decode,
+                    inferred_equal,
                     font,
                     font_descent,
                     font_xref,
@@ -882,6 +932,10 @@ impl Parser {
                             visibility,
                         },
                     );
+                    if inferred_equal {
+                        self.inferred_equals.push((self.ungrouped_characters.len(),
+                            self.valid_text.last().unwrap().len() - 1));
+                    }
                     self.ungrouped_characters.push(ch);
                 }
                 Buffered::Curve {

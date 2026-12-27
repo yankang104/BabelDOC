@@ -652,6 +652,8 @@ struct Parser {
     page_fonts: Vec<ir::FontId>,
     styles: ir::StylePool,
     ungrouped_characters: Vec<ir::ParserCharacter>,
+    // Character and observer-text indices differ for zero-sized glyphs.
+    inferred_equals: Vec<(usize, usize)>,
     curves: Vec<ir::ParserCurve>,
     forms: Vec<ir::ParserFormInstance>,
     xobjects: Vec<ir::ParserFormXobject>,
@@ -801,6 +803,7 @@ fn parse_loaded_with_diagnostics(
         page_fonts: vec![],
         styles: ir::StylePool::new(),
         ungrouped_characters: vec![],
+        inferred_equals: vec![],
         curves: vec![],
         forms: vec![],
         page_links: Vec::new(),
@@ -995,6 +998,7 @@ impl Parser {
                 0,
                 None,
             ).map_err(|e| e.at_page(n))?;
+            self.check_overprinted_equals();
             let ocr_signals = self.ocr_tracker.page_signals();
             let bg_images = self.ocr_tracker.bg_images_for_occlusion();
             if !bg_images.is_empty() {

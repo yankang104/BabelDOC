@@ -141,6 +141,41 @@ mod tests {
         let contents = doc.get_dictionary(page).unwrap().get(b"Contents").unwrap();
         assert_eq!(contents.as_reference().unwrap(), original);
     }
+
+    #[test]
+    fn recovered_map_is_local_to_the_output_page_and_only_for_unmapped_singletons() {
+        use lopdf::dictionary;
+        let mut doc = Document::new();
+        let spec = dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "FirstChar" => 65, "LastChar" => 65,
+        };
+        let source = doc.add_object(spec.clone());
+        let mut mapped = spec.clone();
+        mapped.set("ToUnicode", doc.add_object(Stream::new(Dictionary::new(), vec![])));
+        let mut multi = spec;
+        multi.set("LastChar", 66);
+        let fonts = doc.add_object(dictionary! {
+            "Anon" => source, "Alias" => source, "Mapped" => mapped, "Multi" => multi,
+        });
+        let shared = doc.add_object(dictionary! { "Font" => fonts });
+        let parent = doc.add_object(dictionary! { "Resources" => shared });
+        let pages = [0, 1].map(|_| doc.add_object(dictionary! { "Type" => "Page", "Parent" => parent }));
+        let output = PageOutput {
+            sole_equal_fonts: ["Anon", "Mapped", "Multi"].map(|name| (name.to_owned(), 65)).into(),
+            ..Default::default()
+        };
+        install_sole_equal_maps(&mut doc, pages[0], &output).unwrap();
+        let installed = resolve_resource_entry(&doc, pages[0], b"Font", b"Anon").unwrap();
+        let cmap = dict(deref(&doc, installed).unwrap()).unwrap().get(b"ToUnicode").unwrap();
+        let bytes = &deref(&doc, cmap).unwrap().as_stream().unwrap().content;
+        assert!(String::from_utf8_lossy(bytes).contains("<41> <003D>"));
+        assert!(!doc.get_dictionary(source).unwrap().has(b"ToUnicode"));
+        for name in [b"Alias".as_slice(), b"Mapped", b"Multi"] {
+            assert_eq!(resolve_resource_entry(&doc, pages[0], b"Font", name),
+                resolve_resource_entry(&doc, pages[1], b"Font", name));
+        }
+        assert_eq!(resolve_resource_entry(&doc, pages[1], b"Font", b"Anon"), Some(&Object::Reference(source)));
+    }
 }
 /// Standalone convenience helper.
 ///
@@ -974,7 +1009,47 @@ fn apply_page_output_at(
     if let (Some(keep_xobjects), Some(keep_fonts)) = (keep_xobjects, keep_fonts) {
         prune_dead_page_resources(doc, page, &keep_xobjects, &keep_fonts)?;
     }
+    install_sole_equal_maps(doc, page, output)?;
     Ok(counts)
+}
+
+// Some extractors only consult ToUnicode. A complete map is safe for a
+// one-code Type1 subset with no existing map and no conflicting replays.
+// Clone every shared dictionary on the path, retaining the original program.
+fn install_sole_equal_maps(doc: &mut Document, page: ObjectId, output: &PageOutput) -> Result<()> {
+    if output.sole_equal_fonts.is_empty() { return Ok(()); }
+    let Some(mut resources) = find_inherited_resources(doc, page)
+        .and_then(|r| deref(doc, r).ok()?.as_dict().ok()).cloned() else { return Ok(()) };
+    let Some(mut fonts) = page_effective_subdict(doc, page, b"Font").flatten().cloned()
+        else { return Ok(()) };
+    let mut changed = false;
+    for (name, &code) in &output.sole_equal_fonts {
+        let Some(mut font) = fonts.get(name.as_bytes()).ok()
+            .and_then(|v| deref(doc, v).ok()?.as_dict().ok()).cloned() else { continue };
+        if font.has(b"ToUnicode")
+            || !font.get(b"Subtype").and_then(Object::as_name).is_ok_and(|s| s == b"Type1")
+            || ![b"FirstChar".as_slice(), b"LastChar"].iter().all(|k|
+                font.get(k).and_then(Object::as_i64).ok() == Some(i64::from(code)))
+        {
+            continue;
+        }
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /Recovered-{code:02X} def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+             1 beginbfchar\n<{code:02X}> <003D>\nendbfchar\nendcmap\n\
+             CMapName currentdict /CMap defineresource pop\nend\nend\n"
+        );
+        font.set("ToUnicode", doc.add_object(Stream::new(Dictionary::new(), cmap.into_bytes())));
+        fonts.set(name.as_bytes(), doc.add_object(font));
+        changed = true;
+    }
+    if changed {
+        resources.set("Font", fonts);
+        dict_mut(doc.get_object_mut(page)?)?.set("Resources", resources);
+    }
+    Ok(())
 }
 
 fn resolve_optional_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<Option<&'a Dictionary>> {

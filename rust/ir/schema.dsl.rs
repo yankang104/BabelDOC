@@ -268,6 +268,8 @@ struct FontResource {
     pub encoding_length: i64,
     pub font_subtype: Option<String>,
     pub type3_em_height: Option<f64>,
+    /// Sorted outline-derived candidates. Each occurrence must still decode as "=".
+    pub inferred_equals: Option<Vec<u32>>,
     pub style_flags: FontStyleFlags,
     #[diagnostic]
     pub xref_id: Option<i64>,

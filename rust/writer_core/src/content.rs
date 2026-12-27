@@ -30,6 +30,7 @@ struct Font {
     encoding: i64,
     subtype: Option<String>,
     em: Option<f64>,
+    inferred_equals: Option<Vec<u32>>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct AvailableFonts {
@@ -100,6 +101,8 @@ pub struct PageOutput {
     pub used_extgstates: BTreeSet<String>,
     pub used_shadings: BTreeSet<String>,
     pub do_sites: Vec<DoCallSite>,
+    /// Page fonts used exclusively for a single recovered character code.
+    pub sole_equal_fonts: BTreeMap<String, u8>,
 }
 pub type LinkBox = (i64, i64, f64, f64, f64, f64);
 
@@ -114,6 +117,7 @@ impl Default for PageOutput {
             used_extgstates: BTreeSet::new(),
             used_shadings: BTreeSet::new(),
             do_sites: Vec::new(),
+            sole_equal_fonts: BTreeMap::new(),
         }
     }
 }
@@ -129,6 +133,7 @@ enum CharacterPayloadRef<'a> {
     SourceGlyph {
         cid: i64,
         is_newline: bool,
+        is_equal: bool,
         scope: RenderScope,
         render_mode: SourceRenderMode,
         clipped: bool,
@@ -153,6 +158,7 @@ impl CharacterPayloadRef<'_> {
         Self::SourceGlyph {
             cid,
             is_newline: matches!(decode, UnicodeDecodeStatus::Decoded { text } if text == "\n"),
+            is_equal: matches!(decode, UnicodeDecodeStatus::Decoded { text } if text == "="),
             scope: scope.clone(),
             render_mode,
             clipped,
@@ -1170,6 +1176,7 @@ fn collect_fonts(pool: &FontPool, ids: &[FontId]) -> Result<Fonts> {
                 encoding: f.encoding_length,
                 subtype: f.font_subtype.clone(),
                 em: f.type3_em_height,
+                inferred_equals: f.inferred_equals.clone(),
             },
         );
     }
@@ -2000,6 +2007,8 @@ struct StreamEmitter {
     active: Option<ActiveGroup>,
     text_state: Option<TextObjectState>,
     do_sites: Vec<DoCallSite>,
+    // None records a conflicting use, even if a later occurrence is plain.
+    sole_equal_fonts: BTreeMap<String, Option<u8>>,
 }
 
 impl StreamEmitter {
@@ -2473,6 +2482,8 @@ fn build_page_output_inner<'a>(
         used_extgstates: main.res.extgstates,
         used_shadings: main.res.shadings,
         do_sites: main.do_sites,
+        sole_equal_fonts: main.sole_equal_fonts.into_iter()
+            .filter_map(|(name, code)| code.map(|code| (name, code))).collect(),
     })
 }
 
@@ -2603,11 +2614,25 @@ fn render_character(
                 | SourceRenderMode::ClipOnly
         )
     );
-    let isolate = has_passthrough || debug || is_clip_mode;
+    // One source code can be a plain sign here and an overprinted symbol
+    // elsewhere. Supply replacement text only for the confirmed occurrence,
+    // leaving the shared font's ToUnicode and the original drawing untouched.
+    let actual_equal = matches!(c.payload, CharacterPayloadRef::SourceGlyph { is_equal: true, .. })
+        && resolved_font.and_then(|font| font.inferred_equals.as_deref())
+            .is_some_and(|codes| u32::try_from(id).is_ok_and(|code| codes.binary_search(&code).is_ok()));
+    let isolate = has_passthrough || debug || is_clip_mode || actual_equal;
     let b = c.bounding_box;
     let x = if c.vertical { b.x2 } else { b.x };
     let y = b.y;
     let font_name = font_id.unwrap_or("None");
+    // A nested form can inherit this font. In that case only use per-glyph
+    // ActualText, and never change the mapping visible to the form.
+    if scoped.is_empty() && resolved_font.is_some_and(|f| f.inferred_equals.is_some()) {
+        let code = u8::try_from(id).ok().filter(|_| actual_equal);
+        emitter.sole_equal_fonts.entry(font_name.to_owned())
+            .and_modify(|old| { if *old != code { *old = None; } })
+            .or_insert(code);
+    }
     let aspect_matrix;
     let orient = if c.vertical {
         "0 1 -1 0"
@@ -2619,6 +2644,9 @@ fn render_character(
     };
     if isolate {
         emitter.close_group();
+        if actual_equal {
+            emitter.stream.extend_from_slice(b"/Span << /ActualText <FEFF003D> >> BDC\n");
+        }
         emitter.stream.extend_from_slice(b"q ");
         if !preamble.is_empty() {
             emitter.stream.extend_from_slice(preamble);
@@ -2627,6 +2655,9 @@ fn render_character(
         append_character_prefix(&mut emitter.stream, font_name, size, orient, x, y);
         append_character_glyph_bytes(&mut emitter.stream, id, width);
         emitter.stream.extend_from_slice(b" Q\n");
+        if actual_equal {
+            emitter.stream.extend_from_slice(b"EMC\n");
+        }
         return Ok(true);
     }
 

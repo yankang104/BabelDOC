@@ -794,6 +794,7 @@ fn add_fonts_with_used_ids_at_page0(
             encoding_length: metadata.encoding_length,
             font_subtype: None,
             type3_em_height: None,
+            inferred_equals: None,
             style_flags: FontStyleFlags {
                 bold: Some(flags.bold),
                 italic: Some(flags.italic),

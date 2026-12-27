@@ -1528,6 +1528,7 @@ impl Typesetting {
                         && matches!(&content[index - 1], AddDebugInformationParagraphContent::Formula { id: left }
                             if left.0 + 1 == id.0);
                     out.push(unit);
+                    mark_subscript_base(&mut out, f);
                 }
             }
         }
@@ -3654,6 +3655,80 @@ mod tests {
     }
 
     #[test]
+    fn subscript_wraps_with_its_translated_base_only() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{AddDebugInformationStyledUnicodeText, DebugId, Formula, FormulaProtectionReason::*,
+            FormulaReport, LayoutId, ParagraphLayoutRole, ParagraphOcrState, TranslationPath};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face], ..Default::default() };
+        let stage = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let mut styles = StylePool::new();
+        let style = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("Test".into()), font_size: Some(10.),
+        });
+        let bounds = BoundingBox { x: 0., y: 0., x2: 9., y2: 5. };
+        let small = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some("Test".into()), font_size: Some(7.),
+        });
+        let prepare = |prefix: &str, expression: &str, y_offset, reason| {
+            let mut pool = FormulaPool::new();
+            let characters = expression.chars().enumerate().map(|(i, c)| {
+                let x = i as f64 * 3.;
+                let b = BoundingBox { x, x2: x + 3., ..bounds };
+                StylesAndFormulasCharacter::new(None, None, small, b, RenderOrder::Original { order: i as i64, sub: 0 },
+                    3., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                        cid: c as i64, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: c.to_string() },
+                        visual_bbox: b, scope: RenderScope::PageMainStream, render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                        visibility: Default::default(),
+                    })
+            }).collect();
+            let id = pool.push(Formula {
+                expression: Some(expression.into()), continues_previous: false, bounding_box: bounds,
+                characters, curves: vec![], forms: vec![], x_offset: 0., y_offset, x_advance: 0.,
+                protection_reasons: vec![reason],
+            });
+            let content = vec![
+                AddDebugInformationParagraphContent::TranslatedText {
+                    value: AddDebugInformationStyledUnicodeText::new(None, Some(style), prefix.into()),
+                },
+                AddDebugInformationParagraphContent::Formula { id },
+            ];
+            let paragraph = AddDebugInformationParagraph::new(vec![], ParagraphId(1),
+                ParagraphOrigin::DocumentText { debug_id: DebugId("script".into()), layout_id: LayoutId(0),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "plain text".into() },
+                Some(bounds), Some(style), content, vec![], RenderScope::PageMainStream, None, false, false, None,
+                ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
+                    path: TranslationPath::LlmOnly, formulas: FormulaReport::empty() });
+            stage.prepare_paragraph_units(&paragraph, &pool, &styles, &FontTable::default(),
+                ParagraphPlan { role: Some(Role::Body), ..Default::default() }).unwrap().units
+        };
+        for english in [true, false] {
+            let mut units = prepare("中文 AB", "23c", -2., CornerMark);
+            assert_eq!(units.len(), 6);
+            let width = units[..5].iter_mut().map(|u| u.layout_width().unwrap()).sum::<f64>();
+            let area = BoundingBox { x2: width + 1., y2: 60., ..bounds };
+            let (mut placed, fitted) = stage.layout(&mut units, &area, None, 1., 1.2,
+                LineIndent::None, english, Alignment::Left, true, false).unwrap();
+            assert!(fitted);
+            let last = placed[5].box_value().unwrap();
+            assert!(placed[1].box_value().unwrap().y > last.y2);
+            assert!(placed[3].box_value().unwrap().y < last.y2);
+            assert!(placed[4].box_value().unwrap().y < last.y2);
+        }
+        for (prefix, expr, offset, reason) in [
+            ("AB ", "23c", -2., CornerMark), ("AB", "23c", 2., CornerMark),
+            ("AB", "2+3", -2., CornerMark), ("AB", "23c", -2., LinkedCitation),
+            ("AB", "23c", 0., CornerMark), ("cAB", "23c", -2., CornerMark),
+        ] {
+            let units = prepare(prefix, expr, offset, reason);
+            assert!(!units.is_empty() && units.iter().all(|u| u.keep_together_end.is_none()));
+        }
+    }
+
+    #[test]
     fn short_abbreviation_keeps_both_parentheses_after_reordering() {
         use super::*;
         let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4341,6 +4416,39 @@ mod tests {
         }
     }
 
+}
+
+// A translated variable or acronym may precede a separately replayed index.
+// Keep the pair on one line without enlarging the protected translation span.
+fn mark_subscript_base(units: &mut [TypesettingUnit], f: &babeldoc_ir::Formula) {
+    if f.protection_reasons != [babeldoc_ir::FormulaProtectionReason::CornerMark]
+        || f.y_offset >= 0. || f.continues_previous || !f.curves.is_empty() || !f.forms.is_empty()
+    {
+        return;
+    }
+    let Some(index) = f.expression.as_deref() else { return };
+    if !index.starts_with(|c: char| c.is_ascii_digit()) || !index.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return;
+    }
+    let Some((script, preceding)) = units.split_last() else { return };
+    let Some(size) = preceding.last().and_then(|u| u.font_size) else { return };
+    let Some(formula) = &script.formula else { return };
+    let mut glyphs = formula.pdf_character.iter().filter(|ch| !ch.is_synthetic_space()).peekable();
+    if glyphs.peek().is_none() || !glyphs.all(|ch| ch.pdf_style.font_size.is_some_and(|s| s < size)) {
+        return;
+    }
+    // Inspect the whole identifier so a suffix of a word never becomes a base.
+    let is_identifier = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let len = preceding.iter().rev().take_while(|u| u.try_get_unicode()
+        .is_some_and(|s| s.ends_with(is_identifier))).count();
+    let start = preceding.len() - len;
+    if len == 0 || !preceding[start..].iter().all(|u| u.link_anchor_id.is_none()
+        && u.unicode.as_deref().is_some_and(|s| s.len() == 1 && s.starts_with(|c: char|
+            c.is_ascii_uppercase() || (len == 1 && c.is_ascii_lowercase())))) {
+        return;
+    }
+    let end = units.len();
+    for unit in &mut units[start..] { unit.keep_together_end = Some(end); }
 }
 
 fn mark_body_tail(units: &mut [TypesettingUnit]) {

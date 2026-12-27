@@ -1397,6 +1397,7 @@ impl TransferBuilder {
             encoding_length,
             font_subtype,
             type3_em_height,
+            inferred_equals: None,
             style_flags,
             xref_id,
         });

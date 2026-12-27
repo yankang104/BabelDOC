@@ -10,7 +10,10 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 include!("font_cmap_data.rs");
+mod anonymous;
 mod maps;
+#[cfg(test)]
+mod outline_tests;
 use lopdf::resource::Policy;
 #[cfg(test)]
 pub(crate) use maps::projection_codes;
@@ -530,6 +533,7 @@ pub struct FontBackend {
     width_ranges: Vec<(u32, u32, f64)>,
     metric_widths: BTreeMap<String, f64>,
     unicode: Arc<BTreeMap<u32, String>>,
+    pub(super) inferred_equals: Vec<u32>,
     unicode_ranges: Arc<Vec<(u32, u32, UnicodeTarget, usize)>>,
     unicode_order: Arc<BTreeMap<u32, usize>>,
     cmap: Arc<BTreeMap<Vec<u8>, u32>>,
@@ -763,6 +767,7 @@ impl FontBackend {
             monospace: None,
             legacy_descent: num(doc, descriptor.get(b"Descent").ok(), 0.0)?,
             type3_metrics: None,
+            inferred_equals: Vec::new(),
             embedded_font: None,
             projection_bboxes: Vec::new(),
             projection_cmap: Vec::new(),
@@ -876,8 +881,9 @@ impl FontBackend {
                 None => None,
             };
         }
+        let mut anonymous_names = BTreeMap::new();
         let metrics_replaced = if !out.multibyte {
-            populate_simple_tables(doc, spec, &mut out)?
+            populate_simple_tables(doc, spec, &mut out, &mut anonymous_names)?
         } else {
             false
         };
@@ -907,8 +913,23 @@ impl FontBackend {
                 }
             }
         }
-        if let Some(program) = out.embedded_font.as_deref() {
-            if let Ok((style, glyph_boxes)) = freetype_details(program, "", false) {
+        if let Some(program) = out.embedded_font.as_ref() {
+            if let Ok(mut face) = freetype::Library::init()
+                .and_then(|lib| lib.new_memory_face(Rc::clone(program), 0))
+            {
+                let (style, glyph_boxes) = freetype_details(&mut face, "", false);
+                if !anonymous_names.is_empty()
+                    && !projection_descriptor.has(b"FontFile") && !projection_descriptor.has(b"FontFile2")
+                    && let Ok(file) = projection_descriptor.get(b"FontFile3")
+                    && let Ok(stream) = resolve_stream(doc, file)
+                    && stream.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|s| s == b"Type1C")
+                {
+                    for (code, glyph) in anonymous_names {
+                        if anonymous::is_equal(&face, &glyph) {
+                            out.inferred_equals.push(u32::from(code));
+                        }
+                    }
+                }
                 out.monospace = Some(style.mono);
                 out.style = Some(style);
                 out.projection_bboxes = glyph_boxes;
@@ -1011,6 +1032,16 @@ impl FontBackend {
         {
             out.encoding_length = 2;
         }
+        // Differences selects a glyph in place of the default base encoding.
+        // An explicit ToUnicode entry (including a range) always takes priority.
+        out.inferred_equals.retain(|&code| {
+            !out.unicode_order.contains_key(&code)
+                && !out.unicode.get(&code).is_some_and(|s| s == "=")
+                && lookup(&out.unicode_ranges, code, |r| (r.0, r.1)).is_none()
+        });
+        for &code in &out.inferred_equals {
+            Arc::make_mut(&mut out.unicode).insert(code, "=".into());
+        }
         out.legacy_descent = out.descent;
         Ok(out)
     }
@@ -1084,6 +1115,7 @@ fn populate_simple_tables(
     doc: &Document,
     spec: &Dictionary,
     out: &mut FontBackend,
+    anonymous_names: &mut BTreeMap<u8, String>,
 ) -> Result<bool, FontError> {
     let mut metrics_replaced = false;
     if out.subtype != "Type3" {
@@ -1166,6 +1198,7 @@ fn populate_simple_tables(
         }
     }
     let mut cid = 0i128;
+    let mut named = [false; 256];
     for item in differences {
         if let Object::Integer(n) = item {
             cid = n as i128;
@@ -1174,6 +1207,16 @@ fn populate_simple_tables(
             if let Some(text) = glyph_name_unicode(&glyph) {
                 if let Ok(code) = u32::try_from(cid) {
                     unicode.insert(code, text);
+                    if let Some(flag) = named.get_mut(code as usize) { *flag = true; }
+                }
+            }
+            // Only the final Differences entry selects a glyph. Never let an
+            // earlier anonymous name stand for a later unknown or .notdef.
+            if out.font_subtype == "Type1" && let Ok(code) = u8::try_from(cid) {
+                if !named[code as usize] && anonymous::numeric_name(&glyph) {
+                    anonymous_names.insert(code, glyph);
+                } else {
+                    anonymous_names.remove(&code);
                 }
             }
             cid += 1;
@@ -2075,14 +2118,10 @@ fn glyph_bbox(face: &freetype::Face, gid: u32, scale: f64) -> [f64; 4] {
 }
 
 fn freetype_details(
-    bytes: &[u8],
+    face: &mut freetype::Face,
     requested_name: &str,
     need_boxes: bool,
-) -> Result<(FontStyleFlags, Vec<[f64; 4]>), FontError> {
-    let lib = freetype::Library::init().map_err(|e| FontError::FreeType(e.to_string()))?;
-    let mut face = lib
-        .new_memory_face(bytes.to_vec(), 0)
-        .map_err(|e| FontError::FreeType(e.to_string()))?;
+) -> (FontStyleFlags, Vec<[f64; 4]>) {
     let (units, b, ascender, descender) = {
         let raw = face.raw();
         (
@@ -2125,7 +2164,7 @@ fn freetype_details(
     };
     if face.is_sfnt() {
         // OS/2 sFamilyClass == 8 (sans-serif) maps to MuPDF's non-serif flag.
-        if let Some(os2) = freetype::tt_os2::TrueTypeOS2Table::from_face(&mut face) {
+        if let Some(os2) = freetype::tt_os2::TrueTypeOS2Table::from_face(face) {
             flags.serif = os2.s_family_class() & 0x0800 == 0;
             if os2.fs_type() & (0x0002 | 0x0200) != 0 {
                 flags.never_embed = true;
@@ -2165,10 +2204,10 @@ fn freetype_details(
         let count = face.num_glyphs().max(0) as u32;
         glyph_boxes.reserve(count as usize);
         for gid in 0..count {
-            glyph_boxes.push(glyph_bbox(&face, gid, 1000.0 / units));
+            glyph_boxes.push(glyph_bbox(face, gid, 1000.0 / units));
         }
     }
-    Ok((flags, glyph_boxes))
+    (flags, glyph_boxes)
 }
 
 fn float_value(doc: &Document, o: &Object) -> Result<f64, &'static str> {

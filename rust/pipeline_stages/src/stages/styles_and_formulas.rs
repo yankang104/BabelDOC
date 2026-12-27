@@ -672,6 +672,7 @@ struct RelationSpan {
     label: Range<usize>,
     value: Option<Range<usize>>,
     alias: Option<Range<usize>>,
+    scalar_equality: bool,
     literal: bool,
     boxed: bool,
 }
@@ -695,9 +696,10 @@ fn relation_spans(text: &str) -> impl Iterator<Item = RelationSpan> + '_ {
         let after = right.trim_start();
         let operator = |ch: char| "=<>≤≥≈≠+−±×*/∕÷·^-∈∉∑∏∫√∆".contains(ch);
         let value = field.name("value").map(|v| v.range());
+        let equality = field.name("op")?.as_str() == "=";
         // An equality between symbolic operands can be an identity. A function,
         // subscript, arithmetic expression or chain belongs to the math scanner.
-        if value.is_none() && (field.name("op")?.as_str() == "=" || right.starts_with('('))
+        if value.is_none() && (equality || right.starts_with('('))
             || before.ends_with(operator) || after.starts_with(operator)
             || in_expression_group(before) || before.ends_with([':', '|']) || after.starts_with(['}', ']'])
             || SERIES_SEPARATOR.find(after).is_some_and(|m| m.start() == 0)
@@ -711,7 +713,8 @@ fn relation_spans(text: &str) -> impl Iterator<Item = RelationSpan> + '_ {
         let standalone = !left.chars().chain(right.chars()).any(char::is_alphabetic);
         Some(RelationSpan {
             span: whole.range(), label: field.name("label")?.range(), value,
-            alias: field.name("alias").map(|a| a.range()), literal: quoted || standalone, boxed: false,
+            alias: field.name("alias").map(|a| a.range()), scalar_equality: equality,
+            literal: quoted || standalone, boxed: false,
         })
     })
 }
@@ -856,7 +859,9 @@ fn classify_inline_runs(
                         && !(alias && *r == FormulaProtectionReason::FormulaFont))
             })
         { continue; }
-        let styled = !field.label.is_empty() && isolated_variable_style(characters,
+        // A font switch around a variable does not make the sign or unit of
+        // a prose measurement part of the number, even across a line break.
+        let styled = !field.scalar_equality && !field.label.is_empty() && isolated_variable_style(characters,
             boundary(field.label.start), boundary(field.label.end));
         for i in span {
             // An explicit layout region is authoritative, even for just one
@@ -1746,7 +1751,8 @@ fn inline_ranges(lines: &[LocalComposition], preceding: Option<&str>, caption: b
                 };
                 ranges[*row].relations.push(RelationSpan {
                     span: clip(&field.span), label: clip(&field.label), value: field.value.as_ref().map(clip),
-                    alias: field.alias.as_ref().map(clip), literal: field.literal, boxed,
+                    alias: field.alias.as_ref().map(clip), scalar_equality: field.scalar_equality,
+                    literal: field.literal, boxed,
                 });
             }
         }
@@ -2369,13 +2375,14 @@ fn attach_math_rules(
         let mut candidates = owners.iter().filter(|(_, _, formula, scope)| {
             curve.scope() == scope && flat_curve_formula_score(bounds, formula).is_some()
         });
-        if curve.clip().is_none()
-            && matches!(curve.kind(), babeldoc_ir::CurveKind::Path { .. })
+        if matches!(curve.kind(), babeldoc_ir::CurveKind::Path { .. })
             && !fixed.iter().any(|r| (r.x..=r.x2).contains(&x) && (r.y..=r.y2).contains(&y))
             && let Some((paragraph, composition, ..)) = candidates.next()
             && candidates.next().is_none()
             && let LocalComposition::Formula(formula) = &mut paragraphs[*paragraph].compositions[*composition]
         {
+            // A clip controls painting, not ownership. Keep it on the original path
+            // so the expression reader sees the bar and the writer moves both together.
             formula.curves.push(curve);
         } else {
             page_curves.push(curve);
@@ -2799,13 +2806,13 @@ pub fn process(
 #[cfg(test)]
 mod layout_regression_tests {
     use babeldoc_ir::{
-        BoundingBox, CharacterStyle, GraphicStateId, ParagraphFinderCharacter,
+        BoundingBox, CharacterStyle, ClipId, ClipNode, ClipPool, CurveKind, CtmId,
+        GraphicStateId,
+        ParagraphFinderCharacter,
         ParagraphFinderCharacterPayload, RenderOrder, RenderScope, SourceRenderMode,
-        SourceVisibilitySignals, StylePool, UnicodeDecodeStatus,
+        SourceVisibilitySignals, StylePool, UnicodeDecodeStatus, PathOp, Point2D, PdfMatrix,
     };
-    use super::{
-        extend_inline_protection, flat_curve_formula_score, flat_curve_overlaps_composition,
-    };
+    use super::{extend_inline_protection, flat_curve_formula_score, flat_curve_overlaps_composition};
 
     #[test]
     fn zero_height_fraction_bar_is_matched_to_its_formula() {
@@ -2859,6 +2866,73 @@ mod layout_regression_tests {
             &oversized_rule,
             &composition
         ));
+    }
+
+    fn rectangle_clip(pool: &mut ClipPool, x: f64, y: f64, x2: f64, y2: f64, parent: Option<ClipId>) -> ClipId {
+        pool.push(ClipNode {
+            parent,
+            path: vec![
+                PathOp::MoveTo(Point2D { x, y }),
+                PathOp::LineTo(Point2D { x: x2, y }),
+                PathOp::LineTo(Point2D { x: x2, y: y2 }),
+                PathOp::LineTo(Point2D { x, y: y2 }),
+                PathOp::ClosePath,
+            ],
+            ctm: PdfMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 },
+            evenodd: false,
+        })
+    }
+
+    fn fraction_bar(clip: Option<ClipId>, x: f64, y: f64, x2: f64) -> babeldoc_ir::ParagraphFinderCurve {
+        babeldoc_ir::ParagraphFinderCurve::new(
+            BoundingBox { x, y, x2, y2: y },
+            GraphicStateId(0),
+            clip,
+            RenderScope::PageMainStream,
+            RenderOrder::Original { order: 29, sub: 0 },
+            CtmId(0),
+            CurveKind::Path {
+                fill_background: false,
+                stroke_path: true,
+                evenodd: false,
+                primitive_rect: None,
+                segments: vec![
+                    PathOp::MoveTo(Point2D { x, y }),
+                    PathOp::LineTo(Point2D { x: x2, y }),
+                ],
+                render_in_normal_mode: true,
+            },
+        )
+    }
+
+    #[test]
+    fn clipped_fraction_keeps_its_expression_and_original_clip() {
+        use super::*;
+        let (styles, mut characters) = make_line("x5");
+        for (glyph, bottom) in characters.iter_mut().zip([2., -9.]) {
+            let bounds = BoundingBox { x: 2., y: bottom, x2: 8., y2: bottom + 7. };
+            glyph.set_bounding_box(bounds);
+            if let ParagraphFinderCharacterPayload::SourceGlyph { visual_bbox, .. } = glyph.payload_mut() {
+                *visual_bbox = bounds;
+            }
+        }
+        let mut clips = ClipPool::new();
+        let full = rectangle_clip(&mut clips, -1., -1., 11., 1., None);
+        let partial = rectangle_clip(&mut clips, 3., -1., 6., 1., None);
+        let outside = rectangle_clip(&mut clips, 20., -1., 30., 1., None);
+        let hidden = rectangle_clip(&mut clips, -1., -1., 11., 1., Some(outside));
+        for clip in [None, Some(full), Some(partial), Some(hidden)] {
+            let bar = fraction_bar(clip, 2., 0., 8.);
+            let paragraphs = classify_sample_paragraphs(styles.clone(), vec![characters.clone()], vec![bar], "plain text");
+            let [LocalComposition::Formula(f)] = paragraphs[0].compositions.as_slice()
+                else { panic!("fraction was split for {clip:?}") };
+            let glyphs = f.characters.iter().cloned().map(to_sf_character).collect::<Vec<_>>();
+            let curves = f.curves.iter().cloned().map(to_sf_curve).collect::<Vec<_>>();
+            let expression = crate::translation::formula_text::read_expression(&glyphs, &curves, &[], &styles);
+            assert_eq!(expression.as_deref(), Some("(x)/(5)"), "{clip:?}");
+            assert_eq!(curves.len(), 1);
+            assert_eq!(*curves[0].clip(), clip);
+        }
     }
 
     fn make_line(text: &str) -> (StylePool, Vec<ParagraphFinderCharacter>) {
@@ -3262,6 +3336,49 @@ mod layout_regression_tests {
             let (styles, mut chars) = make_line("When x < 0, stop.");
             for c in &mut chars[span] { c.set_formula_layout_id(Some(babeldoc_ir::LayoutId(3))); }
             assert_eq!(protected_objects(styles, chars), [expected]);
+        }
+    }
+
+    #[test]
+    fn font_switches_and_wrapping_keep_styled_comparisons_intact() {
+        for op in ["!=", "<=", ">="] {
+            let expr = format!("b {op} 6");
+            let text = format!("The Python test {expr} returns a Boolean.");
+            let (mut styles, mut chars) = make_line(&text);
+            let italic = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("Italic".into()), font_size: Some(10.),
+            });
+            chars[text.find(&expr).unwrap()].set_style(italic);
+            assert_eq!(protected_objects(styles, chars), [expr]);
+        }
+    }
+
+    #[test]
+    fn font_switches_and_wrapping_do_not_turn_prose_measurements_into_equations() {
+        for (text, expected) in [
+            ("When b =6 μm, the mode is cut off.", "6"),
+            ("The loss at R = 14 cm is small.", "14"),
+            ("The core has a = 8 μm and b = 6.2 μm.", "8|6.2"),
+        ] {
+            let (mut styles, mut chars) = make_line(text);
+            let variable = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("Italic".into()), font_size: Some(10.),
+            });
+            let symbol = styles.push(CharacterStyle {
+                graphic_state: GraphicStateId(0), font_key: Some("SymbolSubset".into()), font_size: Some(10.),
+            });
+            for (i, c) in text.chars().enumerate() {
+                if c == '=' {
+                    chars[i-2].set_style(variable);
+                    chars[i].set_style(symbol);
+                }
+            }
+            assert_eq!(protected_objects(styles.clone(), chars.clone()).join("|"), expected, "{text}");
+            for (i, _) in text.chars().enumerate().filter(|(_, c)| *c == ' ') {
+                let lines = vec![chars[..i].to_vec(), chars[i+1..].to_vec()];
+                let parts = protected_in_paragraph(styles.clone(), lines, "plain text");
+                assert_eq!(parts.join("|"), expected, "{text} at {i}");
+            }
         }
     }
 
@@ -3900,6 +4017,7 @@ mod layout_regression_tests {
         let mut resources = FontPool::new();
         let italic = resources.push(babeldoc_ir::FontResource {
             id: babeldoc_ir::FontId(0), source_key: "F211".into(), name: "NimbusRomNo9L-ReguItal".into(),
+            inferred_equals: None,
             encoding_length: 1, font_subtype: Some("Type1".into()), type3_em_height: None, xref_id: None,
             style_flags: babeldoc_ir::FontStyleFlags { bold: None, italic: Some(true), monospace: None, serif: None },
         });
@@ -4052,6 +4170,7 @@ mod layout_regression_tests {
         let mut fonts = FontPool::new();
         let symbol = fonts.push(FontResource {
             id: FontId(0), source_key: "math".into(), name: "BFIOQI+CMSY10".into(),
+            inferred_equals: None,
             encoding_length: 1, font_subtype: Some("Type1".into()), type3_em_height: None, xref_id: None,
             style_flags: FontStyleFlags { bold: None, italic: None, monospace: None, serif: None },
         });

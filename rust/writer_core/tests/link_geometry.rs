@@ -13,8 +13,7 @@ fn bounds(x: f64, y: f64, x2: f64, y2: f64) -> BoundingBox {
     BoundingBox { x, y, x2, y2 }
 }
 
-#[test]
-fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
+fn source_document(decode: UnicodeDecodeStatus, inferred_equals: Option<Vec<u32>>) -> WriterIrDocument {
     let glyph_box = bounds(70.0, 90.0, 75.0, 100.0);
     let cropbox = bounds(20.0, 30.0, 320.0, 430.0);
     let mut graphic_states = GraphicStatePool::new();
@@ -27,6 +26,7 @@ fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
         encoding_length: 1,
         font_subtype: Some("Type1".into()),
         type3_em_height: None,
+        inferred_equals,
         style_flags: FontStyleFlags {
             bold: None,
             italic: None,
@@ -53,7 +53,7 @@ fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
         false,
         WriterCharacterPayload::SourceGlyph {
             cid: 2,
-            decode: UnicodeDecodeStatus::Decoded { text: "2".into() },
+            decode,
             visual_bbox: glyph_box,
             scope: RenderScope::PageMainStream,
             render_mode: SourceRenderMode::Fill,
@@ -101,7 +101,7 @@ fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
         Vec::new(),
         Vec::new(),
     );
-    let document = WriterIrDocument::new(
+    WriterIrDocument::new(
         vec![page],
         vec![PageObjectId(1)],
         graphic_states,
@@ -109,7 +109,12 @@ fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
         CurveCtmPool::new(),
         GraphicOpPool::new(),
         ClipPool::new(),
-    );
+    )
+}
+
+#[test]
+fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
+    let document = source_document(UnicodeDecodeStatus::Decoded { text: "2".into() }, None);
     let page = &document.pages()[0];
 
     let result = build_page_output(
@@ -129,4 +134,29 @@ fn link_and_destination_on_the_same_drawn_glyph_follow_the_page_matrix() {
             (2, -1, 50.0, 60.0, 55.0, 70.0),
         ]
     );
+}
+
+#[test]
+fn only_confirmed_outline_replays_supply_replacement_text() {
+    let decoded = |s: &str| UnicodeDecodeStatus::Decoded { text: s.into() };
+    for (decode, candidates, expected) in [
+        (decoded("="), Some(vec![2]), true),
+        (decoded("="), None, false),
+        (decoded("="), Some(vec![3]), false),
+        (decoded("μ"), Some(vec![2]), false),
+        (UnicodeDecodeStatus::FallbackCid { cid: 2 }, Some(vec![2]), false),
+    ] {
+        let doc = source_document(decode, candidates);
+        for merge_text_blocks in [false, true] {
+            let output = build_page_output(&doc, &doc.pages()[0], &BuildOptions {
+                merge_text_blocks, ..Default::default()
+            }).unwrap();
+            assert_eq!(output.sole_equal_fonts.get("F1").copied(), expected.then_some(2));
+            let text = String::from_utf8(output.stream).unwrap();
+            assert!(text.contains("<02> Tj"), "{text}");
+            assert_eq!(text.contains("/ActualText <FEFF003D>"), expected, "{text}");
+            assert_eq!(text.matches("BDC").count(), usize::from(expected));
+            assert_eq!(text.matches("EMC").count(), usize::from(expected));
+        }
+    }
 }
