@@ -390,7 +390,7 @@ fn transfer_formula(
     marker: &InputPlaceholder,
 ) -> Option<FormulaId> {
     let InputPlaceholder::Formula(marker) = marker else { return None };
-    if marker.is_list_marker || marker.is_source_object() { return None; }
+    if marker.is_list_marker { return None; }
     let source = &document.pages()[from.page];
     let target = &document.pages()[to.page];
     let paragraph = &source.paragraphs()[from.paragraph];
@@ -400,8 +400,12 @@ fn transfer_formula(
     if paragraph.scope() != &RenderScope::PageMainStream
         || target.paragraphs()[to.paragraph].scope() != &RenderScope::PageMainStream
         || formula.characters.iter().any(|character| character.link_anchor_id().is_some())
-        || !formula.curves.is_empty() || !formula.forms.is_empty() || formula.continues_previous
+        || formula.continues_previous
     {
+        return None;
+    }
+    if from.page == to.page && formula.characters.is_empty() { return Some(*id); }
+    if marker.is_source_object() || !formula.curves.is_empty() || !formula.forms.is_empty() {
         return None;
     }
     if from.page == to.page { return Some(*id); }

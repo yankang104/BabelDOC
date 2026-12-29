@@ -257,6 +257,87 @@ def test_inline_stencils_reflow_as_one_formula_and_display_stays_in_place(tmp_pa
         assert tuple(bar) == pytest.approx((inline.x0, inline.y0 - scale, second.x1, inline.y0 - scale), abs=0.01)
 
 
+@pytest.mark.parametrize('cross_page', [False, True])
+def test_graphic_inline_objects_follow_a_reordered_clause_on_the_same_page(tmp_path, cross_page):
+    from test_translation_layout import BodyCache
+
+    class Columns:
+        def handle_document(self, pages, pdf, config, save_debug_image):
+            for page in pages:
+                areas = ([15., 105., 160., 143.], [180., 15., 328., 47.])
+                if cross_page:
+                    areas = areas[page.page_number:page.page_number + 1]
+                yield page, YoloResult({0: 'plain text'}, boxes=[
+                    YoloBox(xyxy=np.array(area), conf=np.float64(1), cls=0) for area in areas
+                ])
+
+    source = tmp_path / 'graphic-columns.pdf'
+    with pymupdf.open() as pdf:
+        first = pdf.new_page(width=340, height=180)
+        if cross_page:
+            pdf.new_page(width=340, height=180)
+        masks = []
+        for pattern in (b'\x0f' * 8, b'\x55' * 8, b'\x33' * 8):
+            mask = pdf.get_new_xref()
+            pdf.update_object(mask, '<< /Type /XObject /Subtype /Image /Width 8 /Height 8 '
+                                    '/BitsPerComponent 1 /ImageMask true >>')
+            pdf.update_stream(mask, pattern)
+            masks.append(mask)
+        for page in pdf:
+            resources = int(pdf.xref_get_key(page.xref, 'Resources')[1].split()[0])
+            pdf.xref_set_key(resources, 'XObject', '<< ' + ' '.join(
+                f'/Sample{index} {mask} 0 R' for index, mask in enumerate(masks)
+            ) + ' >>')
+
+        def draw_mask(page, index, x, y):
+            page.insert_text((x, y), 'x')
+            pdf.update_stream(page.get_contents()[-1],
+                              f'q 9 0 0 7 {x} {180 - y} cm /Sample{index} Do Q'.encode())
+
+        first = pdf[0]
+        first.insert_text((25, 125), 'We compare ', fontsize=10)
+        draw_mask(first, 0, 86, 125)
+        first.insert_text((101, 125), 'with', fontsize=10)
+        last = pdf[-1]
+        draw_mask(last, 1, 190, 35)
+        last.insert_text((205, 35), 'and', fontsize=10)
+        draw_mask(last, 2, 234, 35)
+        last.insert_text((249, 35), '. The cell is dry.', fontsize=10)
+        pdf.save(source)
+
+    def translate_sentence(row, _):
+        if row['layout_label'] == 'passage_context':
+            return '电池干燥。'
+        markers = re.findall(r'<f id="[1-9]\d*">\ufffc</f>', row['input'])
+        assert len(markers) == len(set(markers)) == 3
+        return f'我们比较{markers[1]}和{markers[2]}与{markers[0]}的差异。'
+
+    translator, cache = PassageTranslator(translate_sentence), BodyCache()
+    for _ in range(2 if not cross_page else 1):
+        result = translate(TranslationConfig(
+            translator, source, 'en', 'zh-CN', Columns(), no_dual=True, body_cache=cache,
+            output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+            auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True, skip_clean=True,
+        ))
+        assert result.quality == {
+            'outcome': 'partial' if cross_page else 'complete',
+            'translated': 0 if cross_page else 2, 'unresolved': 2 if cross_page else 0,
+            'pages': [1, 2] if cross_page else [],
+        }
+        with pymupdf.open(source) as original, pymupdf.open(result.mono_pdf_path) as output:
+            before = [image['digest'] for page in original for image in page.get_image_info(hashes=True)]
+            after = [image['digest'] for page in output for image in page.get_image_info(hashes=True)]
+            assert sorted(after) == sorted(before)
+            text = ''.join(''.join(page.get_text().split()) for page in output)
+            assert text == ('Wecomparewithand.电池干燥。' if cross_page else '我们比较和与的差异。电池干燥。')
+            if not cross_page:
+                areas = sorted((pymupdf.Rect(image['bbox']) for image in output[0].get_image_info()), key=lambda box: (box.y0, box.x0))
+                assert len(areas) == 3
+                assert all(abs(area.width / area.height - 9 / 7) < 0.01 for area in areas)
+    assert len(translator.requests) == (3 if cross_page else 2)
+    assert cache.writes == (['batch'] if cross_page else ['batch', 'batch'])
+
+
 @pytest.mark.parametrize('artwork', ['stencil', 'vector'])
 def test_ambiguous_inline_artwork_preserves_only_its_paragraph(tmp_path, caplog, artwork):
     class BodyLayout:
