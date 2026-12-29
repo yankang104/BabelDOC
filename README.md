@@ -2,7 +2,7 @@
 
 YK 翻译链路的 **Rust + Python 学术 PDF 解析、翻译编排与排版引擎**。负责将原始 PDF 解析为类型化中间表示（IR），识别版面、段落、公式、表格与样式，在送译前本地保护数学与学术对象，调度批量翻译与容错补译，并通过后台并发草排、统一字号与字体子集化写出保真度更高的单语及双语 PDF。
 
-**0.8.2+yk.18**　[引擎发布包](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.18) · [下载 Zotero PDF2zh (YK)](https://github.com/yankang104/zotero-pdf2zh/releases/latest) · [源码构建说明](docs/DEVELOPMENT.zh.md) · [安装与升级](https://github.com/yankang104/zotero-pdf2zh/blob/main/docs/zh/guide/installation.md) · [反馈问题](https://github.com/yankang104/zotero-pdf2zh/issues)
+**0.8.2+yk.19**　[引擎发布包](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.19) · [下载 Zotero PDF2zh (YK)](https://github.com/yankang104/zotero-pdf2zh/releases/latest) · [源码构建说明](docs/DEVELOPMENT.zh.md) · [安装与升级](https://github.com/yankang104/zotero-pdf2zh/blob/main/docs/zh/guide/installation.md) · [反馈问题](https://github.com/yankang104/zotero-pdf2zh/issues)
 
 ![YK 双语排版示例，由本地模拟接口提供译文，左侧为原文，右侧为译文。](docs/images/yk-bilingual.png)
 
@@ -65,10 +65,10 @@ YK 翻译链路的 **Rust + Python 学术 PDF 解析、翻译编排与排版引�
 
 | 组件 | 配套版本 | 负责的工作 |
 | --- | --- | --- |
-| [PDFMathTranslate-next](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.20) | `2.10.2+yk.20` | 任务配置、模型接口和翻译请求 |
-| [BabelDOC](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.18) | `0.8.2+yk.18` | PDF 解析、公式与排版保护、字体和 PDF 输出 |
+| [PDFMathTranslate-next](https://github.com/yankang104/PDFMathTranslate-next/releases/tag/v2.10.2-yk.21) | `2.10.2+yk.21` | 任务配置、模型接口和翻译请求 |
+| [BabelDOC](https://github.com/yankang104/BabelDOC/releases/tag/v0.8.2-yk.19) | `0.8.2+yk.19` | PDF 解析、公式与排版保护、字体和 PDF 输出 |
 
-普通桌面用户直接下载 [Zotero PDF2zh (YK) 4.2.27](https://github.com/yankang104/zotero-pdf2zh/releases/tag/v4.2.27) 中的 `zotero-pdf-2-zh.xpi` 与 `server.zip` 即可。YK Server 4.2.27 首次启动会自动准备 Python 3.12 环境、按 SHA-256 校验安装引擎 wheel（非 Windows x64 从匹配标签源码编译）并下载字体与版面模型。
+普通桌面用户直接下载 [Zotero PDF2zh (YK) 4.2.28](https://github.com/yankang104/zotero-pdf2zh/releases/tag/v4.2.28) 中的 `zotero-pdf-2-zh.xpi` 与 `server.zip` 即可。YK Server 4.2.28 首次启动会自动准备 Python 3.12 环境、按 SHA-256 校验安装引擎 wheel（非 Windows x64 从匹配标签源码编译）并下载字体与版面模型。
 
 ---
 
