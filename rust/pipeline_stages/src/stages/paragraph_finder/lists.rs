@@ -1,5 +1,6 @@
 use super::*;
 use std::ops::Range;
+use babeldoc_ir::FormulaProtectionReason;
 
 pub(crate) fn list_marker_range(text: &str) -> Option<Range<usize>> {
     let text = text.lines().next()?;
@@ -135,26 +136,36 @@ struct Row<'a> {
     marker: Option<String>,
     body: &'a str,
     body_x: f64,
+    marker_end: f64,
+    baseline: f64,
+    marker_range: Option<Range<usize>>,
 }
 
 impl<'text> Row<'text> {
-    fn from_line(line: &ParagraphFinderLine, text: &'text str) -> Self {
-        let bounds = *line.bounding_box();
+    fn from_line(bounds: BoundingBox, characters: &[ParagraphFinderCharacter], text: &'text str) -> Self {
+        let baseline = characters.first().map_or(bounds.y, |glyph| glyph.bounding_box().y);
         let Some(range) = list_marker_range(text) else {
-            return Self { bounds, marker: None, body: text, body_x: bounds.x };
+            return Self { bounds, marker: None, body: text, body_x: bounds.x, marker_end: bounds.x, baseline, marker_range: None };
         };
         let body = text[range.end..].trim_start();
         let body_offset = text.len() - body.len();
         let mut offset = 0;
-        let first_glyph = line.characters().iter().find(|glyph| {
+        let mut marker_end = bounds.x;
+        let first_glyph = characters.iter().find(|glyph| {
             offset += glyph.char_unicode_cow().map_or(0, |value| value.len());
+            if offset == range.end {
+                marker_end = glyph.bounding_box().x2;
+            }
             offset > body_offset
         }).unwrap();
         Self {
             bounds,
+            marker_range: Some(range.clone()),
             marker: Some(text[range].chars().map(narrow).collect()),
             body,
             body_x: first_glyph.bounding_box().x,
+            marker_end,
+            baseline,
         }
     }
 
@@ -321,18 +332,204 @@ fn list_items(rows: &[Row<'_>], native_list: bool) -> Vec<Range<usize>> {
     items
 }
 
+fn body_label(label: &str) -> bool {
+    matches!(label, "plain text" | "text" | "paragraph_hybrid" | "paragraph")
+}
+
+pub(super) fn identify_numbered_headings(
+    paragraphs: &mut [WorkingParagraph],
+    titles: &std::collections::BTreeSet<String>,
+) {
+    for paragraph in paragraphs.iter_mut().filter(|p| body_label(&p.raw_layout_label)) {
+        let text = paragraph_text(paragraph);
+        if list_marker_range(&text).is_some() && titles.contains(&text.split_whitespace().collect::<String>()) {
+            paragraph.raw_layout_label = "paragraph_title".into();
+        }
+    }
+}
+
+struct ListBlock {
+    marker: String,
+    bounds: BoundingBox,
+    body_x: f64,
+    space: f64,
+    bottom: f64,
+    start: f64,
+    baseline: f64,
+    first_pitch: Option<f64>,
+    last_pitch: Option<f64>,
+    open_lead: Option<String>,
+    unpunctuated_line: bool,
+    introduced: bool,
+    possible_year: bool,
+}
+
+impl ListBlock {
+    fn from_rows(rows: &[Row<'_>], heading: bool) -> Option<Self> {
+        let first = rows.first()?;
+        let marker = first.marker.as_deref()?;
+        let digits = marker.strip_suffix('.').filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        let numbered = digits.is_some();
+        let bullet = matches!(marker, "•" | "●" | "◦" | "▪" | "‣" | "⁃");
+        let sentence = rows.iter().rev().any(Row::ends_sentence);
+        if !(numbered || bullet) || !first.prose()
+            || (first.body.starts_with(char::is_numeric)
+                && crate::translation::ordinary::starts_with_measurement(first.body))
+            || first.body.split_once('=').is_some_and(|(left, _)| !left.trim_end().contains(char::is_whitespace))
+        {
+            return None;
+        }
+        let last = rows.last().unwrap();
+        let block = Self {
+            marker: marker.to_owned(),
+            bounds: first.bounds,
+            body_x: first.body_x,
+            space: first.body_x - first.marker_end,
+            bottom: last.bounds.y,
+            start: first.baseline,
+            baseline: last.baseline,
+            first_pitch: rows.get(1).map(|next| first.baseline - next.baseline),
+            last_pitch: rows.iter().rev().nth(1).map(|prior| prior.baseline - last.baseline),
+            introduced: false,
+            unpunctuated_line: rows.len() == 1 && !sentence && !heading,
+            possible_year: !heading && digits.is_some_and(|n| n.len() == 4),
+            open_lead: (!sentence && !heading && numbered)
+                .then(|| first.body.split_whitespace().next().unwrap().to_owned()),
+        };
+        if block.beyond(first.baseline, first.bounds.y)
+            || !rows.windows(2).all(|pair| {
+                let next = &pair[1];
+                next.marker.is_none() && pair[0].adjacent(next)
+                    && block.beyond(next.bounds.x, first.bounds.x)
+                    && block.aligned(next.bounds.x, first.body_x)
+            })
+        {
+            return None;
+        }
+        Some(block)
+    }
+
+    fn beyond(&self, a: f64, b: f64) -> bool {
+        let height = self.bounds.y2 - self.bounds.y;
+        let scale = self.bounds.y.abs() + self.bounds.y2.abs() + height;
+        let distance = a - b;
+        distance - 0.45 * height > f64::EPSILON * (scale + a.abs() + b.abs() + distance.abs())
+    }
+
+    fn aligned(&self, a: f64, b: f64) -> bool {
+        !self.beyond(a.max(b), a.min(b))
+    }
+
+    fn introduced_by(&self, lead: &WorkingParagraph) -> bool {
+        if lead.lines.len() != 1 || lead.vertical || !body_label(&lead.raw_layout_label) {
+            return false;
+        }
+        let bounds = lead.lines[0].bounding_box();
+        self.aligned(bounds.x, self.bounds.x)
+            && bounds.y - self.bounds.y2 > self.bounds.y2 - self.bounds.y
+            && list_marker_range(&paragraph_text(lead)).is_none()
+    }
+
+    fn list_pair(&self, prior: &Self) -> bool {
+        !self.unpunctuated_line && !prior.unpunctuated_line
+            && (self.open_lead.is_none() || self.open_lead != prior.open_lead
+                || self.marker.len() != prior.marker.len())
+    }
+
+    fn same_pitch(&self, prior: &Self) -> bool {
+        let step = prior.baseline - self.start;
+        let continuous = |pitch: f64| {
+            (step - pitch).abs() <= f64::EPSILON
+                * (self.bounds.y.abs() + self.bounds.y2.abs() + self.start.abs() + prior.baseline.abs() + pitch.abs())
+        };
+        prior.last_pitch.is_some_and(continuous) && self.first_pitch.is_some_and(continuous)
+    }
+
+    fn aligned_with(&self, prior: &Self) -> bool {
+        let width_change = prior.marker.len() != self.marker.len();
+        !(self.possible_year && prior.possible_year)
+            && self.aligned(prior.bounds.x, self.bounds.x)
+            && (self.aligned(prior.body_x, self.body_x) || (width_change && self.aligned(prior.space, self.space)))
+            && (self.aligned(prior.bottom, self.bounds.y2) || self.same_pitch(prior))
+    }
+
+    fn increasing_hanging_numbers(&self, prior: &Self) -> bool {
+        let number = |block: &Self| block.marker.strip_suffix('.')?.parse::<u32>().ok();
+        matches!((number(prior), number(self)), (Some(a), Some(b)) if b > a)
+            && self.same_pitch(prior)
+    }
+}
+
+pub(crate) fn numbered_prefixes<'a>(
+    paragraphs: impl ExactSizeIterator<Item = (
+        &'a ParagraphFinderParagraph,
+        impl Iterator<Item = Option<(&'a BoundingBox, &'a [ParagraphFinderCharacter])>>,
+    )>,
+) -> Vec<Option<(Range<usize>, FormulaProtectionReason)>> {
+    use FormulaProtectionReason::{ListMarker, NumberedPrefix};
+    let mut prefixes = vec![None; paragraphs.len()];
+    let mut preceding: Option<(&RenderScope, bool, ListBlock, Range<usize>)> = None;
+    for (index, (paragraph, mut lines)) in paragraphs.enumerate() {
+        let previous = preceding.take();
+        let ParagraphOrigin::DocumentText { raw_layout_label, .. } = paragraph.origin() else { continue };
+        let native = lh::is_list_item(Some(raw_layout_label));
+        let heading = matches!(raw_layout_label.as_str(), "title" | "paragraph_title");
+        if !native && !heading && !body_label(raw_layout_label) {
+            continue;
+        }
+        let Some((&bounds, chars)) = lines.next().flatten() else { continue };
+        let text = text_chars(chars);
+        let first = Row::from_line(bounds, chars, &text);
+        let Some(range) = first.marker_range.clone() else { continue };
+        if native {
+            prefixes[index] = Some((range.clone(), ListMarker));
+        }
+        if *paragraph.vertical() || *paragraph.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
+            continue;
+        }
+        let Some(rest) = lines.collect::<Option<Vec<_>>>() else { continue };
+        let texts = rest.iter().map(|(_, glyphs)| text_chars(glyphs)).collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(rest.len() + 1);
+        rows.push(first);
+        for ((bounds, chars), text) in rest.into_iter().zip(&texts) {
+            rows.push(Row::from_line(*bounds, chars, text));
+        }
+        let Some(block) = ListBlock::from_rows(&rows, heading || native) else { continue };
+        if heading && block.marker.ends_with('.') {
+            prefixes[index] = Some((range.clone(), NumberedPrefix));
+        }
+        let eligible = body_label(raw_layout_label) || raw_layout_label == "paragraph_title";
+        if let Some((scope, prior_eligible, prior, prior_range)) = previous
+            && scope == paragraph.scope() && block.aligned_with(&prior)
+        {
+            let consecutive = follows(&prior.marker, &block.marker);
+            if consecutive && eligible && prior_eligible && block.list_pair(&prior) {
+                prefixes[index - 1] = Some((prior_range, ListMarker));
+                prefixes[index] = Some((range.clone(), ListMarker));
+            } else if block.marker.ends_with('.') && (consecutive || block.increasing_hanging_numbers(&prior)) {
+                let number = |range: Range<usize>| {
+                    if consecutive { range } else { range.start..range.end - 1 }
+                };
+                prefixes[index - 1].get_or_insert((number(prior_range), NumberedPrefix));
+                prefixes[index].get_or_insert((number(range.clone()), NumberedPrefix));
+            }
+        }
+        preceding = Some((paragraph.scope(), eligible, block, range));
+    }
+    prefixes
+}
+
 pub(super) fn split_lists(
     paragraphs: Vec<WorkingParagraph>,
     ids: &mut dyn DebugIdSource,
 ) -> Result<Vec<WorkingParagraph>, StageError> {
-    let mut paragraphs_out = Vec::with_capacity(paragraphs.len());
+    let mut paragraphs_out: Vec<WorkingParagraph> = Vec::with_capacity(paragraphs.len());
+    let mut numbered: Option<ListBlock> = None;
     for mut paragraph in paragraphs {
+        let preceding = numbered.take();
         let native_list = lh::is_list_item(Some(&paragraph.raw_layout_label));
-        let body_layout = matches!(
-            paragraph.raw_layout_label.as_str(),
-            "plain text" | "text" | "paragraph_hybrid" | "paragraph"
-        );
-        if paragraph.vertical || !(native_list || body_layout) || paragraph.lines.len() < 2 {
+        let body_layout = body_label(&paragraph.raw_layout_label);
+        if paragraph.vertical || !(native_list || body_layout) || paragraph.lines.is_empty() {
             paragraphs_out.push(paragraph);
             continue;
         }
@@ -345,8 +542,26 @@ pub(super) fn split_lists(
             .lines
             .iter()
             .zip(&texts)
-            .map(|(line, text)| Row::from_line(line, text))
+            .map(|(line, text)| Row::from_line(*line.bounding_box(), line.characters(), text))
             .collect::<Vec<_>>();
+        if body_layout && let Some(mut block) = ListBlock::from_rows(&rows, false) {
+            block.introduced = block.unpunctuated_line && paragraphs_out.last().is_some_and(|previous| {
+                previous.scope == paragraph.scope && block.introduced_by(previous)
+            });
+            if let Some(prior) = preceding
+                && let Some(previous) = paragraphs_out.last_mut()
+                && previous.scope == paragraph.scope
+                && follows(&prior.marker, &block.marker) && block.aligned_with(&prior)
+                && (block.list_pair(&prior) || (prior.introduced && block.unpunctuated_line))
+            {
+                block.introduced = prior.introduced;
+                previous.raw_layout_label = "list_item".into();
+                paragraph.raw_layout_label = "list_item".into();
+            }
+            numbered = Some(block);
+            paragraphs_out.push(paragraph);
+            continue;
+        }
         let items = list_items(&rows, native_list);
         if items.is_empty() {
             paragraphs_out.push(paragraph);
@@ -414,6 +629,237 @@ mod tests {
             render_order: None,
         };
         split_lists(vec![p], &mut Ids(0)).unwrap()
+    }
+
+    fn separate_paragraph(first: &str, x: f64, y: f64, indent: f64) -> WorkingParagraph {
+        WorkingParagraph {
+            layout_id: LayoutId(13),
+            raw_layout_label: "plain text".into(),
+            debug_id: first.into(),
+            direct_chars: vec![],
+            lines: vec![
+                row_at(first, "", y, x, 0.5),
+                row_at("over the input domain.", "", y - 1.2, x + indent, 0.5),
+            ],
+            bounding_box: None,
+            scope: RenderScope::PageMainStream,
+            unicode: None,
+            vertical: false,
+            first_line_indent: false,
+            render_order: None,
+        }
+    }
+
+    #[test]
+    fn consecutive_numbered_paragraphs_keep_their_lines_and_complete_markers() {
+        let first = separate_paragraph("1. We would like the composed NTK", 10., 60., 1.5);
+        let mut second = separate_paragraph("2. We would like to control the bandwidth", 10., 57.4, 1.5);
+        second.layout_id = LayoutId(12);
+        let source = vec![first, second];
+        let parts = split_lists(source.clone(), &mut Ids(0)).unwrap();
+        assert_eq!(parts.len(), source.len());
+        for ((part, original), marker) in parts.iter().zip(&source).zip(["1.", "2."]) {
+            assert_eq!(part.raw_layout_label, "list_item");
+            assert_eq!(part.layout_id, original.layout_id);
+            assert_eq!(part.debug_id, original.debug_id);
+            assert_eq!(part.lines, original.lines);
+            let text = paragraph_text(part);
+            assert_eq!(&text[list_marker_range(&text).unwrap()], marker);
+        }
+    }
+
+    #[test]
+    fn consecutive_fullwidth_markers_keep_their_printed_form() {
+        let input = ["１． First item", "２． Second item", "３． Third item"];
+        let paragraphs = input.iter().enumerate()
+            .map(|(i, text)| separate_paragraph(text, 10., 60. - i as f64 * 2.4, 3.5))
+            .collect();
+        let parts = split_lists(paragraphs, &mut Ids(0)).unwrap();
+        assert_eq!(parts.len(), input.len());
+        for (part, expected) in parts.iter().zip(["１．", "２．", "３．"]) {
+            assert_eq!(part.raw_layout_label, "list_item");
+            let text = paragraph_text(part);
+            assert_eq!(&text[list_marker_range(&text).unwrap()], expected);
+        }
+    }
+
+    #[test]
+    fn separate_numbers_require_consecutive_aligned_body_paragraphs() {
+        for (left, right, label, x, y, indent) in [
+            ("1. First item", "3. Third item", "text", 10., 57.6, 1.5),
+            ("1. First item", "2. Second item", "text", 90., 57.6, 1.5),
+            ("1. First item", "2. Second item", "text", 10., 56.4, 1.5),
+            ("1. First item", "2. Second item", "text", 10., 57.3, 1.5),
+            ("1. First item", "2. Second item", "text", 10., 57.6, 0.),
+            ("1. First item", "2. Second item", "text", 10., 57.6, 2.5),
+            ("1. Introduction", "2. Methods", "title", 10., 57.6, 1.5),
+            ("1.1 Introduction", "1.2 Methods", "text", 10., 57.6, 2.),
+            ("1.1. Introduction", "1.2. Methods", "text", 10., 57.6, 2.5),
+            ("1.25 nm measured", "2.25 nm measured", "text", 10., 57.6, 2.5),
+            ("1. First note", "2. Second note", "footnote", 10., 57.6, 1.5),
+            ("1. x = y", "2. y = z", "text", 10., 57.6, 1.5),
+            ("(1) Estimate f", "(2) Estimate g", "text", 10., 57.6, 2.),
+        ] {
+            let mut first = separate_paragraph(left, 10., 60., indent);
+            let mut second = separate_paragraph(right, x, y, indent);
+            first.raw_layout_label = label.into();
+            second.raw_layout_label = label.into();
+            let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().all(|p| p.raw_layout_label == label), "{left} {right} {x} {y} {indent}");
+        }
+    }
+
+    #[test]
+    fn intervening_text_and_raised_footnotes_break_a_numbered_run() {
+        let first = separate_paragraph("1. First item", 10., 60., 1.5);
+        let second = separate_paragraph("2. Second item", 10., 57.6, 1.5);
+        let middle = separate_paragraph("Other text", 90., 60., 0.);
+        let mut raised = second.clone();
+        let digit = &mut raised.lines[0].characters_mut()[0];
+        digit.set_bounding_box(BoundingBox { y: 58.1, ..*digit.bounding_box() });
+        for input in [vec![first.clone(), middle, second], vec![first, raised]] {
+            let parts = split_lists(input, &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == "plain text"));
+        }
+    }
+
+    fn single_line(text: &str, x: f64, y: f64) -> WorkingParagraph {
+        let mut item = separate_paragraph(text, x, y, 0.);
+        item.lines.truncate(1);
+        item
+    }
+
+    #[test]
+    fn separate_single_lines_need_a_sequence_of_complete_sentences() {
+        for (first, second, expected) in [
+            ("7. Close the windows.", "8. Lock the doors.", "list_item"),
+            ("7. Check the volume!", "8. Is the tank full?", "list_item"),
+            ("7. Thermal exchange", "8. Air pressure", "plain text"),
+            ("7. Check the filter.", "8. Air pressure", "plain text"),
+            ("7. Check the filter.", "9. Lock the doors.", "plain text"),
+            ("7.5 ml per cup.", "8.5 ml per cup.", "plain text"),
+            ("7. p = q.", "8. q = r.", "plain text"),
+        ] {
+            let source = vec![single_line(first, 30., 42.), single_line(second, 30., 40.7)];
+            let parts = split_lists(source.clone(), &mut Ids(0)).unwrap();
+            assert_eq!(parts.len(), 2);
+            for (part, original) in parts.iter().zip(&source) {
+                assert_eq!(part.raw_layout_label, expected, "{first} {second}");
+                assert_eq!(part.lines, original.lines);
+            }
+        }
+    }
+
+    #[test]
+    fn complete_single_lines_join_adjacent_hanging_items() {
+        let source = vec![
+            single_line("35. Inspect the trays.", 14., 61.),
+            separate_paragraph("36. Record the changes", 14., 59.7, 2.),
+            single_line("37. Reset the counter.", 14., 57.2),
+        ];
+        let parts = split_lists(source, &mut Ids(0)).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.raw_layout_label == "list_item"));
+    }
+
+    #[test]
+    fn parallel_unpunctuated_headings_lack_sentence_evidence() {
+        for (left, right, expected) in [
+            ("4. Overview of tides", "5. Overview of wind", "plain text"),
+            ("4. Collect the readings", "5. Compare the readings", "list_item"),
+        ] {
+            let mut first = separate_paragraph(left, 24., 45., 1.5);
+            let mut second = separate_paragraph(right, 24., 42.6, 1.5);
+            first.lines[1] = row_at("in spring", "", 43.8, 25.5, 0.5);
+            second.lines[1] = row_at("in autumn", "", 41.4, 25.5, 0.5);
+            let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == expected), "{left} {right}");
+        }
+    }
+
+    #[test]
+    fn translated_numbered_rows_keep_the_same_gap_boundary() {
+        for y in [90., 600., -240.] {
+            for (gap, expected) in [(0.4499, "list_item"), (0.45, "list_item"), (0.4501, "plain text")] {
+                let first = separate_paragraph("6. Estimate demand", 24., y, 1.5);
+                let second = separate_paragraph("7. Update the forecast", 24., y - 1.2 - 1. - gap, 1.5);
+                let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+                assert!(parts.iter().all(|p| p.raw_layout_label == expected), "{y} {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn neighboring_columns_and_changing_digit_widths_have_distinct_gaps() {
+        for (x, indent, expected) in [(13., 2., "list_item"), (28., 2., "plain text"), (13., 3., "plain text")] {
+            let first = separate_paragraph("9. Weigh the powder", 13., 73., 1.5);
+            let second = separate_paragraph("10. Store the vials", x, 70.6, indent);
+            let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == expected));
+        }
+    }
+
+    #[test]
+    fn a_common_line_pitch_can_continue_across_separate_text_boxes() {
+        for (step, expected) in [(1.6, "list_item"), (1.9, "plain text")] {
+            let mut first = separate_paragraph("6. Attach the plate", 18., 75., 1.5);
+            first.lines[1] = row_at("to the frame.", "", 73.4, 19.5, 0.5);
+            let mut second = separate_paragraph("7. Remove the cover", 18., 73.4 - step, 1.5);
+            second.lines[1] = row_at("from the switch.", "", 71.8 - step, 19.5, 0.5);
+            let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == expected));
+        }
+    }
+
+    #[test]
+    fn numeric_values_and_assignments_remain_body_text() {
+        for (first, second) in [
+            ("2019. Prices rose.", "2020. Prices fell."),
+            ("14. 25 kg of iron.", "15. 75 kg of tin."),
+            ("1. distance = velocity times time.", "2. energy = power times time."),
+        ] {
+            let paragraphs = vec![single_line(first, 25., 56.), single_line(second, 25., 54.8)];
+            let parts = split_lists(paragraphs, &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == "plain text"));
+        }
+    }
+
+    #[test]
+    fn repeated_bullets_in_separate_boxes_keep_their_layout_boundaries() {
+        for bullet in ["•", "●"] {
+            let first = single_line(&format!("{bullet} Select the lens."), 28., 52.);
+            let second = single_line(&format!("{bullet} Set the focus."), 28., 50.8);
+            let parts = split_lists(vec![first, second], &mut Ids(0)).unwrap();
+            assert!(parts.iter().all(|p| p.raw_layout_label == "list_item"));
+        }
+    }
+
+    #[test]
+    fn a_detached_lead_can_introduce_a_tight_run_of_short_steps() {
+        for (x, y, label) in [(18., 85., "list_item"), (38., 85., "plain text"), (18., 81.2, "plain text")] {
+            let parts = split_lists(vec![
+                single_line("Field work", x, y),
+                single_line("3. Gather seeds", 18., 80.),
+                single_line("4. Fill containers", 18., 78.7),
+                single_line("5. Label boxes", 18., 77.4),
+            ], &mut Ids(0)).unwrap();
+            assert_eq!(parts[0].raw_layout_label, "plain text");
+            assert!(parts[1..].iter().all(|p| p.raw_layout_label == label));
+        }
+    }
+
+    #[test]
+    fn numbered_outline_entries_keep_their_heading_role_in_a_tight_run() {
+        let mut source = vec![
+            single_line("Field work", 18., 85.),
+            single_line("3. Gather seeds", 18., 80.),
+            single_line("4. Fill containers", 18., 78.7),
+        ];
+        identify_numbered_headings(&mut source, &["3.Gatherseeds".into(), "4.Fillcontainers".into()].into());
+        let parts = split_lists(source, &mut Ids(0)).unwrap();
+        assert_eq!(parts[0].raw_layout_label, "plain text");
+        assert!(parts[1..].iter().all(|p| p.raw_layout_label == "paragraph_title"));
     }
 
     #[test]

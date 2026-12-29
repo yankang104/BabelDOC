@@ -806,6 +806,7 @@ enum FormulaProtectionReason {
     ListMarker,
     SpacedDecimal,
     LinkedCitation,
+    NumberedPrefix,
 }
 
 #[object(generated_at = StylesAndFormulas)]
@@ -915,6 +916,8 @@ enum PassthroughReason {
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },
+    UnreadableInlineFormula,
+    UnresolvedReferenceTitle,
 }
 
 #[value(copy)]

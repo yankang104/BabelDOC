@@ -58,6 +58,7 @@ impl CancelFlag {
             if times.1.is_none() {
                 times.1 = times.0.map(|at| at.elapsed().as_secs_f64());
             }
+            drop(times);
             Err(Python::attach(|py| {
                 match py
                     .import("asyncio")
@@ -282,4 +283,44 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CancelFlag>()?;
     module.add("BridgeError", module.py().get_type::<BridgeError>())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::PyCFunction;
+
+    #[test]
+    fn cancellation_time_is_readable_while_building_the_error() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let flag = CancelFlag::default();
+            flag.checkpoint()?;
+            assert_eq!(flag.observation_delay(), None);
+            flag.cancel();
+            let observer = flag.clone();
+            let asyncio = py.import("asyncio")?;
+            let original = asyncio.getattr("CancelledError")?;
+            let constructor = original.clone().unbind();
+            let inspect = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let observed = observer.times.try_lock().ok().and_then(|times| times.1);
+                if observed.is_none() {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "first cancellation time unavailable during exception construction",
+                    ));
+                }
+                constructor.call0(args.py())
+            })?;
+            asyncio.setattr("CancelledError", inspect)?;
+            let result = flag.checkpoint();
+            asyncio.setattr("CancelledError", &original)?;
+            let error = result.unwrap_err();
+            assert!(error.is_instance(py, &original), "{error}");
+            let first = flag.observation_delay().unwrap();
+            assert!(first.is_finite() && first >= 0.0);
+            assert!(flag.checkpoint().unwrap_err().is_instance(py, &original));
+            assert_eq!(flag.observation_delay(), Some(first));
+            Ok(())
+        })
+    }
 }

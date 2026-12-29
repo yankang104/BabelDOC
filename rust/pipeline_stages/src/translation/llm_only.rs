@@ -166,7 +166,12 @@ pub fn render_batch_prompt(
     if has_list_items {
         rules.push_str("Keep each list item separate. Preserve its leading marker in first position. For ordinary lists, translate the prose after the marker.\n");
     }
+    if json_input.contains("\"fixed_suffix\": \"math_panels\"") {
+        rules.push_str("For a caption with fixed_suffix math_panels, the parameter panels immediately following it are fixed in the PDF. Translate only the lead-in so it introduces those panels. Do not add ellipses, placeholders, repeated parameters or a final stop.\n");
+    }
+    let mut rows = Vec::new();
     if json_input.contains("<ref-part-") {
+        rows = serde_json::from_str::<Vec<serde_json::Value>>(json_input).expect("serialized batch rows");
         rules.push_str(concat!(
             "Translate standalone bibliography headings. For each item with <ref-part-N>…</ref-part-N> spans, ",
             "read the spans together as one entry and translate only the title of the cited work. ",
@@ -177,6 +182,7 @@ pub fn render_batch_prompt(
     }
     let translation_rules = super::ordinary::translation_rules(
         batch_text_for_glossary, json_input, json_input.contains("\"math_context\""),
+        rows.iter().map(|row| row["input"].as_str().expect("batch row text")),
     );
     values.insert("marker_rule", translation_rules.as_str());
     values.insert("special_rules", rules.as_str());
@@ -520,6 +526,15 @@ pub fn plan_body_batches(
     min_text_length: usize,
     byline: Option<&super::author_names::Byline>,
 ) -> Vec<BatchPlan> {
+    plan_body_requests(pages, min_text_length, byline, |_| false)
+}
+
+pub fn plan_body_requests(
+    pages: &[Vec<ParagraphFacts>],
+    min_text_length: usize,
+    byline: Option<&super::author_names::Byline>,
+    independent_request: impl Fn(ParagraphId) -> bool,
+) -> Vec<BatchPlan> {
     const TOKEN_BUDGET: usize = 200;
     let paragraph_tokens = |id: &ParagraphId| {
         let paragraph = &pages[id.page][id.index];
@@ -534,6 +549,9 @@ pub fn plan_body_batches(
     translated.extend(passages.iter().flatten().copied());
     let mut groups = passages.into_iter().map(|chain| (chain, true)).collect::<Vec<_>>();
     for pair in independent {
+        if pair.iter().copied().any(&independent_request) {
+            continue;
+        }
         if pair.iter().any(|id| pages[id.page][id.index].unicode.as_ref().unwrap().chars().count() < min_text_length) {
             continue;
         }
@@ -587,7 +605,8 @@ pub fn plan_body_batches(
                 continue;
             }
             let next_tokens = paragraph_tokens(&id);
-            if !group.is_empty() && (tokens > TOKEN_BUDGET || group.len() > 5
+            if !group.is_empty() && (independent_request(id) || independent_request(group[0])
+                || tokens > TOKEN_BUDGET || group.len() > 5
                 || (has_math || paragraph.math_tokens > 0) && tokens + next_tokens > TOKEN_BUDGET)
             {
                 batches.push(BatchPlan {
@@ -631,6 +650,10 @@ pub fn batch_json(values: &[RequestRow]) -> String {
             let mut fields = serde_json::json!({
                 "id": id, "input": row.input, "layout_label": row.layout_label,
             });
+            if row.layout_label.as_deref() == Some("caption_prose:fixed_math_panels") {
+                fields["layout_label"] = "caption_prose".into();
+                fields["fixed_suffix"] = "math_panels".into();
+            }
             if let Some(context) = super::math_request::model_context(row.math_context.as_ref()) {
                 fields["math_context"] = context;
             }
@@ -763,6 +786,7 @@ impl DocumentTracking {
 pub fn interpret_response(response: &str, input_count: usize) -> Vec<Option<String>> {
     let mut outputs = vec![None; input_count];
     let items = match json_loads_pairs(&clean_json_output(response)) {
+        Ok(V::Array(items)) if input_count == 1 && items.len() != 1 => return outputs,
         Ok(V::Array(items)) => items,
         Ok(item @ V::Object(_)) => vec![item],
         _ => return outputs,
@@ -1151,6 +1175,28 @@ mod cross_column_tests {
     }
 
     #[test]
+    fn fixed_panel_caption_keeps_parameters_out_of_the_request() {
+        let row = RequestRow {
+            input: "Measured response at".into(),
+            layout_label: Some("caption_prose:fixed_math_panels".into()),
+            math_context: None,
+        };
+        let rows = batch_json(std::slice::from_ref(&row));
+        let data: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(data[0]["fixed_suffix"], "math_panels");
+        assert_eq!(data[0]["layout_label"], "caption_prose");
+        assert_eq!(data[0]["input"], "Measured response at");
+        let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
+        assert!(prompt.contains("fixed in the PDF"));
+        assert!(!rows.contains("<f id="));
+        let other = RequestRow { layout_label: Some("caption_prose".into()), ..row };
+        let ordinary = batch_json(&[other]);
+        assert_eq!(ordinary, "[\n  {\n    \"id\": 0,\n    \"input\": \"Measured response at\",\n    \"layout_label\": \"caption_prose\"\n  }\n]");
+        let prompt = render_batch_prompt("", "zh", &ordinary, "", None, None, &[], false);
+        assert!(!prompt.contains("fixed_suffix"));
+    }
+
+    #[test]
     fn prompt_keeps_numbered_markers_bound_to_their_source_objects() {
         let source = r#"A <f id="41">RI₂</f> and B <f id="87">RI₂</f> <style id='42'>same</style><style id='43'>same</style>"#;
         let rows = batch_json(&[RequestRow {
@@ -1168,6 +1214,48 @@ mod cross_column_tests {
         assert!(!rules.contains("Keep all markers in their original order"));
         assert_eq!(serde_json::from_str::<serde_json::Value>(input).unwrap()[0]["input"], source);
         assert_eq!(prompt.matches("RI₂").count(), 2);
+    }
+
+    #[test]
+    fn protected_title_order_is_shared_with_repairs_and_scoped_in_mixed_batches() {
+        let title = r#"<ref-part-0><ref-6/>Signal <f id="4">A7</f> <style id='8'>from</style> <f id="2">B9</f> sensors<ref-7/></ref-part-0>"#;
+        let items = [
+            RequestRow { input: title.into(), layout_label: Some("reference_entry:32:0".into()), math_context: None },
+            RequestRow { input: r#"<f id="33">47.</f> Compare the results."#.into(), layout_label: Some("list_item".into()), math_context: None },
+            RequestRow { input: "Signal strength at".into(), layout_label: Some("caption_prose:fixed_math_panels".into()), math_context: None },
+        ];
+        let rows = batch_json(&items);
+        let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], true);
+        let rules = prompt.strip_suffix(&rows).unwrap();
+        let single = crate::translation::ordinary::render_prompt("", "zh", "", "", title);
+        let retry = render_subset_prompt(&prompt, "", &batch_json(&items[..1]));
+        for clause in [
+            "keep protected values and style spans in source order",
+            "each value keeps its original role and modifies the same object",
+            "Never transfer text or markers between entries",
+        ] {
+            assert_eq!(rules.matches(clause).count(), 1);
+            assert!(single.contains(clause) && retry.contains(clause));
+        }
+        assert!(rules.contains("Outside bibliography titles"));
+        assert!(!rules.contains("Move complete formula blocks"));
+        assert!(rules.contains("Preserve its leading marker in first position"));
+        assert!(rules.contains("fixed in the PDF"));
+        assert_eq!(prompt.matches("A7").count(), 1);
+    }
+
+    #[test]
+    fn protected_title_order_never_combines_unrelated_marker_counts() {
+        let items = [
+            RequestRow { input: r#"<ref-part-0><ref-0/>Seeing <f id="1">R</f><ref-1/></ref-part-0>"#.into(), layout_label: Some("reference_entry:17:0".into()), math_context: None },
+            RequestRow { input: "<ref-part-0><ref-2/>A <style id='6'>field</style> guide<ref-3/></ref-part-0>".into(), layout_label: Some("reference_entry:18:0".into()), math_context: None },
+            RequestRow { input: r#"Move <f id="12">x</f> past <f id="4">y</f>."#.into(), layout_label: Some("text".into()), math_context: None },
+        ];
+        let rows = batch_json(&items);
+        let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
+        assert!(prompt.contains("Move complete formula blocks and styled phrases with their translated clauses within the same input item."));
+        assert!(!prompt.contains("keep protected values and style spans in source order"));
+        assert!(prompt.ends_with(&rows));
     }
 
     #[test]

@@ -33,6 +33,8 @@ mod table_headers;
 mod math_row_tests;
 #[cfg(test)]
 mod table_header_tests;
+pub(crate) use lists::numbered_prefixes;
+#[cfg(test)]
 pub(crate) use lists::list_marker_range;
 
 const LOG_TARGET: &str = "babeldoc.format.pdf.document_il.midend.paragraph_finder";
@@ -934,7 +936,8 @@ fn add_spaces_for_layout(lines: &mut [ParagraphFinderLine], caption: bool) -> Re
                     && next.link_anchor_id().is_none()
                     && ch.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_lowercase()))
                     && next.char_unicode_cow().is_some_and(|s| s.starts_with(|c: char| c.is_ascii_lowercase()));
-                if (spacing::is_word_gap(d, med, caption) || prose_gap || Layout::is_newline(Some(ch), next))
+                if (spacing::is_word_gap(d, med, caption) || prose_gap || Layout::is_newline(Some(ch), next)
+                    || cs.get(i + 2).is_some_and(|right| spacing::isolated_letter_gap(ch, next, right, med)))
                     && !(i == 0 && lh::drop_cap_pair(ch, next)) {
                     let x = bb.x2;
                     out.push(dummy(
@@ -1640,6 +1643,9 @@ fn process_page(
         paras = page_roles::separate_notes(paras, inputs.debug_ids)?;
     }
     paras = split_algorithms(paras, inputs.debug_ids)?;
+    if let Some(titles) = inputs.config.outline_titles.get(&lp_page.page_number().0) {
+        lists::identify_numbered_headings(&mut paras, titles);
+    }
     paras = lists::split_lists(paras, inputs.debug_ids)?;
 
     let mut widths = vec![];

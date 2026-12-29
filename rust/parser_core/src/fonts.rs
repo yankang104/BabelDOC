@@ -531,7 +531,6 @@ pub struct FontBackend {
     width_errors: BTreeMap<u32, &'static str>,
     displacement_errors: BTreeMap<u32, &'static str>,
     width_ranges: Vec<(u32, u32, f64)>,
-    metric_widths: BTreeMap<String, f64>,
     unicode: Arc<BTreeMap<u32, String>>,
     pub(super) inferred_equals: Vec<u32>,
     unicode_ranges: Arc<Vec<(u32, u32, UnicodeTarget, usize)>>,
@@ -676,7 +675,7 @@ impl FontBackend {
     pub fn width(&self, code: u32) -> Result<f64, FontError> {
         self.width_with_policy(code, None)
     }
-    pub fn width_with_policy(&self, code: u32, policy: Option<&Policy>) -> Result<f64, FontError> {
+    pub fn width_with_policy(&self, code: u32, _policy: Option<&Policy>) -> Result<f64, FontError> {
         if let Some(kind) = self.width_errors.get(&code) {
             return Err(FontError::Typed(kind, "invalid font width".into()));
         }
@@ -684,16 +683,8 @@ impl FontBackend {
             .widths
             .get(&code)
             .copied()
-            .or_else(|| lookup(&self.width_ranges, code, |r| (r.0, r.1)).map(|r| r.2));
-        let width = match width {
-            Some(width) => width,
-            None => self
-                .unicode_with_policy(code, policy)?
-                .as_deref()
-                .and_then(|text| self.metric_widths.get(text))
-                .copied()
-                .unwrap_or(self.default_width),
-        };
+            .or_else(|| lookup(&self.width_ranges, code, |r| (r.0, r.1)).map(|r| r.2))
+            .unwrap_or(self.default_width);
         Ok(width * self.width_scale)
     }
     pub fn displacement(&self, code: u32) -> Result<(Option<f64>, f64), FontError> {
@@ -775,7 +766,6 @@ impl FontBackend {
             width_errors: BTreeMap::new(),
             displacement_errors: BTreeMap::new(),
             width_ranges: Vec::new(),
-            metric_widths: BTreeMap::new(),
             unicode: Arc::new(BTreeMap::new()),
             unicode_ranges: Arc::new(Vec::new()),
             unicode_order: Arc::new(BTreeMap::new()),
@@ -866,14 +856,6 @@ impl FontBackend {
                 out.vertical = table.vertical.unwrap_or(out.vertical);
                 out.cmap = Arc::clone(&table.code2cid);
             }
-        } else {
-            let first = integer(doc, spec.get(b"FirstChar").ok(), 0)?;
-            if spec.get(b"Widths").is_err() {
-                store_default_widths(&mut out, first, 256);
-            } else {
-                let widths = resources.width_table(doc, spec.get(b"Widths").ok())?;
-                apply_width_table(&mut out, first, &widths);
-            }
         }
         if out.multibyte {
             out.cid_encoding = match spec.get(b"Encoding").ok() {
@@ -883,7 +865,17 @@ impl FontBackend {
         }
         let mut anonymous_names = BTreeMap::new();
         let metrics_replaced = if !out.multibyte {
-            populate_simple_tables(doc, spec, &mut out, &mut anonymous_names)?
+            let has_metrics = populate_simple_tables(doc, spec, &mut out, &mut anonymous_names)?;
+            if subtype != "Type3" {
+                let first = integer(doc, spec.get(b"FirstChar").ok(), 0)?;
+                if let Ok(table) = spec.get(b"Widths") {
+                    let widths = resources.width_table(doc, Some(table))?;
+                    apply_width_table(&mut out, first, &widths);
+                } else if !has_metrics {
+                    store_default_widths(&mut out, first, 256);
+                }
+            }
+            has_metrics
         } else {
             false
         };
@@ -1111,6 +1103,67 @@ fn truetype_gid_unicode(bytes: &[u8]) -> BTreeMap<u32, String> {
     result
 }
 
+const SYMBOL_ENCODING: &[(u32, &str)] = &[
+    (32, "space exclam universal numbersign existential percent ampersand suchthat parenleft
+          parenright asteriskmath plus comma minus period slash zero one
+          two three four five six seven eight nine colon
+          semicolon less equal greater question congruent Alpha Beta Chi
+          Delta Epsilon Phi Gamma Eta Iota theta1 Kappa Lambda
+          Mu Nu Omicron Pi Theta Rho Sigma Tau Upsilon
+          sigma1 Omega Xi Psi Zeta bracketleft therefore bracketright perpendicular
+          underscore radicalex alpha beta chi delta epsilon phi gamma
+          eta iota phi1 kappa lambda mu nu omicron pi
+          theta rho sigma tau upsilon omega1 omega xi psi
+          zeta braceleft bar braceright similar"),
+    (160, "Euro Upsilon1 minute lessequal fraction infinity florin club diamond
+           heart spade arrowboth arrowleft arrowup arrowright arrowdown degree plusminus
+           second greaterequal multiply proportional partialdiff bullet divide notequal equivalence
+           approxequal ellipsis arrowvertex arrowhorizex carriagereturn aleph Ifraktur Rfraktur weierstrass
+           circlemultiply circleplus emptyset intersection union propersuperset reflexsuperset notsubset propersubset
+           reflexsubset element notelement angle gradient registerserif copyrightserif trademarkserif product
+           radical dotmath logicalnot logicaland logicalor arrowdblboth arrowdblleft arrowdblup arrowdblright
+           arrowdbldown lozenge angleleft registersans copyrightsans trademarksans summation parenlefttp parenleftex
+           parenleftbt bracketlefttp bracketleftex bracketleftbt bracelefttp braceleftmid braceleftbt braceex"),
+    (241, "angleright integral integraltp integralex integralbt parenrighttp parenrightex parenrightbt bracketrighttp
+           bracketrightex bracketrightbt bracerighttp bracerightmid bracerightbt"),
+];
+
+struct Dingbat {
+    code: u32,
+    text: char,
+    width: f64,
+}
+
+static ZAPF_DINGBATS: LazyLock<HashMap<String, Dingbat>> = LazyLock::new(|| {
+    let numbered_glyphs: &[(u32, &str, &[u8])] = &[
+        (33, "✁✂✃✄☎✆✇✈✉☛☞✌✍✎✏✐", &[1, 2, 202, 3, 4, 5, 119, 118, 117, 11, 12, 13, 14, 15, 16, 105]),
+        (49, "✑✒✓✔✕✖✗✘✙✚✛✜✝✞✟✠", &[17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 6, 7, 8, 9]),
+        (65, "✡✢✣✤✥✦✧★✩✪✫✬✭✮✯✰", &[10, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]),
+        (81, "✱✲✳✴✵✶✷✸✹✺✻✼✽✾✿❀", &[44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]),
+        (97, "❁❂❃❄❅❆❇❈❉❊❋●❍■❏❐", &[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 203]),
+        (113, "❑❒▲▼◆❖◗❘❙❚❛❜❝❞", &[75, 204, 76, 77, 78, 79, 81, 82, 83, 84, 97, 98, 99, 100]),
+        (128, "❨❩❪❫❬❭❮❯❰❱❲❳❴❵", &[89, 90, 93, 94, 91, 92, 205, 85, 206, 86, 87, 88, 95, 96]),
+        (161, "❡❢❣❤❥❦❧♣♦♥♠①②③④⑤", &[101, 102, 103, 104, 106, 107, 108, 112, 111, 110, 109, 120, 121, 122, 123, 124]),
+        (177, "⑥⑦⑧⑨⑩❶❷❸❹❺❻❼❽❾❿➀", &[125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140]),
+        (193, "➁➂➃➄➅➆➇➈➉➊➋➌➍➎➏➐", &[141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156]),
+        (209, "➑➒➓➔→↔↕➘➙➚➛➜➝➞➟➠", &[157, 158, 159, 160, 161, 163, 164, 196, 165, 192, 166, 167, 168, 169, 170, 171]),
+        (225, "➡➢➣➤➥➦➧➨➩➪➫➬➭➮➯", &[172, 173, 162, 174, 175, 176, 177, 178, 179, 193, 180, 199, 181, 200, 182]),
+        (241, "➱➲➳➴➵➶➷➸➹➺➻➼➽➾", &[201, 183, 184, 197, 185, 194, 198, 186, 195, 187, 188, 189, 190, 191]),
+    ];
+    let mut glyphs = HashMap::from([
+        ("space".to_owned(), Dingbat { code: 32, text: ' ', width: 278. }),
+    ]);
+    let widths = &FONT_METRICS["ZapfDingbats"][1];
+    for &(start, symbols, numbers) in numbered_glyphs {
+        for ((code, text), &number) in (start..).zip(symbols.chars()).zip(numbers) {
+            let metric_key = char::from(number).to_string();
+            let width = widths[metric_key].as_f64().unwrap();
+            glyphs.insert(format!("a{number}"), Dingbat { code, text, width });
+        }
+    }
+    glyphs
+});
+
 fn populate_simple_tables(
     doc: &Document,
     spec: &Dictionary,
@@ -1118,12 +1171,12 @@ fn populate_simple_tables(
     anonymous_names: &mut BTreeMap<u8, String>,
 ) -> Result<bool, FontError> {
     let mut metrics_replaced = false;
+    let mut metric_widths = None;
     if out.subtype != "Type3" {
         {
             if let Some(entry) = FONT_METRICS.get(&out.font_name).and_then(|v| v.as_array()) {
                 metrics_replaced = true;
-                out.widths.clear();
-                out.width_errors.clear();
+                metric_widths = entry.get(1).and_then(|v| v.as_object());
                 if let Some(props) = entry.first().and_then(|v| v.as_object()) {
                     if let Some(name) = props.get("FontName").and_then(|v| v.as_str()) {
                         out.font_name = name.to_owned();
@@ -1133,10 +1186,6 @@ fn populate_simple_tables(
                     if out.descent > 0. {
                         out.descent = -out.descent;
                     }
-                    out.default_width = props
-                        .get("MissingWidth")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.);
                     out.font_bbox = props
                         .get("FontBBox")
                         .and_then(|v| v.as_array())
@@ -1151,13 +1200,6 @@ fn populate_simple_tables(
                         })
                         .unwrap_or([0.; 4]);
                 }
-                if let Some(widths) = entry.get(1).and_then(|v| v.as_object()) {
-                    for (k, v) in widths {
-                        if let Some(w) = v.as_f64() {
-                            out.metric_widths.insert(k.clone(), w);
-                        }
-                    }
-                }
             }
         }
     }
@@ -1166,22 +1208,61 @@ fn populate_simple_tables(
         .ok()
         .map(|v| resolve(doc, v))
         .transpose()?;
+    let builtin = match (out.subtype.as_str(), out.font_name.as_str()) {
+        ("Type1", family @ ("Symbol" | "ZapfDingbats")) => family,
+        _ => "StandardEncoding",
+    };
     let (base_name, differences) = match encoding.as_ref() {
         Some(Object::Dictionary(d)) => (
-            name(doc, d.get(b"BaseEncoding").ok(), "StandardEncoding")?,
+            name(doc, d.get(b"BaseEncoding").ok(), builtin)?,
             array(doc, d.get(b"Differences").ok())?,
         ),
         Some(Object::Name(n)) => (String::from_utf8_lossy(n).into_owned(), Vec::new()),
-        _ => ("StandardEncoding".into(), Vec::new()),
-    };
-    let column = match base_name.as_str() {
-        "MacRomanEncoding" => 2,
-        "WinAnsiEncoding" => 3,
-        "PDFDocEncoding" => 4,
-        _ => 1,
+        _ => (builtin.to_owned(), Vec::new()),
     };
     let mut unicode = BTreeMap::<u32, String>::new();
-    if let Some(rows) = LATIN_ENCODING.as_array() {
+    let mut set_glyph = |code: u32, glyph: &str| {
+        let (text, width) = if builtin == "ZapfDingbats" {
+            match ZAPF_DINGBATS.get(glyph) {
+                Some(record) => (Some(record.text.to_string()), Some(record.width)),
+                None => (glyph_name_unicode(glyph), None),
+            }
+        } else {
+            let text = glyph_name_unicode(glyph);
+            let width = metric_widths
+                .and_then(|widths| widths.get(text.as_deref()?))
+                .and_then(|v| v.as_f64());
+            (text, width)
+        };
+        if let Some(width) = width {
+            out.widths.insert(code, width);
+        } else if metrics_replaced {
+            out.widths.remove(&code);
+        }
+        if let Some(text) = text {
+            unicode.insert(code, text);
+            true
+        } else {
+            false
+        }
+    };
+    if base_name == "Symbol" {
+        for &(start, names) in SYMBOL_ENCODING {
+            for (code, glyph) in (start..).zip(names.split_ascii_whitespace()) {
+                set_glyph(code, glyph);
+            }
+        }
+    } else if base_name == "ZapfDingbats" {
+        for (name, glyph) in ZAPF_DINGBATS.iter() {
+            set_glyph(glyph.code, name);
+        }
+    } else if let Some(rows) = LATIN_ENCODING.as_array() {
+        let column = match base_name.as_str() {
+            "MacRomanEncoding" => 2,
+            "WinAnsiEncoding" => 3,
+            "PDFDocEncoding" => 4,
+            _ => 1,
+        };
         for row in rows {
             let Some(values) = row.as_array() else {
                 continue;
@@ -1191,9 +1272,7 @@ fn populate_simple_tables(
             }
             let glyph = values[0].as_str().unwrap_or("");
             if let Some(cid) = values[column].as_u64() {
-                if let Some(text) = GLYPH_LIST.get(glyph).and_then(|v| v.as_str()) {
-                    unicode.insert(cid as u32, text.to_owned());
-                }
+                set_glyph(cid as u32, glyph);
             }
         }
     }
@@ -1204,11 +1283,11 @@ fn populate_simple_tables(
             cid = n as i128;
         } else {
             let glyph = name(doc, Some(&item), "")?;
-            if let Some(text) = glyph_name_unicode(&glyph) {
-                if let Ok(code) = u32::try_from(cid) {
-                    unicode.insert(code, text);
-                    if let Some(flag) = named.get_mut(code as usize) { *flag = true; }
-                }
+            if let Ok(code) = u32::try_from(cid)
+                && set_glyph(code, &glyph)
+                && let Some(flag) = named.get_mut(code as usize)
+            {
+                *flag = true;
             }
             // Only the final Differences entry selects a glyph. Never let an
             // earlier anonymous name stand for a later unknown or .notdef.
@@ -1316,6 +1395,192 @@ fn is_pdf_delimiter(b: u8) -> bool {
     b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b)
 }
 
+#[cfg(test)]
+mod simple_width_tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    fn simple_font(mut spec: Dictionary, mapping: &str) -> FontBackend {
+        let mut doc = Document::new();
+        let cmap = format!(
+            "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n{mapping}\nendbfchar\nendcmap"
+        );
+        let id = doc.add_object(Stream::new(Dictionary::new(), cmap.into_bytes()));
+        spec.set("ToUnicode", id);
+        FontBackend::from_object(&doc, &Object::Dictionary(spec)).unwrap()
+    }
+
+    #[test]
+    fn builtin_symbol_encoding_tracks_the_drawn_glyph() {
+        let spec = dictionary! { "Subtype" => "Type1", "BaseFont" => "Symbol" };
+        let font = FontBackend::from_object(&Document::new(), &Object::Dictionary(spec.clone())).unwrap();
+        for (code, text, width) in [(97, "α", 631.), (103, "γ", 411.), (112, "π", 549.), (229, "∑", 713.)] {
+            assert_eq!(font.unicode(code).as_deref(), Some(text));
+            assert_eq!(font.width(code).unwrap(), width * 0.001);
+        }
+        for (mapping, text) in [("<61> <03B1>", "α"), ("<61> <E041>", "\u{e041}"), ("<61> <0066>", "f")] {
+            let font = simple_font(spec.clone(), mapping);
+            assert_eq!(font.unicode(97).as_deref(), Some(text));
+            assert_eq!(font.width(97).unwrap(), 631. * 0.001);
+        }
+    }
+
+    #[test]
+    fn builtin_symbol_differences_inherit_the_unchanged_codes() {
+        let font = simple_font(
+            dictionary! {
+                "Subtype" => "Type1", "BaseFont" => "Symbol",
+                "Encoding" => dictionary! { "Differences" => vec![97.into(), "Gamma".into()] },
+            },
+            "<61> <E209>",
+        );
+        assert_eq!(font.width(97).unwrap(), 603. * 0.001);
+        assert_eq!(font.unicode(97).as_deref(), Some("\u{e209}"));
+        assert_eq!(font.unicode(98).as_deref(), Some("β"));
+        assert_eq!(font.width(98).unwrap(), 549. * 0.001);
+    }
+
+    #[test]
+    fn builtin_dingbats_use_glyph_names_for_widths_and_unicode_for_text() {
+        let spec = dictionary! { "Subtype" => "Type1", "BaseFont" => "ZapfDingbats" };
+        let font = FontBackend::from_object(&Document::new(), &Object::Dictionary(spec.clone())).unwrap();
+        for (code, text, width) in [(32, " ", 278.), (33, "✁", 974.), (35, "✃", 974.), (69, "✥", 790.), (171, "♠", 626.)] {
+            assert_eq!(font.unicode(code).as_deref(), Some(text));
+            assert_eq!(font.width(code).unwrap(), width * 0.001);
+        }
+        let mapped = simple_font(spec, "<22> <E385>");
+        assert_eq!(mapped.unicode(34).as_deref(), Some("\u{e385}"));
+        assert_eq!(mapped.width(34).unwrap(), 961. * 0.001);
+    }
+
+    #[test]
+    fn builtin_dingbats_accept_named_overrides_and_explicit_zero() {
+        let spec = dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "ZapfDingbats",
+            "Encoding" => dictionary! { "Differences" => vec![34.into(), "a4".into(), "a202".into()] },
+            "FirstChar" => 35, "LastChar" => 36, "Widths" => vec![0.into(), 401.into()],
+        };
+        let font = FontBackend::from_object(&Document::new(), &Object::Dictionary(spec)).unwrap();
+        assert_eq!(font.unicode(34).as_deref(), Some("☎"));
+        assert_eq!(font.width(34).unwrap(), 719. * 0.001);
+        assert_eq!(font.unicode(35).as_deref(), Some("✃"));
+        assert_eq!(font.width(35).unwrap(), 0.);
+        assert_eq!(font.width(36).unwrap(), 401. * 0.001);
+        assert_eq!(font.width(37).unwrap(), 719. * 0.001);
+    }
+
+    #[test]
+    fn explicit_encoding_and_missing_width_override_font_defaults() {
+        let spec = dictionary! {
+            "Subtype" => "Type1", "BaseFont" => "Symbol",
+            "Encoding" => dictionary! {
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![97.into(), "beta".into(), ".notdef".into()],
+            },
+            "FontDescriptor" => dictionary! { "MissingWidth" => 421 },
+        };
+        let font = FontBackend::from_object(&Document::new(), &Object::Dictionary(spec)).unwrap();
+        assert_eq!(font.unicode(97).as_deref(), Some("β"));
+        assert_eq!(font.width(97).unwrap(), 549. * 0.001);
+        assert_eq!(font.width(98).unwrap(), 421. * 0.001);
+        assert_eq!(font.unicode(99).as_deref(), Some("c"));
+        assert_eq!(font.width(99).unwrap(), 421. * 0.001);
+    }
+
+    #[test]
+    fn simple_width_preserves_explicit_widths_including_zero() {
+        let font = simple_font(
+            dictionary! {
+                "Subtype" => "Type1", "BaseFont" => "Helvetica",
+                "FirstChar" => 65, "LastChar" => 66, "Widths" => vec![701.into(), 0.into()],
+            },
+            "<42> <0301>",
+        );
+        assert_eq!(font.unicode(66).as_deref(), Some("\u{301}"));
+        assert_eq!(font.width(65).unwrap(), 701.0 * 0.001);
+        assert_eq!(font.width(66).unwrap(), 0.0);
+        assert_eq!(font.width(67).unwrap(), 722.0 * 0.001);
+    }
+
+    #[test]
+    fn simple_width_uses_the_encoded_glyph_before_text_mapping() {
+        for (mapping, text) in [("<3D> <E019>", "\u{e019}"), ("<3D> <0069>", "i"), ("<3D> <00660069>", "fi")] {
+            let font = simple_font(
+                dictionary! { "Subtype" => "Type1", "BaseFont" => "Times-Italic" },
+                mapping,
+            );
+            assert_eq!(font.unicode(61).as_deref(), Some(text));
+            assert_eq!(font.width(61).unwrap(), 675.0 * 0.001);
+        }
+    }
+
+    #[test]
+    fn simple_width_uses_last_difference_for_the_code() {
+        let font = simple_font(
+            dictionary! {
+                "Subtype" => "Type1", "BaseFont" => "Helvetica",
+                "Encoding" => dictionary! {
+                    "BaseEncoding" => "WinAnsiEncoding",
+                    "Differences" => vec![74.into(), "one".into(), 74.into(), "plus".into()],
+                },
+            },
+            "<4A> <E912>",
+        );
+        assert_eq!(font.unicode(74).as_deref(), Some("\u{e912}"));
+        assert_eq!(font.width(74).unwrap(), 584.0 * 0.001);
+    }
+
+    #[test]
+    fn simple_width_unknown_difference_does_not_borrow_a_width_from_text() {
+        let font = simple_font(
+            dictionary! {
+                "Subtype" => "Type1", "BaseFont" => "Helvetica",
+                "Encoding" => dictionary! { "Differences" => vec![65.into(), "W".into(), 65.into(), ".notdef".into()] },
+                "FontDescriptor" => dictionary! { "MissingWidth" => 391 },
+            },
+            "<41> <0058>",
+        );
+        assert_eq!(font.unicode(65).as_deref(), Some("X"));
+        assert_eq!(font.width(65).unwrap(), 391.0 * 0.001);
+    }
+
+    #[test]
+    fn simple_width_keeps_nonstandard_font_metrics() {
+        let font = simple_font(
+            dictionary! {
+                "Subtype" => "TrueType", "BaseFont" => "SubsetSans",
+                "FirstChar" => 45, "LastChar" => 45, "Widths" => vec![316.into()],
+                "FontDescriptor" => dictionary! { "MissingWidth" => 608 },
+            },
+            "<2D> <F808>",
+        );
+        assert_eq!(font.width(45).unwrap(), 316.0 * 0.001);
+        assert_eq!(font.width(46).unwrap(), 608.0 * 0.001);
+    }
+}
+
+#[test]
+fn type1_negation_slash_decodes_as_an_overlay_for_the_relation_sign() {
+    let encoding = type1_header_encoding(b"dup 54 /negationslash put");
+    assert_eq!(encoding.get(&54).map(String::as_str), Some("\u{338}"));
+}
+
+#[test]
+fn math_replay_uses_glyph_names_independently_of_font_codes() {
+    let encoding = type1_header_encoding(
+        b"dup 54 /six put dup 211 /negationslash put dup 104 /angbracketleft put dup 105 /angbracketright put dup 113 /radicalBig put",
+    );
+    for (code, value) in [(54, "6"), (211, "\u{338}"), (104, "⟨"), (105, "⟩"), (113, "√")] {
+        assert_eq!(encoding.get(&code).map(String::as_str), Some(value), "{code}");
+    }
+    for name in ["radicalbig", "radicalbigg", "radicalBigg"] {
+        assert_eq!(glyph_name_unicode(name).as_deref(), Some("√"));
+    }
+    for part in ["radicalbt", "radicalvertex", "radicaltp"] {
+        assert_ne!(glyph_name_unicode(part).as_deref(), Some("√"));
+    }
+}
+
 #[test]
 fn decode_named_math_symbols_without_a_unicode_entry() {
     for (name, symbol) in [
@@ -1349,13 +1614,17 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
                 "bracketleft" => "[", "bracketright" => "]",
                 "braceleft" => "{", "braceright" => "}",
                 "angbracketleft" => "⟨", "angbracketright" => "⟩",
+                "radical" => "√",
                 _ => continue,
             };
             return Some(symbol.to_owned());
         }
     }
     match name {
+        "angbracketleft" => return Some("⟨".to_owned()),
+        "angbracketright" => return Some("⟩".to_owned()),
         "hatwide" | "hatwider" => return Some("\u{302}".to_owned()),
+        "negationslash" => return Some("\u{338}".to_owned()),
         "prime" => return Some("′".to_owned()),
         "summationtext" | "summationdisplay" => return Some("∑".to_owned()),
         "vextenddouble" => return Some("∥".to_owned()),

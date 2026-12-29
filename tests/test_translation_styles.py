@@ -43,10 +43,12 @@ class StyleTranslator(LocalTranslator):
 
 
 class RejectedMixedBatch(StyleTranslator):
-    def __init__(self, rejections, *, code=None, omit_reference=False):
+    def __init__(self, rejections, *, code=None, omit_reference=False, reject_prefix=""):
         super().__init__()
         self.rejection = RejectingTranslator(code=code).rejection
         self.rejections = rejections
+        self.reject_prefix = reject_prefix
+        self.rejected = []
         self.omit_reference = omit_reference
         self.prompts = []
         self.batches = []
@@ -55,7 +57,8 @@ class RejectedMixedBatch(StyleTranslator):
         rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
         self.prompts.append(prompt)
         self.batches.append(rows)
-        if len(self.batches) <= self.rejections:
+        if rows[0]["input"].startswith(self.reject_prefix) and len(self.rejected) < self.rejections:
+            self.rejected.append(prompt)
             raise self.rejection
         if self.omit_reference and len(rows) > 1:
             rows = rows[:-1]
@@ -82,19 +85,23 @@ class TranslationStylesTest(TestCase):
         self.addCleanup(directory.cleanup)
         self.source = Path(directory.name) / "styles.pdf"
 
-    def translate_pdf(self, pdf, *, translator=None, include_reference=False, primary_font_family=None):
+    def translate_pdf(self, pdf, *, translator=None, include_reference=False, primary_font_family=None,
+                      lang_in="en", partial=False):
         pdf.save(self.source)
         if translator is None:
             translator = StyleTranslator()
         result = translate(TranslationConfig(
-            translator, self.source, "en", "zh-CN", BodyLayout(include_reference), no_dual=True,
+            translator, self.source, lang_in, "zh-CN", BodyLayout(include_reference), no_dual=True,
             translate_references=include_reference, primary_font_family=primary_font_family,
             output_dir=self.source.parent, working_dir=self.source.parent / "work",
             watermark_output_mode=WatermarkOutputMode.NoWatermark, pool_max_workers=1,
             auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
             skip_clean=True,
         ))
-        self.assertEqual(result.quality["outcome"], "complete", translator.inputs)
+        if partial:
+            self.assertEqual(result.quality, {"outcome": "partial", "translated": 1, "unresolved": 1, "pages": [1]})
+        else:
+            self.assertEqual(result.quality["outcome"], "complete", translator.inputs)
         output = pymupdf.open(result.mono_pdf_path)
         self.addCleanup(output.close)
         return translator.inputs, output
@@ -179,15 +186,19 @@ class TranslationStylesTest(TestCase):
             inputs, _ = self.translate_pdf(pdf)
         self.assertEqual(self.emphasized(inputs), ["strong"] * 41)
 
-    def translate_large_body_and_reference(self, translator):
+    def translate_large_body_and_reference(self, translator, *, lang_in="en", partial=False):
         emphasis = " /Accent 10 Tf (strong) Tj /helv 10 Tf ( words ) Tj"
         with pymupdf.open() as pdf:
             page = add_line(pdf, "(Many ) Tj " + emphasis * 20 + " (remain. More ) Tj " + emphasis * 21 + " (remain.) Tj")
             page.insert_text((25, 90), 'Chen, A. "Apples are red" 2024', fontsize=10)
-            inputs, output = self.translate_pdf(pdf, translator=translator, include_reference=True)
-        self.assertEqual(self.emphasized(inputs), ["strong"] * 41)
+            inputs, output = self.translate_pdf(pdf, translator=translator, include_reference=True,
+                                                lang_in=lang_in, partial=partial)
+        self.assertEqual(self.emphasized(inputs), ["strong"] * (21 if partial else 41))
         content = "".join(output[0].get_text().split())
-        self.assertEqual(content.count("加粗"), 41)
+        self.assertEqual(content.count("加粗"), 21 if partial else 41)
+        if partial:
+            self.assertIn("Many" + "strongwords" * 20 + "remain.", content)
+            self.assertEqual(content.count("strong"), 20)
         self.assertEqual(content.count("Chen"), 1)
         self.assertEqual(content.count("2024"), 1)
         self.assertIn('Chen,A."苹果是红色的"2024', content)
@@ -195,7 +206,8 @@ class TranslationStylesTest(TestCase):
         self.assertNotIn("<ref-", content)
 
     def assert_mixed_batch_recovery(self, translator, *, resent, missing_reference=False):
-        self.translate_large_body_and_reference(translator)
+        self.translate_large_body_and_reference(translator, lang_in="auto")
+        self.assertEqual(len(translator.rejected), translator.rejections)
         initial = translator.batches[0]
         self.assertEqual([len(self.emphasized([row["input"]])) for row in initial], [20, 21, 0])
         self.assertEqual(initial[-1]["input"], "<ref-part-0><ref-0/>Apples are red<ref-1/></ref-part-0>")
@@ -217,24 +229,56 @@ class TranslationStylesTest(TestCase):
         translator = RejectedMixedBatch(2)
         self.assert_mixed_batch_recovery(translator, resent=True)
 
+    def test_independent_http_400_only_retries_the_rejected_sentence(self):
+        translator = RejectedMixedBatch(1, reject_prefix="Many ")
+        self.translate_large_body_and_reference(translator)
+        rejected, = translator.rejected
+        self.assertEqual(translator.prompts.count(rejected), 2)
+        self.assert_independent_requests(translator, [20, 20, 21, 0])
+
+    def test_independent_oversized_sentence_keeps_the_other_sentence_and_reference(self):
+        translator = RejectedMixedBatch(1, code="context_length_exceeded", reject_prefix="Many ")
+        self.translate_large_body_and_reference(translator, partial=True)
+        rejected, = translator.rejected
+        self.assertEqual(translator.prompts.count(rejected), 1)
+        self.assert_independent_requests(translator, [20, 21, 0])
+
+    def assert_independent_requests(self, translator, counts):
+        self.assertEqual([[row["id"] for row in batch] for batch in translator.batches], [[0]] * len(counts))
+        inputs = [row["input"] for (row,) in translator.batches]
+        self.assertCountEqual([len(self.emphasized([text])) for text in inputs], counts)
+        self.assertEqual(inputs.count("<ref-part-0><ref-0/>Apples are red<ref-1/></ref-part-0>"), 1)
+
     def test_large_body_and_reference_retry_only_the_damaged_reference(self):
         class ReferenceTranslator(StyleTranslator):
             def __init__(self):
                 super().__init__()
                 self.batches = []
+                self.singles = []
 
             def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
+                if "## Here is the input:" not in prompt:
+                    self.singles.append(prompt.rsplit("Now translate the following text:", 1)[1].strip())
+                    return super().llm_translate(prompt, rate_limit_params)
                 rows = json.loads(prompt.rsplit("## Here is the input:", 1)[1])
                 self.batches.append([row["input"] for row in rows])
                 response = super().llm_translate(prompt, rate_limit_params)
-                return response.replace("<ref-0/>", "") if len(self.batches) == 1 else response
+                attempts = sum(any("<ref-0/>" in text for text in batch) for batch in self.batches)
+                return response.replace("<ref-0/>", "") if attempts == 1 else response
 
         translator = ReferenceTranslator()
-        self.translate_large_body_and_reference(translator)
+        self.translate_large_body_and_reference(translator, lang_in="auto")
         first, retry = translator.batches
+        self.assertEqual(translator.singles, [])
         self.assertEqual([len(self.emphasized([text])) for text in first], [20, 21, 0])
         self.assertEqual(retry, first[-1:])
         self.assertEqual(retry[0], "<ref-part-0><ref-0/>Apples are red<ref-1/></ref-part-0>")
+        self.source = self.source.with_name("independent.pdf")
+        independent = ReferenceTranslator()
+        self.translate_large_body_and_reference(independent)
+        self.assertEqual([len(batch) for batch in independent.batches], [1, 1, 1])
+        self.assertCountEqual([text for (text,) in independent.batches], first)
+        self.assertEqual(independent.singles, retry)
 
     def test_form_overrides_its_page_and_only_inherits_current_fonts(self):
         with pymupdf.open() as pdf, pymupdf.open() as form:

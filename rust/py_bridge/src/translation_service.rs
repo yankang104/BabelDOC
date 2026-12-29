@@ -75,6 +75,15 @@ pub struct TranslatorPoolPair {
 }
 
 impl TranslatorPoolPair {
+    pub(crate) fn repair_pool(&self, service: PythonService) -> Self {
+        Self {
+            service,
+            stage: self.stage.clone(),
+            gate: self.gate.clone(),
+            shared_context: self.shared_context.clone(),
+        }
+    }
+
     /// `workers` must match the Python `ServiceExecutor` pool size for this service.
     pub fn new(
         service: PythonService,

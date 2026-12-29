@@ -193,6 +193,8 @@ module-name = "babeldoc._rust_il"
 include = [
     { path = "LICENSE", format = "sdist" },
     { path = "rust/vendor/lopdf/**/*", format = "sdist" },
+    { path = "rust/pipeline_stages/src/translation/reference/en_zh.tsv", format = "sdist" },
+    { path = "rust/pipeline_stages/src/translation/reference/ECDICT-LICENSE.txt", format = ["sdist", "wheel"] },
     { path = "rust/parser_core/assets/font_runtime/LICENSE-ADOBE-CMAPS.txt", format = ["sdist", "wheel"] },
     { path = "rust/parser_core/assets/font_runtime/LICENSE-ADOBE-AFM.txt", format = ["sdist", "wheel"] },
     { path = "rust/parser_core/assets/font_runtime/LICENSE-ADOBE-GLYPHLIST.txt", format = ["sdist", "wheel"] },
@@ -202,6 +204,8 @@ include = [
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "rust/**/*.rs" },
+    { file = "rust/pipeline_stages/src/translation/reference/en_zh.tsv" },
+    { file = "rust/pipeline_stages/src/translation/reference/ECDICT-LICENSE.txt" },
     { file = "rust/**/Cargo.toml" },
     { file = "rust/**/Cargo.lock" },
     { file = "rust/ir/schema.dsl.rs" },

@@ -132,6 +132,11 @@ pub fn paragraph_finder(
     let cfg = ParagraphFinderConfig {
         page_offset: field(config, "page_offset").and_then(Value::as_u64).unwrap_or(0),
         original_crops: original_crops(config)?,
+        outline_titles: field(config, "outline_titles")
+            .map(serde::Deserialize::deserialize)
+            .transpose()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(format!("invalid outline_titles: {error}")))?
+            .unwrap_or_default(),
         split_byline: field(config, "lang_out").and_then(Value::as_str)
             .is_some_and(babeldoc_pipeline_stages::translation::author_names::chinese),
         preserve_table_text: !bool_field(config, "translate_table_text", true),

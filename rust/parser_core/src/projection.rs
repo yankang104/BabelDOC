@@ -1161,6 +1161,229 @@ fn is_space(s: &str) -> bool {
 }
 
 #[test]
+fn tagged_line_breaks_preserve_the_drawn_hyphen_and_ignore_ambiguous_spans() {
+    use lopdf::{Stream, StringFormat, dictionary};
+    let mut pdf = Pdf::new();
+    let pages = pdf.new_object_id();
+    let page = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+    let contents = pdf.add_object(Stream::new(Dictionary::new(), br#"
+        BT /F 10 Tf 20 90 Td (indepen) Tj ET
+        /P <</MCID 1>> BDC BT /F 10 Tf 53 90 Td (-) Tj ET EMC
+        BT /F 10 Tf 20 77 Td (dently inverse-) Tj ET
+        BT /F 10 Tf 20 64 Td (design) Tj /Span <</ActualText <FEFF00AD>>> BDC [(-)] TJ EMC ET
+        BT /F 10 Tf 20 51 Td (ers) Tj /P <</MCID 2>> BDC (-) Tj EMC ET
+        BT /F 10 Tf 20 38 Td (test) Tj /P <</MCID 3>> BDC (x-) Tj EMC ET
+        BT /F 10 Tf 20 25 Td (end) Tj /Span /Soft BDC /Artifact BMC (-) Tj EMC EMC ET
+        BT /F 10 Tf 20 12 Td (pre) Tj /Span <</MCID 4 /ActualText <FEFF002D>>> BDC (-) Tj EMC ET
+    "#.to_vec()));
+    pdf.set_object(page, dictionary! {"Type" => "Page", "Parent" => pages, "Contents" => contents, "StructParents" => 7});
+    pdf.set_object(pages, dictionary! {
+        "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 120.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! {"F" => font},
+            "Properties" => dictionary! {"Soft" => dictionary! {
+                "ActualText" => Object::String(vec![0xef, 0xbb, 0xbf, 0xc2, 0xad], StringFormat::Hexadecimal),
+            }},
+        },
+    });
+    let mut indices = vec![Object::Null];
+    for (id, owner) in [(1, page), (2, pages), (3, page), (4, page)] {
+        indices.push(pdf.add_object(dictionary! {
+            "S" => "Span", "Pg" => owner, "K" => id,
+            "ActualText" => Object::String(vec![0xfe, 0xff, 0, 0xad], StringFormat::Hexadecimal),
+        }).into());
+    }
+    let array = pdf.add_object(indices);
+    let leaf = pdf.add_object(dictionary! {"Limits" => vec![7.into(), 7.into()], "Nums" => vec![7.into(), array.into()]});
+    let tree = pdf.add_object(dictionary! {"Kids" => vec![leaf.into()]});
+    let structure = pdf.add_object(dictionary! {"ParentTree" => tree});
+    let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages, "StructTreeRoot" => structure});
+    pdf.trailer.set("Root", catalog);
+    let path = std::env::temp_dir().join(format!("tagged-breaks-{}.pdf", std::process::id()));
+    pdf.save(&path).unwrap();
+    let parsed = parse(&path, Config { pages: Some(vec![0]), ..Config::default() }).unwrap();
+    let glyphs = parsed.document.pages()[0].ungrouped_characters();
+    let marks = glyphs.iter().filter_map(|g| match g.payload() {
+        ir::ParserCharacterPayload::SourceGlyph { cid: 45, decode: ir::UnicodeDecodeStatus::Decoded { text }, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(marks, ["\u{ad}", "-", "\u{ad}", "-", "-", "\u{ad}", "-"]);
+    assert_eq!(glyphs[7].bounding_box().x, 53.);
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct StructureWarnings(Vec<String>);
+
+#[cfg(test)]
+impl ParseObserver for StructureWarnings {
+    fn structure_warning(&mut self, message: &str) {
+        self.0.push(message.to_owned());
+    }
+}
+
+#[test]
+fn structure_warnings_distinguish_missing_marks_from_broken_references() {
+    use lopdf::{Stream, StringFormat, dictionary};
+    let mut pdf = Pdf::new();
+    let pages = pdf.new_object_id();
+    let page = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+    let contents = pdf.add_object(Stream::new(Dictionary::new(), br#"
+        BT /F 10 Tf 20 90 Td (inverse-design 3-2) Tj ET
+        BT /F 10 Tf 20 70 Td /Span <</MCID 0>> BDC (-) Tj EMC /Span <</MCID 1>> BDC (-) Tj EMC ET
+        BT /F 10 Tf 20 50 Td /Span /Test BDC (-) Tj EMC /Span /Hard BDC (-) Tj EMC ET
+    "#.to_vec()));
+    pdf.set_object(pages, dictionary! {
+        "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 120.into()],
+    });
+    let soft = Object::String(vec![0xfe, 0xff, 0, 0xad], StringFormat::Hexadecimal);
+    let span = pdf.add_object(dictionary! {"K" => 1, "Pg" => page, "ActualText" => soft.clone()});
+    let tree = pdf.new_object_id();
+    let catalog = pdf.new_object_id();
+    pdf.trailer.set("Root", catalog);
+    for (case, expected, warning) in [
+        ("untagged", "------", ""),
+        ("no-root", "------", ""),
+        ("no-parent-tree", "------", ""),
+        ("empty-slot", "---\u{ad}--", ""),
+        ("broken-root", "------", "StructTreeRoot"),
+        ("broken-tree", "------", "ParentTree"),
+        ("broken-span", "---\u{ad}--", "MCID 0"),
+        ("broken-text", "---\u{ad}--", "ActualText"),
+        ("array-k", "---\u{ad}--", ""),
+        ("other-pages", "------", ""),
+        ("null-limits", "---\u{ad}--", ""),
+        ("bad-limits", "------", "Limits"),
+        ("reversed-limits", "------", "Limits"),
+        ("bad-nums", "---\u{ad}--", "Nums"),
+        ("wrong-parents", "------", "StructParents"),
+        ("cycle", "------", "cycle"),
+        ("named-soft", "---\u{ad}\u{ad}-", ""),
+        ("named-mcid", "---\u{ad}\u{ad}-", ""),
+        ("named-missing", "---\u{ad}--", "Test"),
+        ("named-broken", "---\u{ad}--", "Test"),
+        ("named-wrong-type", "---\u{ad}--", "Test"),
+        ("named-broken-text", "---\u{ad}--", "Test"),
+        ("named-bad-mcid", "---\u{ad}--", "Test"),
+    ] {
+        let mut properties = dictionary! {"Hard" => dictionary! {"MCID" => 1, "ActualText" => Object::string_literal("-")}};
+        match case {
+            "named-soft" => properties.set("Test", dictionary! {"ActualText" => soft.clone()}),
+            "named-mcid" => properties.set("Test", dictionary! {"MCID" => 1}),
+            "named-missing" => {}
+            "named-broken" => properties.set("Test", (999, 0)),
+            "named-wrong-type" => properties.set("Test", dictionary! {"ActualText" => 42}),
+            "named-broken-text" => properties.set("Test", dictionary! {"ActualText" => (999, 0), "MCID" => 1}),
+            "named-bad-mcid" => properties.set("Test", dictionary! {"MCID" => "invalid"}),
+            _ => properties.set("Test", Dictionary::new()),
+        }
+        let mut page_dict = dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => contents,
+            "Resources" => dictionary! {"Font" => dictionary! {"F" => font}, "Properties" => properties},
+        };
+        match case {
+            "untagged" => {}
+            "wrong-parents" => page_dict.set("StructParents", "Bad"),
+            _ => page_dict.set("StructParents", 7),
+        }
+        pdf.set_object(page, page_dict);
+        let first = match case {
+            "broken-span" => Object::Reference((999, 0)),
+            "broken-text" => dictionary! {"K" => 0, "Pg" => page, "ActualText" => (999, 0)}.into(),
+            "array-k" => dictionary! {"K" => vec![0.into()], "Pg" => page, "ActualText" => soft.clone()}.into(),
+            _ => Object::Null,
+        };
+        let parents = Object::Array(vec![first, span.into()]);
+        let node = match case {
+            "cycle" => dictionary! {"Kids" => vec![tree.into()]},
+            "other-pages" => dictionary! {"Limits" => vec![8.into(), 9.into()], "Nums" => (999, 0)},
+            "null-limits" => dictionary! {"Limits" => Object::Null, "Nums" => vec![7.into(), parents]},
+            "bad-limits" => dictionary! {"Limits" => vec![7.into()], "Nums" => vec![7.into(), parents]},
+            "reversed-limits" => dictionary! {"Limits" => vec![8.into(), 7.into()], "Nums" => vec![7.into(), parents]},
+            "bad-nums" => dictionary! {"Nums" => vec![7.into(), parents, 8.into()]},
+            _ => dictionary! {"Nums" => vec![7.into(), parents]},
+        };
+        pdf.set_object(tree, node);
+        let mut root = dictionary! {"Type" => "Catalog", "Pages" => pages};
+        match case {
+            "untagged" | "no-root" => {}
+            "no-parent-tree" => root.set("StructTreeRoot", Dictionary::new()),
+            "broken-root" => root.set("StructTreeRoot", (999, 0)),
+            "broken-tree" => root.set("StructTreeRoot", dictionary! {"ParentTree" => (999, 0)}),
+            _ => root.set("StructTreeRoot", dictionary! {"ParentTree" => tree}),
+        }
+        pdf.set_object(catalog, root);
+        let path = std::env::temp_dir().join(format!("marks-{case}-{}.pdf", std::process::id()));
+        pdf.save(&path).unwrap();
+        let mut warnings = StructureWarnings::default();
+        let parsed = parse_observed(&path, Config::default(), &mut warnings).unwrap();
+        let glyphs = parsed.document.pages()[0].ungrouped_characters();
+        let marks = glyphs.iter().filter_map(|g| match g.payload() {
+            ir::ParserCharacterPayload::SourceGlyph { cid: 45, decode: ir::UnicodeDecodeStatus::Decoded { text }, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        assert_eq!(marks, expected, "{case}");
+        assert_eq!(warnings.0.len(), usize::from(!warning.is_empty()), "{case} {:?}", warnings.0);
+        if let [message] = warnings.0.as_slice() {
+            assert!(message.contains(warning), "{case} {message}");
+            if case.contains("broken") {
+                assert!(message.contains("999 0"), "{case} {message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unmarked_content_preserves_real_hyphens_and_propagates_parse_failures() {
+    use lopdf::{Stream, dictionary};
+    let mut pdf = Pdf::new();
+    let pages = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+    let contents = pdf.add_object(Stream::new(Dictionary::new(), b"BT /F 10 Tf 20 90 Td (inverse-design 3-2) Tj ET".to_vec()));
+    let page = pdf.add_object(dictionary! {"Type" => "Page", "Parent" => pages, "Contents" => contents});
+    pdf.set_object(pages, dictionary! {
+        "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 120.into()],
+        "Resources" => dictionary! {"Font" => dictionary! {"F" => font}},
+    });
+    let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+    pdf.trailer.set("Root", catalog);
+    let path = std::env::temp_dir().join(format!("unmarked-{}.pdf", std::process::id()));
+    pdf.save(&path).unwrap();
+    let mut warnings = StructureWarnings::default();
+    let parsed = parse_observed(&path, Config::default(), &mut warnings).unwrap();
+    let text = parsed.document.pages()[0].ungrouped_characters().iter().filter_map(|g| match g.payload() {
+        ir::ParserCharacterPayload::SourceGlyph { decode: ir::UnicodeDecodeStatus::Decoded { text }, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect::<String>();
+    assert_eq!(text, "inverse-design 3-2");
+    pdf.set_object(contents, Stream::new(Dictionary::new(), b"BT (unfinished".to_vec()));
+    let broken = path.with_extension("broken.pdf");
+    pdf.save(&broken).unwrap();
+    let error = parse_observed(&broken, Config::default(), &mut warnings).err().unwrap();
+    assert_eq!(error.kind, "TokenizerError");
+    let error = parse_observed(path.join("missing.pdf"), Config::default(), &mut warnings).err().unwrap();
+    assert_eq!(error.kind, "FileDataError");
+    assert!(warnings.0.is_empty());
+}
+
+#[test]
+fn structure_warnings_never_downgrade_resource_or_io_errors() {
+    let mut warnings = StructureWarnings::default();
+    let limit = Policy::default().overflow(lopdf::resource::Limit::DecodedStreamBytes);
+    let error = report_structure_error(&mut warnings, format_args!("/ParentTree"), limit).unwrap_err();
+    assert_eq!(Error::from(error).kind, "ParserResourceLimitError");
+    let io = std::io::Error::other("unreadable");
+    let error = report_structure_error(&mut warnings, format_args!("/ParentTree"), io.into()).unwrap_err();
+    assert!(matches!(error, lopdf::Error::IO(_)));
+    assert!(warnings.0.is_empty());
+}
+
+#[test]
 fn small_outlines_survive_font_reuse() {
     use lopdf::{Stream, dictionary};
 

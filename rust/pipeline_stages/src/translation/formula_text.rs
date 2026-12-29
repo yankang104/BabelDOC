@@ -174,6 +174,86 @@ fn read_accents<'glyph>(
     Some(accents)
 }
 
+fn negated_relation(first: char, second: char) -> Option<char> {
+    match (first, second) {
+        ('\u{338}', base) | (base, '\u{338}') => crate::shared::layout_helper::unicode::negated_symbol(base),
+        _ => None,
+    }
+}
+
+pub struct MissingRelationOverlays<'a> {
+    marks: Vec<(i64, &'a RenderScope, &'a BoundingBox)>,
+}
+
+impl<'a> MissingRelationOverlays<'a> {
+    fn painted_origin(glyph: &StylesAndFormulasCharacter) -> Option<(i64, &RenderScope, &BoundingBox)> {
+        use babeldoc_ir::{RenderOrder, SourceRenderMode};
+        let RenderOrder::Original { order, .. } = glyph.render_order() else { return None };
+        let StylesAndFormulasCharacterPayload::SourceGlyph { scope, render_mode, visibility, .. } = glyph.payload()
+            else { return None };
+        if *glyph.vertical() || matches!(render_mode, SourceRenderMode::Invisible | SourceRenderMode::ClipOnly)
+            || visibility.ca_zero || visibility.clipped || visibility.occluded_by_bg
+        {
+            return None;
+        }
+        Some((*order, scope, glyph.bounding_box()))
+    }
+
+    pub fn from_ungrouped(glyphs: &'a [StylesAndFormulasCharacter]) -> Self {
+        let marks = glyphs.iter().filter_map(|glyph| match glyph.payload() {
+            StylesAndFormulasCharacterPayload::SourceGlyph {
+                decode: UnicodeDecodeStatus::FallbackCid { .. }, visual_bbox, ..
+            } if visual_bbox.x == visual_bbox.x2 => Self::painted_origin(glyph),
+            _ => None,
+        }).collect();
+        Self { marks }
+    }
+
+    pub fn affects(&self, glyph: &StylesAndFormulasCharacter) -> bool {
+        if self.marks.is_empty() { return false; }
+        let StylesAndFormulasCharacterPayload::SourceGlyph {
+            decode: UnicodeDecodeStatus::Decoded { text }, ..
+        } = glyph.payload() else { return false };
+        let mut chars = text.chars();
+        let (Some(base), None) = (chars.next(), chars.next()) else { return false };
+        if crate::shared::layout_helper::unicode::negated_symbol(base).is_none() { return false; }
+        let Some((order, scope, bounds)) = Self::painted_origin(glyph) else { return false };
+        let tolerance = (bounds.y2 - bounds.y) * 0.05;
+        self.marks.iter().any(|&(mark_order, mark_scope, mark)| {
+            order.abs_diff(mark_order) == 1 && scope == mark_scope
+                && (bounds.x - mark.x).abs() <= tolerance && (bounds.y - mark.y).abs() <= tolerance
+        })
+    }
+}
+
+fn overlaid_relation(
+    previous: &StylesAndFormulasCharacter,
+    glyph: &StylesAndFormulasCharacter,
+    first: char,
+    second: char,
+) -> Option<char> {
+    let relation = match (first, second) {
+        ('∈', '/') | ('/', '∈') => '∉',
+        _ => negated_relation(first, second)?,
+    };
+    let (_, previous_scope, _) = MissingRelationOverlays::painted_origin(previous)?;
+    let (_, scope, _) = MissingRelationOverlays::painted_origin(glyph)?;
+    if previous_scope != scope {
+        return None;
+    }
+    let (base, slash) = if matches!(first, '/' | '\u{338}') {
+        (glyph, previous)
+    } else {
+        (previous, glyph)
+    };
+    let base = base.char_visual_bbox()?;
+    let slash = slash.char_visual_bbox()?;
+    let center_x = (base.x + base.x2) * 0.5;
+    let center_y = (base.y + base.y2) * 0.5;
+    (slash.x < center_x && center_x < slash.x2 && slash.y < center_y && center_y < slash.y2)
+        .then_some(relation)
+}
+
 fn read_row(
     glyphs: &[&StylesAndFormulasCharacter],
     styles: &StylePool,
@@ -205,14 +285,6 @@ fn read_row(
             continue;
         }
         if combining_accent(&text).is_some() {
-            continue;
-        }
-        if text == "/"
-            && expression.ends_with('∈')
-            && glyph.bounding_box().x < glyphs[index - 1].bounding_box().x2
-        {
-            expression.pop();
-            expression.push('∉');
             continue;
         }
         if matches!(text.as_ref(), "′" | "″" | "'") {
@@ -308,8 +380,22 @@ fn read_row(
             space = false;
         }
         let mark = accents[index].map(|(_, mark)| mark);
+        let mut symbols = text.chars();
+        let first = symbols.next()?;
+        let second = symbols.next();
         if mark == Some('\u{20d7}') {
             expression.push_str(&format!("vec({text})"));
+        } else if let Some(second) = second
+            && symbols.next().is_none()
+            && let Some(relation) = negated_relation(first, second)
+        {
+            expression.push(relation);
+        } else if second.is_none() && index > 0
+            && let Some(left) = expression.chars().next_back()
+            && let Some(relation) = overlaid_relation(glyphs[index - 1], glyph, left, first)
+        {
+            expression.pop();
+            expression.push(relation);
         } else {
             expression.push_str(&text);
             expression.extend(mark);
@@ -324,7 +410,7 @@ fn read_row(
         });
     }
     scripts.append_to(&mut expression, styles)?;
-    Some(expression.replace("\u{338}=", "≠").replace("=\u{338}", "≠"))
+    Some(expression)
 }
 
 fn matrix_text(
@@ -1632,6 +1718,154 @@ mod tests {
             ("3", 16., 6.4, 5., 6., 10.),
         ]);
         assert_eq!(expression, "∥v∥_(L_(3))^(2)");
+    }
+
+    #[test]
+    fn missing_relation_overlay_requires_an_adjacent_unreadable_mark_at_the_same_origin() {
+        use babeldoc_ir::{StyleId, XobjId};
+        let unknown = UnicodeDecodeStatus::FallbackCid { cid: 1 };
+        let main = RenderScope::PageMainStream;
+        let fill = SourceRenderMode::Fill;
+        let visible = SourceVisibilitySignals::default();
+        let mark = |x, y, width, order, decode, scope, render_mode, visibility| {
+            let bounds = BoundingBox { x, y, x2: x, y2: y + 10. };
+            StylesAndFormulasCharacter::new(
+                None, None, StyleId(0), bounds, RenderOrder::Original { order, sub: 0 },
+                0., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: 1, decode, scope, render_mode, visibility,
+                    visual_bbox: BoundingBox { x2: x + width, ..bounds },
+                },
+            )
+        };
+        let relation = |text: &str| prepare_symbols(&[
+            ("x", 0., 10., 10., 10., 17.), (text, 5., 10., 10., 12., 15.),
+        ]).0.pop().unwrap();
+        for order in [0, 2] {
+            let marks = [mark(4.75, 10., 0., order, unknown.clone(), main.clone(), fill, visible)];
+            let overlays = MissingRelationOverlays::from_ungrouped(&marks);
+            for symbol in ["=", "∈", "≤", "→", "⊆"] {
+                assert!(overlays.affects(&relation(symbol)), "{symbol}");
+            }
+            for symbol in ["/", "m", "0", "=="] {
+                assert!(!overlays.affects(&relation(symbol)), "{symbol}");
+            }
+        }
+        let excluded = [
+            mark(6., 10., 0., 0, unknown.clone(), main.clone(), fill, visible),
+            mark(5., 11., 0., 0, unknown.clone(), main.clone(), fill, visible),
+            mark(5., 10., 0., 3, unknown.clone(), main.clone(), fill, visible),
+            mark(5., 10., 4., 0, unknown.clone(), main.clone(), fill, visible),
+            mark(5., 10., 0., 0, UnicodeDecodeStatus::Decoded { text: " ".into() }, main.clone(), fill, visible),
+            mark(5., 10., 0., 0, unknown.clone(), RenderScope::FormXobject { xobj_id: XobjId(1) }, fill, visible),
+            mark(5., 10., 0., 0, unknown.clone(), main.clone(), SourceRenderMode::Invisible, visible),
+            mark(5., 10., 0., 0, unknown.clone(), main.clone(), SourceRenderMode::ClipOnly, visible),
+            mark(5., 10., 0., 0, unknown.clone(), main.clone(), fill, SourceVisibilitySignals { clipped: true, ..visible }),
+            mark(5., 10., 0., 0, unknown.clone(), main.clone(), fill, SourceVisibilitySignals { ca_zero: true, ..visible }),
+            mark(5., 10., 0., 0, unknown, main, fill, SourceVisibilitySignals { occluded_by_bg: true, ..visible }),
+        ];
+        assert!(!MissingRelationOverlays::from_ungrouped(&excluded).affects(&relation("=")));
+    }
+
+    #[test]
+    fn math_replay_combines_overlaid_relations_in_either_paint_order() {
+        for (base, expected) in "<=>←→↔⇐⇒⇔∃∈∋∣∥∼≃≅≈≍≡≤≥≲≳≶≷≺≻≼≽⊂⊃⊆⊇⊑⊒⊢⊨⊩⊫⊲⊳⊴⊵".chars()
+            .zip("≮≠≯↚↛↮⇍⇏⇎∄∉∌∤∦≁≄≇≉≭≢≰≱≴≵≸≹⊀⊁⋠⋡⊄⊅⊈⊉⋢⋣⊬⊭⊮⊯⋪⋫⋬⋭".chars())
+        {
+            let base = base.to_string();
+            for pair in [[base.as_str(), "\u{338}"], ["\u{338}", base.as_str()]] {
+                let text = read_expression(&[
+                    ("x", 0., 10., 10., 10., 17.),
+                    (pair[0], 4., 10., 10., 10., 17.),
+                    (pair[1], 4.2, 10., 10., 10., 17.),
+                    ("y", 9., 10., 10., 10., 17.),
+                ]);
+                assert_eq!(text, format!("x{expected}y"), "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn math_replay_distinguishes_ink_overlap_from_nearby_slashes() {
+        for (x, bottom) in [(9., 10.), (4., 18.)] {
+            assert_eq!(read_expression(&[
+                ("=", 4., 10., 10., 10., 17.),
+                ("\u{338}", x, 10., 10., bottom, bottom + 7.),
+            ]), "=\u{338}");
+        }
+        assert_eq!(read_expression(&[
+            ("d", 0., 10., 10., 10., 17.),
+            ("/", 4., 10., 10., 10., 17.),
+            ("D", 8., 10., 10., 10., 17.),
+        ]), "d/D");
+        assert_eq!(read_expression(&[
+            ("∈", 0., 10., 10., 10., 17.),
+            ("/", 0., 10., 10., 10., 17.),
+        ]), "∉");
+    }
+
+    #[test]
+    fn relation_overlay_requires_visible_ink_in_the_same_scope_across_the_relation_center() {
+        use babeldoc_ir::{StyleId, XobjId};
+        let main = RenderScope::PageMainStream;
+        let fill = SourceRenderMode::Fill;
+        let visible = SourceVisibilitySignals::default();
+        let equal = StylesAndFormulasCharacter::new(
+            None, None, StyleId(0),
+            BoundingBox { x: 229.502, y: 174.087, x2: 237.5764, y2: 184.4681 },
+            RenderOrder::Original { order: 47417, sub: 0 }, 8.0744, false, None, false, None,
+            StylesAndFormulasCharacterPayload::SourceGlyph {
+                cid: 61, decode: UnicodeDecodeStatus::Decoded { text: "=".into() },
+                visual_bbox: BoundingBox { x: 230.0833, y: 175.4677, x2: 236.9868, y2: 177.8969 },
+                scope: main.clone(), render_mode: fill, visibility: visible,
+            },
+        );
+        let stroke = |shift: f64, scope, render_mode, visibility| {
+            let x = 229.253 + shift;
+            StylesAndFormulasCharacter::new(
+                None, None, StyleId(0), BoundingBox { x, y: 174.087, x2: x, y2: 184.4681 },
+                RenderOrder::Original { order: 47416, sub: 0 }, 0., false, None, false, None,
+                StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: 54, decode: UnicodeDecodeStatus::Decoded { text: "\u{338}".into() },
+                    visual_bbox: BoundingBox {
+                        x: 230.696 + shift, y: 171.8447, x2: 235.8761 + shift, y2: 181.5199,
+                    },
+                    scope, render_mode, visibility,
+                },
+            )
+        };
+        let form = RenderScope::FormXobject { xobj_id: XobjId(1) };
+        for (mark, expected) in [
+            (stroke(0., main.clone(), fill, visible), Some('≠')),
+            (stroke(5., main.clone(), fill, visible), None),
+            (stroke(0., form, fill, visible), None),
+            (stroke(0., main.clone(), SourceRenderMode::Invisible, visible), None),
+            (stroke(0., main.clone(), SourceRenderMode::ClipOnly, visible), None),
+            (stroke(0., main.clone(), fill, SourceVisibilitySignals { clipped: true, ..visible }), None),
+            (stroke(0., main.clone(), fill, SourceVisibilitySignals { ca_zero: true, ..visible }), None),
+            (stroke(0., main, fill, SourceVisibilitySignals { occluded_by_bg: true, ..visible }), None),
+        ] {
+            assert_eq!(overlaid_relation(&mark, &equal, '\u{338}', '='), expected, "{mark:?}");
+            assert_eq!(overlaid_relation(&equal, &mark, '=', '\u{338}'), expected, "{mark:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_slash_only_negates_overlaid_membership_in_either_order() {
+        for (left, right, expected) in [
+            ("∈", "/", "∉"), ("/", "∈", "∉"), ("d", "/", "d/"), ("/", "D", "/D"),
+            ("=", "/", "=/"), ("/", "=", "/="),
+        ] {
+            assert_eq!(read_expression(&[
+                (left, 4., 10., 10., 10., 17.),
+                (right, 4., 10., 10., 10., 17.),
+            ]), expected);
+        }
+        for (x, bottom) in [(7., 10.), (4., 16.)] {
+            assert_eq!(read_expression(&[
+                ("∈", 4., 10., 10., 10., 17.),
+                ("/", x, 10., 10., bottom, bottom + 7.),
+            ]), "∈/");
+        }
     }
 
     #[test]

@@ -13,6 +13,24 @@ pub(super) fn justified_word_gap(distance: f64, reference_gap: f64, em: f64) -> 
         && distance + (0.035 * reference_gap).min(0.12) >= reference_gap
 }
 
+pub(super) fn isolated_letter_gap(
+    left: &super::ParagraphFinderCharacter, letter: &super::ParagraphFinderCharacter,
+    right: &super::ParagraphFinderCharacter, reference_gap: f64,
+) -> bool {
+    use super::CharacterLike;
+    let a = left.bounding_box();
+    let b = letter.bounding_box();
+    let em = a.y2 - a.y;
+    let gap = (0.2 * em).max(0.9 * reference_gap);
+    b.x - a.x2 >= gap && left.style() != letter.style()
+        && (b.y - a.y).abs() < 0.05 * em && (b.y2 - a.y2).abs() < 0.05 * em
+        && [left, letter].iter().all(|g| !*g.vertical() && g.link_anchor_id().is_none() && g.formula_layout_id().is_none())
+        && left.char_unicode_cow().is_some_and(|s| s.ends_with(|c: char| c.is_ascii_lowercase()))
+        && letter.char_unicode_cow().is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
+        && (right.char_unicode_cow().is_some_and(|s| s.starts_with(char::is_whitespace))
+            || right.bounding_box().x - b.x2 >= gap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_word_gap;

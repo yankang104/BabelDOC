@@ -95,9 +95,151 @@ impl ProjectionWork {
 }
 enum ProjectionProbe { Ready(ObjectId), Reference(ObjectId) }
 
+pub(super) fn soft_hyphen_text(bytes: &[u8]) -> bool {
+    bytes == b"\xfe\xff\x00\xad" || bytes == b"\xef\xbb\xbf\xc2\xad"
+}
+
+fn structure_object<'a, T>(
+    reader: &'a mut lopdf::Reader<'_>,
+    value: &'a Object,
+    observer: &mut impl ParseObserver,
+    location: std::fmt::Arguments<'_>,
+    read: impl FnOnce(&'a Object) -> lopdf::Result<T>,
+) -> lopdf::Result<Option<T>> {
+    let resolved = match value {
+        Object::Reference(id) => reader.load_object(*id).and_then(|()| reader.document.get_object(*id)),
+        _ => Ok(value),
+    };
+    let result = match resolved {
+        Ok(Object::Null) => return Ok(None),
+        Ok(object) => read(object),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(data) => Ok(Some(data)),
+        Err(error) => {
+            match value {
+                Object::Reference((id, generation)) => report_structure_error(
+                    observer, format_args!("{location} {id} {generation} R"), error,
+                )?,
+                _ => report_structure_error(observer, location, error)?,
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn load_soft_hyphens(
+    reader: &mut lopdf::Reader<'_>,
+    pages: &std::collections::BTreeMap<i64, ObjectId>,
+    hyphens: &mut HashSet<(u32, i64)>,
+    observer: &mut impl ParseObserver,
+) -> lopdf::Result<()> {
+    let Ok(root) = reader.document.catalog()?.get(b"StructTreeRoot").cloned() else { return Ok(()); };
+    let Some(root) = structure_object(reader, &root, observer, format_args!("/StructTreeRoot"), Object::as_dict)?
+        else { return Ok(()); };
+    let Ok(tree) = root.get(b"ParentTree").cloned() else { return Ok(()); };
+    let mut nodes = vec![tree];
+    let mut visited = HashSet::new();
+    while let Some(node) = nodes.pop() {
+        if let Object::Reference(id) = &node && !visited.insert(*id) {
+            report_structure_error(observer, format_args!("/ParentTree /Kids"), lopdf::Error::ReferenceCycle(*id))?;
+            continue;
+        }
+        let Some(dict) = structure_object(reader, &node, observer, format_args!("/ParentTree"), Object::as_dict)?
+            else { continue; };
+        let owner = match &node {
+            Object::Reference((id, generation)) => format!("/ParentTree {id} {generation} R"),
+            _ => "/ParentTree".into(),
+        };
+        let limits = dict.get(b"Limits").cloned();
+        let (field, values) = match dict.get(b"Kids") {
+            Ok(kids) if !matches!(kids, Object::Null) => ("Kids", Ok(kids.clone())),
+            _ => ("Nums", dict.get(b"Nums").cloned()),
+        };
+        if let Ok(limits) = limits && !matches!(limits, Object::Null) {
+            let selected = structure_object(reader, &limits, observer, format_args!("{owner} /Limits"), |value| {
+                let [first, last] = value.as_array()?.as_slice() else {
+                    return Err(lopdf::Error::Syntax("/Limits requires two integers".into()));
+                };
+                let (first, last) = (first.as_i64()?, last.as_i64()?);
+                if first > last {
+                    return Err(lopdf::Error::Syntax("reversed /Limits range".into()));
+                }
+                Ok(pages.range(first..).next().is_some_and(|(key, _)| *key <= last))
+            })?;
+            if selected != Some(true) { continue; }
+        }
+        let values = match values {
+            Ok(values) => values,
+            Err(error) => {
+                report_structure_error(observer, format_args!("{owner} without /Kids"), error)?;
+                continue;
+            }
+        };
+        let Some(entries) = structure_object(reader, &values, observer, format_args!("{owner} /{field}"), Object::as_array)?
+            else { continue; };
+        if field == "Kids" {
+            nodes.extend(entries.iter().cloned());
+            continue;
+        }
+        let mut selected = Vec::new();
+        for (index, pair) in entries.chunks(2).enumerate() {
+            let [key, entry] = pair else {
+                report_structure_error(observer, format_args!("{owner} /Nums pair {index}"),
+                    lopdf::Error::Syntax("missing parent value".into()))?;
+                continue;
+            };
+            match key.as_i64() {
+                Ok(key) => {
+                    if let Some(&page) = pages.get(&key) {
+                        selected.push((page, entry.clone()));
+                    }
+                }
+                Err(error) => report_structure_error(observer, format_args!("{owner} /Nums pair {index}"), error)?,
+            }
+        }
+        for (page, entry) in selected {
+            let Some(parents) = structure_object(reader, &entry, observer,
+                format_args!("{owner} /Nums page {} {} R", page.0, page.1), Object::as_array)?
+                else { continue; };
+            for (index, parent) in parents.clone().iter().enumerate() {
+                let location = format_args!("page {} {} R MCID {index}", page.0, page.1);
+                let Some(span) = structure_object(reader, parent, observer, location, Object::as_dict)?
+                    else { continue; };
+                let (Ok(actual), Ok(k)) = (span.get(b"ActualText"), span.get(b"K")) else { continue; };
+                let Ok(pg) = span.get(b"Pg") else { continue; };
+                if matches!(pg, Object::Null) { continue; }
+                match pg.as_reference() {
+                    Ok(id) if id != page => continue,
+                    Ok(_) => {}
+                    Err(error) => {
+                        report_structure_error(observer, format_args!("{location} /Pg"), error)?;
+                        continue;
+                    }
+                }
+                let (k, actual) = (k.clone(), actual.clone());
+                let matches_index = structure_object(reader, &k, observer, format_args!("{location} /K"), |value| {
+                    match value {
+                        Object::Array(_) | Object::Dictionary(_) => Ok(false),
+                        _ => Ok(value.as_i64()? == index as i64),
+                    }
+                })?;
+                if matches_index == Some(true) && structure_object(reader, &actual, observer,
+                    format_args!("{location} /ActualText"), |value| value.as_str().map(soft_hyphen_text))? == Some(true) {
+                    hyphens.insert((page.0, index as i64));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn load_selected(
     reader: &mut lopdf::Reader<'_>,
     pages: Option<&[usize]>,
+    hyphens: &mut HashSet<(u32, i64)>,
+    observer: &mut impl ParseObserver,
 ) -> lopdf::Result<()> {
     let mut newly_loaded = Vec::new();
     // Page enumeration needs only the catalog, page dictionaries and Kids.
@@ -133,9 +275,16 @@ pub(super) fn load_selected(
     };
     let mut pending = Vec::new();
     let mut scanned_ancestors = HashSet::new();
+    let mut tagged_pages = std::collections::BTreeMap::new();
     for (one, id) in ids {
         if pages.is_some_and(|p| !p.contains(&((one - 1) as usize))) {
             continue;
+        }
+        if let Ok(value) = reader.document.get_dictionary(id)?.get(b"StructParents").cloned()
+            && let Some(key) = structure_object(reader, &value, observer,
+                format_args!("page {one} object {} {} R /StructParents", id.0, id.1), Object::as_i64)?
+        {
+            tagged_pages.insert(key, id);
         }
         let mut current = Some(id);
         let mut seen = HashSet::new();
@@ -190,6 +339,9 @@ pub(super) fn load_selected(
             if let Ok(object) = reader.document.get_object(id) { references(object, &mut pending); }
         }
         if !added { break; }
+    }
+    if !tagged_pages.is_empty() {
+        load_soft_hyphens(reader, &tagged_pages, hyphens, observer)?;
     }
     Ok(())
 }

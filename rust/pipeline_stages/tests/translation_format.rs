@@ -10,6 +10,110 @@ fn row(text: &str, layout: Option<&str>) -> RequestRow {
 }
 
 #[test]
+fn reading_degree_and_following_sentence_have_distinct_owners() {
+    use babeldoc_pipeline_stages::translation::passage::plan_body_passage;
+    let input = TranslateInput {
+        text: "She received the Ph.D. degree in optical engineering. She now studies lasers.".into(),
+        placeholders: vec![], original_tokens: vec![],
+    };
+    let items = plan_body_passage(&[&input], false, false, true);
+    assert_eq!(items.iter().map(|v| v.input.text.as_str()).collect::<Vec<_>>(), [
+        "She received the Ph.D. degree in optical engineering.", "She now studies lasers.",
+    ]);
+}
+
+#[test]
+fn reading_styled_initials_do_not_separate_the_example_from_its_subject() {
+    use babeldoc_pipeline_stages::translation::{ordinary::{InputPlaceholder, RichInput}, passage::plan_body_passage};
+    let marked = "We use natural images (<i>e</i>.<b>g</b>. the pixels of a photograph).";
+    let input = TranslateInput {
+        text: format!("{marked} The samples remain independent."),
+        placeholders: [("i", "e"), ("b", "g")].into_iter().enumerate().map(|(i, (tag, value))| {
+            InputPlaceholder::Rich(RichInput {
+                id: i as i64, composition_index: i, left: format!("<{tag}>"), right: format!("</{tag}>"),
+                left_pattern: String::new(), right_pattern: String::new(), source_text: value.to_owned(),
+            })
+        }).collect(), original_tokens: vec![],
+    };
+    let items = plan_body_passage(&[&input], false, false, true);
+    assert_eq!(items[0].input.text, marked);
+    assert_eq!(items[0].input.placeholders, input.placeholders);
+    assert_eq!(items[1].input.text, "The samples remain independent.");
+}
+
+#[test]
+fn reading_short_conclusion_is_a_separate_request_without_detaching_caption_numbers() {
+    use babeldoc_pipeline_stages::translation::passage::plan_body_passage;
+    let input = TranslateInput {
+        text: "Fig. 2. The new method converges. It fails. We disagree.".into(),
+        placeholders: vec![], original_tokens: vec![],
+    };
+    let planned = plan_body_passage(&[&input], false, false, true);
+    assert_eq!(planned.iter().map(|item| item.input.text.as_str()).collect::<Vec<_>>(),
+        ["Fig. 2. The new method converges.", "It fails.", "We disagree."]);
+    assert_eq!(plan_body_passage(&[&input], false, false, false).len(), 1);
+}
+
+#[test]
+fn reading_complete_short_sentences_keep_caption_labels_and_abbreviations() {
+    use babeldoc_pipeline_stages::translation::passage::plan_body_passage;
+    for (source, expected) in [
+        ("Fig. 4b. It works! We agree.", vec!["Fig. 4b. It works!", "We agree."]),
+        ("Table IV. Results follow. I agree.", vec!["Table IV. Results follow.", "I agree."]),
+        ("She earned a Ph.D. degree. We agree.", vec!["She earned a Ph.D. degree.", "We agree."]),
+        ("We use i.i.d. Gaussian noise. It persists.", vec!["We use i.i.d. Gaussian noise.", "It persists."]),
+        ("The new method converges. We expect", vec!["The new method converges. We expect"]),
+        ("The new method converges. An example.", vec!["The new method converges. An example."]),
+    ] {
+        let input = TranslateInput { text: source.into(), placeholders: vec![], original_tokens: vec![] };
+        let items = plan_body_passage(&[&input], false, false, true);
+        assert_eq!(items.iter().map(|item| item.input.text.as_str()).collect::<Vec<_>>(), expected, "{source}");
+        let restored = items.iter().map(|item| &source[item.sources[0].range.clone()]).collect::<String>();
+        assert_eq!(restored, source);
+    }
+}
+
+#[test]
+fn reading_planner_keeps_page_neighbours_independent_and_references_together() {
+    use babeldoc_pipeline_stages::translation::llm_only::{plan_body_batches, plan_body_requests};
+    let fact = |source: &str, label: &str| ParagraphFacts {
+        debug_id: Some(source.into()), unicode: Some(source.into()), layout_label: Some(label.into()), ..Default::default()
+    };
+    let pages = vec![
+        vec![fact("The pressure remains stable.", "plain text"), fact("The instrument is ready.", "plain text")],
+        vec![fact("We repeat the experiment.", "plain text"), fact("First citation.", "reference_entry:3:1"),
+            fact("Second citation.", "reference_entry:3:2")],
+    ];
+    let planned = plan_body_requests(&pages, 1, None, |id| id.page == 0 || id.index == 0);
+    assert_eq!(planned.iter().map(|batch| batch.paragraphs.len()).collect::<Vec<_>>(), [1, 1, 1, 2]);
+    assert!(planned.iter().all(|batch| !batch.joined));
+    assert!(plan_body_batches(&pages, 1, None).iter().any(|batch| batch.paragraphs.len() > 1));
+    let continuation = vec![vec![fact("The result depends on", "plain text")], vec![fact("the applied pressure.", "plain text")]];
+    let joined = plan_body_requests(&continuation, 1, None, |_| true);
+    assert_eq!(joined.len(), 1);
+    assert!(joined[0].joined);
+    assert_eq!(joined[0].paragraphs.len(), 2);
+}
+
+#[test]
+fn reading_short_generated_loop_does_not_consume_a_caption() {
+    use babeldoc_pipeline_stages::translation::ordinary::generated_loop;
+    assert!(generated_loop("A comparison of the fitted curves.", &format!("曲线对比{}。", "帽子".repeat(9))));
+    assert!(!generated_loop("Go go go go go go go go go!", &"前进".repeat(9)));
+    assert!(!generated_loop("The sequence is periodic.", &"01".repeat(15)));
+    assert!(!generated_loop("Eight test points.", &"甲、".repeat(4)));
+}
+
+#[test]
+fn reading_an_isolated_reply_cannot_take_the_first_slot_of_a_foreign_batch() {
+    let swapped = r#"[{"id":0,"output":"站点记录气温。"},{"id":1,"output":"研究组重复测量。"}]"#;
+    assert_eq!(interpret_response(swapped, 1), [None]);
+    let reversed = r#"[{"id":1,"output":"站点记录气温。"},{"id":0,"output":"研究组重复测量。"}]"#;
+    assert_eq!(interpret_response(reversed, 2), [Some("研究组重复测量。".into()), Some("站点记录气温。".into())]);
+    assert_eq!(interpret_response(r#"{"id":0,"output":"研究组重复测量。"}"#, 1), [Some("研究组重复测量。".into())]);
+}
+
+#[test]
 fn display_equations_stay_out_of_requests_and_the_batch_budget() {
     use babeldoc_pipeline_stages::translation::{math_request::context_tokens, token_count::count_tokens};
 

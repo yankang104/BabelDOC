@@ -3,7 +3,7 @@ use babeldoc_pipeline_stages::translation::{
     paragraph_helpers as legacy,
     reference::{
         join_spaced_reference_links_owned, reference_metadata_ranges, reference_parts,
-        reference_title_range,
+        reference_title_range, unresolved_reference_title,
     },
 };
 
@@ -40,6 +40,102 @@ fn unquoted_titles_need_an_author_boundary_and_a_publication_field() {
         ("[42] Yaqing Wang, Quanming Yao, James T. Kwok, Lionel M. Ni, Generalizing from a few examples: A survey on few-shot learning, ACM Comput. Surv. 53 (3) (2020) 1–34.", "Generalizing from a few examples: A survey on few-shot learning"),
     ] {
         assert_eq!(reference_title_range(entry).map(|range| &entry[range]), Some(title), "{entry}");
+    }
+}
+
+#[test]
+fn multi_sentence_titles_stop_at_the_explicit_in_field_without_crossing_journals() {
+    for (authors, title, publication) in [
+        ("[34] Shapiro, H.S.: ", "Stefan Bergman’s theory of doubly-orthogonal functions. An operator-theoretic approach", ". In: Proceedings of the Royal Irish Academy. Section A: Mathematical and Physical Sciences, pp. 49–58 (1979). JSTOR"),
+        ("[2] A. Chen. ", "How do waves travel? A numerical study. What changes in shallow water?", " In: Coastal Engineering, pp. 20–35 (2024). https://doi.org/10.1234/example"),
+        ("[3] Chen, A.: ", "Measuring optical power", ". Optics Letters 45(2), 11–14 (2020). In: Collected Papers (2024)"),
+        ("[4] Chen, A.: ", "Measuring optical power", ". Journal of applied optics. In: Collected Papers (2024)"),
+        ("[5] Chen, A.: ", "Measuring optical power", ". Applied Optics. In: Collected Papers (2024)"),
+        ("[6] Chen, A.: ", "Measuring optical power", ". Opt. Lett. 45, 11–14 (2020). In: Collected Papers (2024)"),
+        ("[7] Chen, A.: ", "Measuring optical power", ". A numerical study. In Proceedings of Optics (2024)"),
+    ] {
+        let entry = format!("{authors}{title}{publication}");
+        assert_eq!(reference_title_range(&entry), Some(authors.len()..authors.len() + title.len()), "{entry}");
+    }
+    assert_eq!(reference_title_range("[8] Chen, A.: Measuring optical power. A numerical study. In: Proceedings."), None);
+}
+
+#[test]
+fn reference_titles_preserve_author_suffixes_and_compound_names() {
+    for (authors, title, publication) in [
+        ("37. Zhuang, Y.; Gerald, R.E., II; Huang, J. ", "Fiber optic sensor embedded smart helmet", ". J. Neurosci. Methods 2021, 351, 109073."),
+        ("13. Goad, J.H., Jr. ", "Construction and Performance of a Wavemeter", "; SPIE: Bellingham, WA, USA, 1990; p. 360."),
+        ("26. Mazilu, M.; Di Falco, A.; de Barros Cordeiro, C.M. ", "Random super-prism wavelength meter", ". Opt. Lett. 2014, 39, 96."),
+        ("[8] Cand`es, E.J., Sch ̈afer, A.M., Isgro`, F., R ́ıo, J.F.: ", "Towards a mathematical theory of super-resolution", ". Communications 67(6), 906–956 (2014)"),
+        ("[16] Kirchg¨assner, G., Wolters, J., Hassler, U.: ", "Introduction to Modern Time Series Analysis", ", (2012)"),
+        ("[27] Sch¨afer, A.M., Zimmermann, H.G.: ", "Recurrent neural networks are universal approximators", ". In: Artificial Neural Networks–ICANN 2006: 16th International Conference, Athens, Greece, September 10-14, 2006. Proceedings, Part I 16, pp. 632–640 (2006). Springer"),
+        ("[37] Scho¨nefeld, V.: ", "Spherical harmonics", ". Computer Graphics and Multimedia Group, Technical Note. RWTH Aachen University, Germany, 18 (2005)"),
+        ("[4] Chen, A., M¨uller, P.: ", "Measuring optical power", ". Optics 12 (2024). https://doi.org/10.1234/example"),
+        ("[70] Maarten V de Hoop, Andrew M Stuart, ", "Convergence rates for learning linear operators", ", 2021, arXiv preprint arXiv:2108.12515."),
+        ("[49] Matthias Gelbrich, ", "On a formula for the L2 Wasserstein metric", ", Math. Nachr. 147 (1) (1990) 185–203."),
+        ("[42] Kenneth O. Stanley. ", "Compositional pattern producing networks", ". Genetic Programming and Evolvable Machines, 2007."),
+        ("[23] Sook-Lei Liew, Kaori L. Ito, Kim, et al. ", "A large, open source dataset", ". Scientific Data, 2018."),
+        ("[38] Shunsuke Saito, , Zeng Huang, and Hao Li. ", "PIFu: Pixel-aligned implicit function", ". ICCV, 2019."),
+        ("1. Yan S, Yayak A bora, Xu D-X, Andres V M, et al. ", "Deep learning based phase retrieval", ". Optics Express 2025;33:10806–34."),
+        ("7. Schroder SE, Yin W, Kristiansen M. ", "Beam Shaping to Control Weld Pool Oscillations", ". In: Laser Symposium, 2024."),
+        ("10. Moon JB, Kim N, Han GW, Kim JW. ", "Generation of a quasi-Bessel beam", ". Applied Optics 2024;22:901–10."),
+        ("23. Galka L. ", "Optimized deep isolation forest", ". Pattern Recognition Letters 2025;197:88–94."),
+    ] {
+        let entry = format!("{authors}{title}{publication}");
+        assert_eq!(reference_title_range(&entry), Some(authors.len()..authors.len() + title.len()), "{entry}");
+    }
+}
+
+#[test]
+fn reference_titles_end_before_preprints_books_and_online_publications() {
+    for (authors, title, publication) in [
+        ("[6] Chenxi Wu, Min Zhu, Lu Lu, ", "A comprehensive study of adaptive sampling", ", 2022, arXiv preprint arXiv:2207.10289."),
+        ("[26] Xuhui Meng, Ling Guo, ", "Uncertainty quantification: Methods, metrics, and comparisons", ", 2022, arXiv preprint arXiv:2201.07766."),
+        ("[32] Xin-Yang Liu, Hao Sun, ", "Predicting parametric spatiotemporal dynamics", ", 2022, http://dx.doi.org/10.48550/ARXIV.2205.03990, arXiv preprint arXiv:2205.03990."),
+        ("[53] Trevor Hastie, Robert Tibshirani, ", "The Elements of Statistical Learning: Data Mining, Inference, and Prediction", ", vol. 2, Springer, 2009."),
+        ("[36] B ́erard, P.H.: ", "Spectral Geometry: Direct and Inverse Problems", " vol. 1207. Springer, Berlin, Germany (2006)"),
+        ("[16] Kirchg ̈assner, G., Wolters, J.: ", "Introduction to Modern Time Series Analysis", ", (2012)"),
+        ("[39] MASON, J., HANDSCOMB, D.: ", "Chebyshev Polynomials", " (2003)"),
+        ("[44] Martin J. Wainwright. ", "Reproducing Kernel Hilbert Spaces", ", page 383–415. Cambridge University Press, 2019."),
+        ("[17] LeCun, Y., Bengio, Y.: ", "Deep learning", ". nature 521(7553), 436–444 (2015)"),
+        ("[44] Weisstein, E.W.: ", "Associated Legendre polynomial", ". https://mathworld. wolfram. com/ (2011)"),
+        ("[8] James Bradbury, and Skye Wanderman-Milne. ", "JAX: composable transformations of Python+NumPy programs", ", 2018. http://github.com/google/jax."),
+        ("[15] David Ha. ", "Generating abstract patterns with tensorflow", ". blog.otoro.net, 2016. https://blog.otoro.net/"),
+    ] {
+        let entry = format!("{authors}{title}{publication}");
+        assert_eq!(reference_title_range(&entry), Some(authors.len()..authors.len() + title.len()), "{entry}");
+    }
+}
+
+#[test]
+fn reference_review_distinguishes_uncertain_titles_from_standalone_metadata() {
+    for entry in [
+        "[12] A. Chen, Optical methods, Part II, Journal 9 (2024).",
+        "[2] A. Brown. Paper title. 2024 12:50–80.",
+        "[4] A. Chen, “Unfinished title, Journal, 2020.",
+    ] {
+        assert!(reference_title_range(entry).is_none(), "{entry}");
+        assert!(unresolved_reference_title(entry), "{entry}");
+    }
+    for entry in [
+        "", "[4]", "2024", "https://doi.org/10.1063/5.0283179", "[1] Smith, A.",
+        "[2] A. Chen, Optics 12 (2022).", "[3] A. Chen, Optics Letters, vol. 4, pp. 1–2, 2021.",
+        "[14] A. Chen. Journal of Optical Science, vol. 2, 2024.",
+        "[15] M¨uller, P.: Journal of Optical Science (2024)",
+        "[16] Sch¨afer, A.M.: Recurrent neural networks. doi: 10.1234/example.",
+        "[17] Scho¨ nefeld, V.: Spherical harmonics. Technical Note 18 (2005)",
+        "[28] Michael Dawson-Haggerty et al. trimesh, 2019. https://trimsh.org/.",
+        "[6] A. Chen, “https://doi.org/10.1234/example,” Optics 12 (2022).",
+        "[8] A. Chen, A. Jones, B. White, et al.", "Optical Engineering 24 (2022) 3–9.",
+        "[3] Chin, A.; Gerald, R.E., II; Huang, J. Opt. Lett. 2014, 39, 96.",
+        "[5] Chen, A.: Optical Engineering 24(3) (2021)",
+        "[6] A. Chen, Optical Engineering 24 (2021), 22–38.",
+        "[7] A. Chen. Journal of Optical Science, 2021. https://example.org/.",
+        "[9] Chen, A.: Transactions on Image Processing (2019)",
+        "[10] Brown, B., IV; Garcia, P. Optical Engineering 24, 12–18 (2022).",
+    ] {
+        assert!(reference_title_range(entry).is_none(), "{entry}");
+        assert!(!unresolved_reference_title(entry), "{entry}");
     }
 }
 

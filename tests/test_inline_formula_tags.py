@@ -43,12 +43,12 @@ def write_source(path):
 
 
 class FormulaTranslator(layout.LocalTranslator):
-    def __init__(self, damage=None, repair=False):
+    def __init__(self, damage=None, repair=False, table_tag=None):
         self.damage = damage
         self.repair = repair
         self.batches = []
         self.singles = []
-        self.table_tag = None
+        self.table_tag = table_tag
 
     def llm_translate(self, prompt, rate_limit_params=None, **kwargs):
         if "## Here is the input:" in prompt:
@@ -90,12 +90,12 @@ class InlineFormulaTagsTest(IsolatedFormulaCacheTest):
         self.source = self.root / "figures.pdf"
         write_source(self.source)
 
-    def run_translation(self, translator, *, batch=True):
+    def run_translation(self, translator, *, batch=True, lang_in="en"):
         cache = layout.BodyCache()
         config = layout.TranslationConfig(
             translator,
             self.source,
-            "en",
+            lang_in,
             "zh-CN",
             layout.FixedLayout(),
             body_cache=cache,
@@ -112,7 +112,14 @@ class InlineFormulaTagsTest(IsolatedFormulaCacheTest):
             "babeldoc.format.pdf.high_level.translator_supports_llm", return_value=batch
         ):
             result = layout.translate(config)
-        inputs = translator.batches[0] if batch else translator.singles
+        if batch:
+            sizes = [1, 1] if lang_in == "en" else [2]
+            self.assertEqual([len(rows) for rows in translator.batches], sizes)
+            inputs = [text for rows in translator.batches for text in rows]
+        else:
+            self.assertEqual(translator.batches, [])
+            inputs = translator.singles
+        self.assertEqual(len(inputs), 2)
         figures = next(text for text in inputs if "See Figure" in text)
         table = next(text for text in inputs if "Consult Table" in text)
         self.assertEqual(ONE.sub("1", figures), SOURCE)
@@ -120,7 +127,6 @@ class InlineFormulaTagsTest(IsolatedFormulaCacheTest):
         self.assertEqual(len(ONE.findall(figures)), 3, figures)
         self.assertEqual(len(ONE.findall(table)), 1, table)
         self.assertEqual(len(set(ONE.findall(figures + table))), 4)
-        self.assertEqual(len(translator.batches), int(batch))
         return result, cache, figures
 
     def assert_pdf(self, result, *, fallback=False):
@@ -156,24 +162,29 @@ class InlineFormulaTagsTest(IsolatedFormulaCacheTest):
 
     def test_three_identical_figure_mentions_keep_their_original_glyphs(self):
         requests = []
-        for batch in (True, False):
-            with self.subTest(batch=batch):
+        for batch, lang_in in ((True, "en"), (True, "auto"), (False, "en")):
+            with self.subTest(batch=batch, lang_in=lang_in):
                 translator = FormulaTranslator()
-                result, _, figures = self.run_translation(translator, batch=batch)
+                result, _, figures = self.run_translation(translator, batch=batch, lang_in=lang_in)
                 requests.append(figures)
                 self.assertEqual(len(translator.singles), 0 if batch else 2)
                 self.assert_pdf(result)
-        self.assertEqual(requests[:1], requests[1:])
+        self.assertEqual(requests, [requests[0]] * 3)
 
     def test_only_bad_row_retries_with_the_same_ids_and_can_recover(self):
-        translator = FormulaTranslator(
-            lambda _first, second, _other: second, repair=True
-        )
-        result, _, figures = self.run_translation(translator)
-        self.assertEqual(translator.singles, [figures])
-        self.assert_pdf(result)
+        for lang_in in ("en", "auto"):
+            with self.subTest(lang_in=lang_in):
+                translator = FormulaTranslator(
+                    lambda _first, second, _other: second, repair=True
+                )
+                result, _, figures = self.run_translation(translator, lang_in=lang_in)
+                self.assertEqual(translator.singles, [figures])
+                self.assert_pdf(result)
 
     def test_bad_reply_twice_replays_only_the_source_row_with_its_links(self):
+        baseline = FormulaTranslator()
+        self.run_translation(baseline)
+        self.assertRegex(baseline.table_tag, ONE)
         for name, damage in {
             "missing": lambda _first, _second, _other: "",
             "bare_value": lambda _first, _second, _other: "1",
@@ -189,12 +200,14 @@ class InlineFormulaTagsTest(IsolatedFormulaCacheTest):
             ),
             "unclosed": lambda first, _second, _other: first.removesuffix("</f>"),
         }.items():
-            with self.subTest(name=name):
-                translator = FormulaTranslator(damage)
-                result, cache, figures = self.run_translation(translator)
-                self.assertEqual(translator.singles, [figures])
-                self.assert_pdf(result, fallback=True)
-                self.assertNotIn("复核图", str(list(cache.values.values())))
+            for lang_in in ("en", "auto"):
+                with self.subTest(name=name, lang_in=lang_in):
+                    translator = FormulaTranslator(damage, table_tag=baseline.table_tag)
+                    result, cache, figures = self.run_translation(translator, lang_in=lang_in)
+                    self.assertEqual(translator.table_tag, baseline.table_tag)
+                    self.assertEqual(translator.singles, [figures])
+                    self.assert_pdf(result, fallback=True)
+                    self.assertNotIn("复核图", str(list(cache.values.values())))
 
 
 class FormulaComparisonTest(IsolatedFormulaCacheTest):

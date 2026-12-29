@@ -1242,6 +1242,12 @@ def _do_translate_single(
                     }
             else:
                 rust_document = indexed_part.document
+            if "paragraph" in stage_config:
+                outline_titles = {}
+                for _, title, page in doc_pdf2zh.get_toc():
+                    if page > 0:
+                        outline_titles.setdefault(page - 1, []).append("".join(title.split()))
+                stage_config["paragraph"]["outline_titles"] = outline_titles
             if crops:
                 stage_config["paragraph"]["original_crops"] = crops
                 stage_config["typesetting"]["original_crops"] = crops

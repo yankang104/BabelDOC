@@ -180,7 +180,8 @@ impl PipelineSession {
                     },
                     Translation::Passthrough { reason, .. } => match reason {
                         Reason::ReturnedUnchanged | Reason::NoTranslatedText | Reason::Failed { .. }
-                        | Reason::AmbiguousInlineArtwork
+                        | Reason::AmbiguousInlineArtwork | Reason::UnreadableInlineFormula
+                        | Reason::UnresolvedReferenceTitle
                         | Reason::Skipped { reason: SkipTranslationReason::MissingFontStyle { .. } } => unresolved += 1,
                         Reason::InvisibleMetadata | Reason::AuthorLine | Reason::ProtectedSource
                         | Reason::Skipped { .. } => {}
@@ -1893,7 +1894,7 @@ mod coverage_tests {
     use super::*;
     use babeldoc_ir::{
         FormulaReport, PageOcrSignals, ParagraphOcrState, ParagraphTranslationOutcome,
-        ParagraphTypesettingOutcome as Layout, TranslationPath, WriterParagraph,
+        ParagraphTypesettingOutcome as Layout, PassthroughReason, TranslationPath, WriterParagraph,
     };
 
     #[test]
@@ -1930,8 +1931,45 @@ mod coverage_tests {
         assert_eq!(summary([(TranslationPath::PartialPassage, failed)]), (0, 1, vec![5], false));
     }
 
+    #[test]
+    fn unreadable_inline_formulas_require_review_but_protected_source_does_not() {
+        let passthrough = |reason| (
+            ParagraphTranslationOutcome::Passthrough { reason, formulas: FormulaReport::empty() },
+            Layout::PassthroughPreserved,
+        );
+        let translated = ParagraphTranslationOutcome::Translated {
+            path: TranslationPath::Ordinary, formulas: FormulaReport::empty(),
+        };
+        let cases = [
+            (translated, Layout::Fitted { scale: 1.0, expanded_box: false }),
+            passthrough(PassthroughReason::ProtectedSource),
+            passthrough(PassthroughReason::UnreadableInlineFormula),
+            passthrough(PassthroughReason::UnreadableInlineFormula),
+        ];
+        assert_eq!(summarize_outcomes(cases), (1, 2, vec![5], false));
+    }
+
+    #[test]
+    fn only_unresolved_titles_require_review_among_preserved_reference_fields() {
+        let cases = [PassthroughReason::ProtectedSource, PassthroughReason::AuthorLine,
+            PassthroughReason::UnresolvedReferenceTitle].map(|reason| (
+                ParagraphTranslationOutcome::Passthrough { reason, formulas: FormulaReport::empty() },
+                Layout::PassthroughPreserved,
+            ));
+        assert_eq!(summarize_outcomes(cases), (0, 1, vec![5], false));
+    }
+
     fn summary(cases: impl IntoIterator<Item = (TranslationPath, Layout)>) -> (usize, usize, Vec<u32>, bool) {
-        let paragraphs = cases.into_iter().enumerate().map(|(index, (path, layout))| {
+        summarize_outcomes(cases.into_iter().map(|(path, layout)| (
+            ParagraphTranslationOutcome::Translated { path, formulas: FormulaReport::empty() },
+            layout,
+        )))
+    }
+
+    fn summarize_outcomes(
+        cases: impl IntoIterator<Item = (ParagraphTranslationOutcome, Layout)>,
+    ) -> (usize, usize, Vec<u32>, bool) {
+        let paragraphs = cases.into_iter().enumerate().map(|(index, (outcome, layout))| {
             WriterParagraph::new(
                 vec![], ParagraphId(index as u32),
                 ParagraphOrigin::DocumentText {
@@ -1940,9 +1978,7 @@ mod coverage_tests {
                 },
                 None, None, None, vec![], RenderScope::PageMainStream, None, None,
                 ParagraphOcrState::VisibleVector, None,
-                ParagraphTranslationOutcome::Translated {
-                    path, formulas: FormulaReport::empty(),
-                },
+                outcome,
                 layout,
             )
         }).collect();

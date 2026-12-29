@@ -674,6 +674,9 @@ impl TypesettingUnit {
     }
 
     fn layout_width(&mut self) -> Result<f64, StageError> {
+        if let Some(formula) = &self.formula && formula.x_advance > 0. {
+            return Ok(formula.x_advance);
+        }
         let gap = self.formula.as_ref().map_or(0., |formula| formula.x_offset.max(0.));
         Ok(self.width()? + gap)
     }
@@ -1448,6 +1451,7 @@ impl Typesetting {
         styles: &StylePool,
         fonts: &FontTable,
         plan: ParagraphPlan,
+        reference: bool,
     ) -> Result<(Vec<TypesettingUnit>, Option<SourceFallback>), StageError> {
         let is_debug_overlay = matches!(p.origin(), ParagraphOrigin::ContentFilterHint { .. });
         let mut out = Vec::new();
@@ -1473,11 +1477,22 @@ impl Typesetting {
                 }
             }
         }
+        let mut consumed_prefix = 0;
         for (index, comp) in content.iter().enumerate() {
             match comp {
                 AddDebugInformationParagraphContent::StyledSourceText { value } => {
-                    for ch in value.characters() {
+                    let chars = value.characters();
+                    let mut skip_base = false;
+                    for (i, ch) in chars.iter().enumerate() {
+                        if std::mem::take(&mut skip_base) { continue; }
                         let sf_ch = to_sf_from_add_debug_char(ch);
+                        if reference && let Some((base, base_first)) =
+                            Self::reference_accent_base(&sf_ch, &chars[..i], &chars[i + 1..])
+                        {
+                            if base_first { out.pop(); } else { skip_base = true; }
+                            out.push(Self::reference_accent_unit(&sf_ch, &base, base_first, styles, p.scope())?);
+                            continue;
+                        }
                         let mut unit = TypesettingUnit::from_character(
                             read_sf_character(&sf_ch, styles, is_debug_overlay),
                             p.scope().clone(),
@@ -1498,29 +1513,45 @@ impl Typesetting {
                     let Some(style_id) = value.style().filter(|id| styles.get(*id).font_key.is_some()) else {
                         return Ok((Vec::new(), Some(SourceFallback::MissingStyle)));
                     };
-                    let (units, missing) = self.map_unicode_units(
-                        value.unicode(),
-                        style_id,
-                        p.scope(),
-                        styles,
-                        fonts,
-                        is_debug_overlay,
-                        plan.role,
-                        *value.link_anchor_id(),
-                    )?;
-                    if missing {
+                    let text = &value.unicode()[std::mem::take(&mut consumed_prefix)..];
+                    let append = |s: &str, out: &mut Vec<TypesettingUnit>| -> Result<bool, StageError> {
+                        let (units, missing) = self.map_unicode_units(
+                            s, style_id, p.scope(), styles, fonts, is_debug_overlay, plan.role, *value.link_anchor_id(),
+                        )?;
+                        out.extend(units);
+                        Ok(missing)
+                    };
+                    let mut start = 0;
+                    if reference {
+                        for (range, unit) in Self::reference_inline_accents(p, text, *value.link_anchor_id(), styles)? {
+                            if append(&text[start..range.start], &mut out)? {
+                                return Ok((Vec::new(), Some(SourceFallback::MissingGlyph)));
+                            }
+                            out.push(unit);
+                            start = range.end;
+                        }
+                    }
+                    if append(&text[start..], &mut out)? {
                         return Ok((Vec::new(), Some(SourceFallback::MissingGlyph)));
                     }
-                    out.extend(units);
                 }
                 AddDebugInformationParagraphContent::Formula { id } => {
                     let f = formulas
                         .try_get(*id)
                         .ok_or_else(|| StageError::failed("formula missing in FormulaPool"))?;
+                    if reference && let Some((mark, base, base_first, remove, skip)) =
+                        Self::reference_formula_accent(p, *id, f, &out, content.get(index + 1))
+                    {
+                        out.truncate(out.len() - remove);
+                        consumed_prefix = skip;
+                        out.push(Self::reference_accent_unit(mark, &base, base_first, styles, p.scope())?);
+                        continue;
+                    }
                     let mut formula = read_formula(f, styles);
                     if let Some(previous) = out.last() {
                         formula.avoid_translated_glyph(previous)?;
                     }
+                    formula.x_advance = 0.;
                     let mut unit = TypesettingUnit::from_formula(formula, p.scope().clone());
                     // StylesAndFormulas appends adjacent fragments consecutively to the page pool.
                     // Drafts omit source_content, but reordering preserves these source IDs.
@@ -1533,6 +1564,216 @@ impl Typesetting {
             }
         }
         Ok((out, None))
+    }
+
+    fn reference_diacritics() -> &'static Regex {
+        static DIACRITICS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"[\p{Diacritic}\p{M}]").unwrap()
+        });
+        &DIACRITICS
+    }
+
+    fn reference_accent_base(
+        mark: &StylesAndFormulasCharacter,
+        left: &[babeldoc_ir::AddDebugInformationCharacter],
+        right: &[babeldoc_ir::AddDebugInformationCharacter],
+    ) -> Option<(StylesAndFormulasCharacter, bool)> {
+        use std::sync::LazyLock;
+        static SPACING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[\p{Diacritic}&&[\p{Sk}\p{Lm}]--[\p{Math}\p{Cased}]]$").unwrap()
+        });
+        let text = mark.char_unicode_cow()?;
+        if !SPACING.is_match(&text) || *mark.vertical() {
+            return None;
+        }
+        let StylesAndFormulasCharacterPayload::SourceGlyph { scope, .. } = mark.payload() else { return None };
+        let candidate = |ch: &babeldoc_ir::AddDebugInformationCharacter| {
+            let base = to_sf_from_add_debug_char(ch);
+            let StylesAndFormulasCharacterPayload::SourceGlyph { scope: base_scope, .. } = base.payload() else { return None };
+            (base_scope == scope && !*base.vertical() && !Self::reference_diacritics().is_match(&base.char_unicode_cow()?)
+                && super::styles_and_formulas::accent_above_letter(mark, &base)).then_some(base)
+        };
+        let (base, base_first) = match (left.last().and_then(candidate), right.first().and_then(candidate)) {
+            (Some(base), None) => (base, true),
+            (None, Some(base)) => (base, false),
+            _ => return None,
+        };
+        let (RenderOrder::Original { order: a, .. }, RenderOrder::Original { order: b, .. }) =
+            (mark.render_order(), base.render_order()) else { return None };
+        if a.abs_diff(*b) != 1 {
+            return None;
+        }
+        let neighbors = left.iter().rev().skip(usize::from(base_first)).take(1)
+            .chain(right.iter().skip(usize::from(!base_first)).take(1));
+        let mut in_word = false;
+        for ch in neighbors {
+            let glyph = to_sf_from_add_debug_char(ch);
+            let text = glyph.char_unicode_cow()?;
+            if Self::reference_diacritics().is_match(&text) { return None; }
+            in_word |= text.starts_with(char::is_alphabetic);
+        }
+        in_word.then_some((base, base_first))
+    }
+
+    fn reference_word(
+        left: &[babeldoc_ir::AddDebugInformationCharacter],
+        right: &[babeldoc_ir::AddDebugInformationCharacter],
+    ) -> (String, String) {
+        let letter = |ch: &babeldoc_ir::AddDebugInformationCharacter| {
+            let babeldoc_ir::AddDebugInformationCharacterPayload::SourceGlyph { decode, .. } = ch.payload() else {
+                return None;
+            };
+            let text = decode_status_text(decode);
+            text.chars().next().filter(|c| c.is_alphabetic() && c.len_utf8() == text.len())
+        };
+        let prefix = left.iter().rev().map_while(letter).collect::<Vec<_>>();
+        (prefix.into_iter().rev().collect(), right.iter().map_while(letter).collect())
+    }
+
+    fn reference_accent_unit(
+        mark: &StylesAndFormulasCharacter,
+        base: &StylesAndFormulasCharacter,
+        base_first: bool,
+        styles: &StylePool,
+        scope: &RenderScope,
+    ) -> Result<TypesettingUnit, StageError> {
+        let bounds = *base.bounding_box();
+        let pair = if base_first { [base, mark] } else { [mark, base] };
+        let mut formula = LocalFormula {
+            r#box: bounds, pdf_character: pair.map(|ch| read_sf_character(ch, styles, false)).into(),
+            pdf_curve: Vec::new(), pdf_form: Vec::new(), x_offset: 0., y_offset: 0.,
+            x_advance: bounds.x2 - bounds.x,
+        };
+        update_formula_data(&mut formula)?;
+        formula.x_offset = formula.r#box.x - bounds.x;
+        formula.y_offset = formula.r#box.y - bounds.y;
+        Ok(TypesettingUnit::from_formula(formula, scope.clone()))
+    }
+
+    fn reference_formula_accent<'a>(
+        p: &AddDebugInformationParagraph,
+        id: babeldoc_ir::FormulaId,
+        formula: &'a babeldoc_ir::Formula,
+        previous: &[TypesettingUnit],
+        following: Option<&AddDebugInformationParagraphContent>,
+    ) -> Option<(&'a StylesAndFormulasCharacter, StylesAndFormulasCharacter, bool, usize, usize)> {
+        use AddDebugInformationParagraphContent as Part;
+        let (mark, gap) = match formula.characters.as_slice() {
+            [mark] => (mark, None),
+            [mark, gap] if gap.is_synthetic_space() => (mark, Some((gap, false))),
+            [gap, mark] if gap.is_synthetic_space() => (mark, Some((gap, true))),
+            _ => return None,
+        };
+        if formula.continues_previous || !formula.curves.is_empty() || !formula.forms.is_empty()
+            || !formula.protection_reasons.is_empty()
+        {
+            return None;
+        }
+        let source = p.source_content();
+        let position = source.iter().position(|part| matches!(part, Part::Formula { id: source_id } if *source_id == id))?;
+        fn adjacent(part: Option<&Part>) -> &[babeldoc_ir::AddDebugInformationCharacter] {
+            match part {
+                Some(Part::StyledSourceText { value }) => value.characters(),
+                _ => &[],
+            }
+        }
+        let left = adjacent(source[..position].last());
+        let right = adjacent(source.get(position + 1));
+        let (base, base_first) = Self::reference_accent_base(mark, left, right)?;
+        let (next, next_link) = match following {
+            Some(Part::TranslatedText { value }) => (value.unicode().as_str(), *value.link_anchor_id()),
+            _ => ("", None),
+        };
+        let (prefix, suffix) = Self::reference_word(left, right);
+        let mut head = previous;
+        let mut tail = next;
+        if let Some((gap, leading)) = gap {
+            let space = gap.bounding_box();
+            let bounds = base.bounding_box();
+            if space.x < bounds.x || space.x2 > bounds.x2 || space.y >= bounds.y2 || space.y2 <= bounds.y {
+                return None;
+            }
+            if leading {
+                if let Some((unit, rest)) = previous.split_last() && unit.unicode.as_deref() == Some(" ") {
+                    head = rest;
+                }
+            } else if let Some(rest) = next.strip_prefix(' ') {
+                tail = rest;
+            }
+            if prefix.is_empty() || suffix.is_empty() {
+                return None;
+            }
+        }
+        let mut units = head.iter().rev();
+        for letter in prefix.chars().rev() {
+            if units.next()?.unicode.as_deref()?.chars().next()? != letter { return None; }
+        }
+        let after = tail.strip_prefix(&suffix)?;
+        let extended_left = left.len() > prefix.chars().count()
+            && units.next().and_then(|unit| unit.unicode.as_deref()).is_some_and(|s| s.ends_with(char::is_alphabetic));
+        let extended_right = right.len() > suffix.chars().count() && after.starts_with(char::is_alphabetic);
+        let link = if base_first { head.last()?.link_anchor_id } else { next_link };
+        if extended_left || extended_right || link != *base.link_anchor_id() {
+            return None;
+        }
+        let letter = base.char_unicode_cow()?;
+        let remove = previous.len() - head.len() + usize::from(base_first);
+        let skip = next.len() - tail.len() + if base_first { 0 } else { letter.len() };
+        Some((mark, base, base_first, remove, skip))
+    }
+
+    fn reference_inline_accents(
+        p: &AddDebugInformationParagraph,
+        text: &str,
+        link: Option<i64>,
+        styles: &StylePool,
+    ) -> Result<Vec<(std::ops::Range<usize>, TypesettingUnit)>, StageError> {
+        use AddDebugInformationParagraphContent as Part;
+        static WORD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"[\p{L}\p{M}\p{Diacritic}]+").unwrap()
+        });
+        let mut pairs = Vec::new();
+        if !Self::reference_diacritics().is_match(text) { return Ok(pairs); }
+        let mut runs = Vec::new();
+        let mut run = Vec::new();
+        for part in p.source_content() {
+            match part {
+                Part::StyledSourceText { value } => run.extend_from_slice(value.characters()),
+                _ => runs.push(std::mem::take(&mut run)),
+            }
+        }
+        runs.push(run);
+        for word in WORD.find_iter(text) {
+            let token = word.as_str();
+            let Some(hit) = Self::reference_diacritics().find(token) else { continue };
+            let mut matches = p.content().iter().filter_map(|part| match part {
+                Part::TranslatedText { value } => Some(value.unicode()),
+                _ => None,
+            }).flat_map(|s| WORD.find_iter(s)).filter(|m| m.as_str() == token);
+            if matches.nth(1).is_some() { continue; }
+            let mut candidates = runs.iter().flat_map(|chars| chars.iter().enumerate().filter_map(move |(i, ch)| {
+                let mark = to_sf_from_add_debug_char(ch);
+                if mark.char_unicode_cow()?.as_ref() != hit.as_str() { return None; }
+                let (base, base_first) = Self::reference_accent_base(&mark, &chars[..i], &chars[i + 1..])?;
+                let (prefix, suffix) = Self::reference_word(&chars[..i], &chars[i + 1..]);
+                if *base.link_anchor_id() != link || *mark.link_anchor_id() != link
+                    || token[..hit.start()] != prefix || token[hit.end()..] != suffix
+                {
+                    return None;
+                }
+                let width = base.char_unicode_cow()?.len();
+                let start = word.start() + hit.start();
+                let end = word.start() + hit.end();
+                let range = if base_first { start - width..end } else { start..end + width };
+                Some((range, mark, base, base_first))
+            }));
+            if let Some((range, mark, base, base_first)) = candidates.next()
+                && candidates.next().is_none()
+            {
+                pairs.push((range, Self::reference_accent_unit(&mark, &base, base_first, styles, p.scope())?));
+            }
+        }
+        Ok(pairs)
     }
 
     // Original line breaks are geometry, not glyphs. When the bibliography
@@ -1571,17 +1812,17 @@ impl Typesetting {
             ParagraphOrigin::DocumentText { debug_id, .. } => debug_id.0.is_empty(),
             ParagraphOrigin::ContentFilterHint { .. } => true,
         };
-        let map = |content| self.map_paragraph_content(p, content, formulas, styles, fonts, plan);
-        let (mut units, fallback) = map(p.content())?;
+        let bibliography = reference_entry(p.origin(), p.translation_outcome()).is_some();
+        let map = |content, reference| self.map_paragraph_content(p, content, formulas, styles, fonts, plan, reference);
+        let (mut units, fallback) = map(p.content(), bibliography)?;
         // References flow together across columns. Measure and place the complete
         // source entry in that flow when its translation cannot be rendered.
-        let bibliography = reference_entry(p.origin(), p.translation_outcome()).is_some();
         if self.needs_abbreviation_fonts(plan, *p.ocr_state(), p.unicode().as_deref()) {
-            let (source, _) = map(p.source_content())?;
+            let (source, _) = map(p.source_content(), false)?;
             preserve_abbreviation_fonts(&source, &mut units);
         }
         if fallback.is_some() && bibliography {
-            for unit in map(p.source_content())?.0 {
+            for unit in map(p.source_content(), false)?.0 {
                 if !unit.continues_formula
                     && let Some(space) = units.last().and_then(|last| self.reference_line_space(last, &unit))
                 {
@@ -1766,9 +2007,11 @@ impl Typesetting {
             }
             let debug_info = units[i].debug_info;
             let mut relocated = units[i].relocate(x, y, scale, debug_info)?;
-            let rb = relocated.box_value()?;
             let previous_x = x;
-            x = rb.x2;
+            x = match &relocated.formula {
+                Some(f) if f.x_advance > 0. => x + f.x_advance,
+                _ => relocated.box_value()?.x2,
+            };
             if previous_x > x {
                 warn!(target: LOG_TARGET, "坐标回绕！！！TypesettingUnit: {}，", units[i]);
             }
@@ -1958,7 +2201,8 @@ impl Typesetting {
                       plan: ParagraphPlan, units: &[TypesettingUnit]) -> Option<(f64, f64, bool)> {
         if !self.is_cjk { return None; }
         let size = units.iter().filter_map(|u| u.font_size).max_by(f64::total_cmp)?;
-        let list = page.paragraphs().get(index).and_then(list_group);
+        let paragraph = page.paragraphs().get(index);
+        let list = paragraph.and_then(list_group);
         let required_height = match plan.role {
             Some(Role::Heading | Role::Title) => 1.6 * size,
             Some(Role::Body) if list.is_some() => 1.4 * size,
@@ -1970,6 +2214,7 @@ impl Typesetting {
         let mut ceiling = crop.y2.min(b.y2 + size);
         let mut floor = crop.y;
         let mut shared_gap = false;
+        let clearance = (0.25 * size).clamp(1.5, 3.);
         for (r, neighbor) in Self::obstacles(b, page, index) {
             if r.x >= b.x2 || r.x2 <= b.x { continue; }
             if let (Some(group), Some(row)) = (list, neighbor)
@@ -1991,7 +2236,7 @@ impl Typesetting {
                 continue;
             }
             if r.y2 <= b.y + 0.1 {
-                floor = floor.max(r.y2 + (0.25 * size).clamp(1.5, 3.));
+                floor = floor.max(r.y2 + clearance);
             } else if r.y >= b.y2 - 0.1 {
                 let ink_bottom = neighbor.filter(|_| list.is_some()).and_then(|row| {
                     let paragraph = &page.paragraphs()[row];
@@ -2006,6 +2251,21 @@ impl Typesetting {
                 });
                 let limit = ink_bottom.map_or(r.y - 2., |bottom| bottom - (0.05 * size).max(0.5));
                 ceiling = ceiling.min(limit);
+            }
+        }
+        if plan.role == Some(Role::Heading) && let Some(heading) = paragraph
+            && let Some(source) = heading.source_bounding_box()
+        {
+            let paths = page.curves().iter().filter(|curve| {
+                let r = curve.bounding_box();
+                curve.scope() == heading.scope() && r.x <= source.x + 0.1 && r.x2 >= source.x2 - 0.1
+                    && r.y < source.y2 - 0.1
+            }).map(|curve| (curve.bounding_box(), curve.kind(), curve.scope()));
+            if let Some((_, top, bottom)) = crate::shared::layout_helper::matching_rules(
+                paths, source, crop.x2 - crop.x, clearance,
+            ) {
+                let inset = clearance * 0.5;
+                return Some((floor.max(bottom.y2 + inset), ceiling.min(top.y - inset), true));
             }
         }
         (floor > b.y2 - 1.5 * size).then_some((floor, ceiling.max(b.y2), shared_gap))
@@ -2079,6 +2339,25 @@ impl Typesetting {
         if adjusted >= 0.92 * scale && adjusted >= minimum { adjusted } else { scale }
     }
 
+    fn following_algorithm_row(&self, page: &TypesettingIrPage, index: usize) -> Option<std::ops::Range<usize>> {
+        use crate::shared::layout_helper::is_algorithm_row;
+        let row = page.paragraphs().get(index)?;
+        if !self.is_cjk || !is_algorithm_row(row.origin()) { return None; }
+        let ParagraphOrigin::DocumentText { layout_id, .. } = row.origin() else { return None };
+        let source = row.source_bounding_box().as_ref()?;
+        let same_line = |a: &BoundingBox, b: &BoundingBox| {
+            a.y < b.y2 && b.y < a.y2 && (a.x2 <= b.x || b.x2 <= a.x)
+        };
+        let mut fragments = page.paragraphs().iter().enumerate().skip(index + 1)
+            .take_while(|(_, p)| is_algorithm_row(p.origin()) && p.scope() == row.scope()
+                && matches!(p.origin(), ParagraphOrigin::DocumentText { layout_id: id, .. } if id == layout_id))
+            .map_while(|(i, p)| p.source_bounding_box().map(|bounds| (i, bounds)));
+        let (start, lower) = fragments.find(|(_, bounds)| !same_line(source, bounds))?;
+        if lower.y2 > source.y { return None; }
+        let additional = fragments.take_while(|(_, bounds)| same_line(&lower, bounds)).count();
+        Some(start..start + 1 + additional)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn optimal_on_box(
         &self,
@@ -2116,8 +2395,9 @@ impl Typesetting {
         let flexible_leading = self.is_cjk && (plan.ruled_step || matches!(plan.role, Some(Role::Body | Role::Caption)))
             && !plan.single_line && !plan.byline && !is_non_retryable;
         let flexible_body = flexible_leading && plan.role == Some(Role::Body);
-        let has_formula = flexible_leading && units.iter().any(|unit| unit.formula.is_some());
-        let graphic_math = has_formula && units.iter().any(|unit| unit.formula.as_ref()
+        let following_row = self.following_algorithm_row(page, exclude_para_idx);
+        let has_formula = (flexible_leading || following_row.is_some()) && units.iter().any(|unit| unit.formula.is_some());
+        let graphic_math = flexible_leading && has_formula && units.iter().any(|unit| unit.formula.as_ref()
             .is_some_and(|formula| formula.pdf_character.is_empty()));
         let mut expand = 0;
         let preferred = plan.preferred_scale.unwrap_or(1.);
@@ -2133,28 +2413,47 @@ impl Typesetting {
             crate::shared::layout_helper::is_image(form.payload())
                 && owner.is_none_or(|p| *p.ocr_state() != babeldoc_ir::ParagraphOcrState::BackgroundOcr)
         }).map(|form| *form.bounding_box());
-        let source_ink = page.paragraphs().iter().enumerate().filter(|(index, paragraph)| {
-            *index != exclude_para_idx && fixed_source(paragraph.translation_outcome())
-        }).flat_map(|(_, paragraph)| paragraph.content()).filter_map(|part| {
-            match part {
-                TypesettingParagraphContent::Formula { id } => Some(page.formulas().get(*id).bounding_box),
-                TypesettingParagraphContent::RenderedCharacter { value } => {
-                    match value.payload() {
-                        TypesettingCharacterPayload::SourceGlyph { visual_bbox, render_mode, visibility, .. }
-                            if !visibility.clipped && !visibility.ca_zero && !visibility.occluded_by_bg
-                                && !matches!(render_mode, babeldoc_ir::SourceRenderMode::Invisible
-                                    | babeldoc_ir::SourceRenderMode::ClipOnly) => Some(*visual_bbox),
-                        _ => None,
-                    }
-                }
+        let character_ink = |value: &TypesettingCharacter, preserved: bool| match value.payload() {
+            TypesettingCharacterPayload::RenderedGlyph { char_unicode, .. }
+                if !preserved && has_formula && !char_unicode.trim().is_empty() => {
+                let style = page.styles().get(*value.style());
+                let font = self.mapper.font_by_id(style.font_key.as_deref()?)?;
+                let [left, bottom, right, top] = font.glyph_bounds(char_unicode.chars().next()?, style.font_size?)?;
+                let b = value.bounding_box();
+                Some(BoundingBox { x: b.x + left, y: b.y + bottom, x2: b.x + right, y2: b.y + top })
             }
-        });
+            TypesettingCharacterPayload::SourceGlyph { visual_bbox, render_mode, visibility, decode, .. }
+                if (preserved || !decode_status_text(decode).trim().is_empty())
+                    && !visibility.clipped && !visibility.ca_zero && !visibility.occluded_by_bg
+                    && !matches!(render_mode, babeldoc_ir::SourceRenderMode::Invisible
+                        | babeldoc_ir::SourceRenderMode::ClipOnly) => Some(*visual_bbox),
+            _ => None,
+        };
         let mut fixed = page_images.collect::<Vec<_>>();
         let image_count = fixed.len();
         fixed.extend(page.layouts().iter().filter(|layout| {
             matches!(layout.class_name().as_str(), "isolate_formula" | "formula_caption")
-        }).map(|layout| *layout.bounding_box())
-            .chain(source_ink));
+        }).map(|layout| *layout.bounding_box()));
+        for (index, paragraph) in page.paragraphs().iter().enumerate() {
+            let preserved = fixed_source(paragraph.translation_outcome());
+            if index == exclude_para_idx || !(preserved || following_row.as_ref().is_some_and(|row| row.contains(&index))) {
+                continue;
+            }
+            for part in paragraph.content() {
+                match part {
+                    TypesettingParagraphContent::Formula { id } => {
+                        let formula = page.formulas().get(*id);
+                        if preserved {
+                            fixed.push(formula.bounding_box);
+                        } else {
+                            TypesettingUnit::from_formula(read_formula(formula, page.styles()), paragraph.scope().clone())
+                                .collect_ink(&mut fixed)?;
+                        }
+                    }
+                    TypesettingParagraphContent::RenderedCharacter { value } => fixed.extend(character_ink(value, preserved)),
+                }
+            }
+        }
         let mut ink = Vec::new();
         let mut retry_below_image = None;
         while scale >= minimum {
@@ -2220,12 +2519,12 @@ impl Typesetting {
                 }
             }
             if let Ok((mut placed, mut fit)) = trial {
-                if fit && let Some((floor, ceiling, shared_gap)) = line_limits {
+                if fit && let Some((floor, ceiling, measure_ink)) = line_limits {
                     let mut bottom = f64::INFINITY;
                     let mut top = f64::NEG_INFINITY;
                     let mut occupied = Vec::new();
                     for unit in &mut placed {
-                        if shared_gap {
+                        if measure_ink {
                             unit.collect_ink(&mut occupied)?;
                         } else if !unit.is_space() {
                             occupied.push(unit.visible_box()?);
@@ -2592,19 +2891,29 @@ impl Typesetting {
         scale_limit: f64,
         apply: bool,
     ) -> Result<f64, StageError> {
+        const ENTRY_GAP: f64 = 2.0;
+        static LINK_LABEL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"\[\p{L}[\p{L}\p{N}_. -]*\]").unwrap()
+        });
         let mut entries = Vec::new();
+        let mut preserved = HashSet::new();
         let mut obstacles = Vec::new();
         for (index, paragraph) in page.paragraphs().iter().enumerate() {
             let Some(bounds) = paragraph.bounding_box() else {
                 continue;
             };
-            if let Some((entry, fragment)) = reference_entry(paragraph.origin(), paragraph.translation_outcome()) {
+            if let ParagraphOrigin::DocumentText { raw_layout_label, .. } = paragraph.origin()
+                && let Some((entry, fragment)) = reference_entry_label(Some(raw_layout_label))
+            {
+                if fixed_source(paragraph.translation_outcome()) {
+                    preserved.insert(index);
+                }
                 entries.push((entry, fragment, index, *bounds));
             } else {
                 obstacles.push(*bounds);
             }
         }
-        if entries.is_empty() {
+        if entries.len() == preserved.len() {
             return Ok(scale_limit);
         }
 
@@ -2659,7 +2968,7 @@ impl Typesetting {
                 })
                 .map(|bounds| bounds.x - 4.0)
                 .fold(next_left.map_or(margin_right, |left| left - 4.0), f64::min);
-            column.right = column.right.max(right);
+            column.right = if next_left.is_some() { right } else { column.right.max(right) };
             let below = obstacles
                 .iter()
                 .filter(|bounds| {
@@ -2675,6 +2984,7 @@ impl Typesetting {
 
         let mut sizes = entries
             .iter()
+            .filter(|entry| !preserved.contains(&entry.2))
             .filter_map(|entry| {
                 page.paragraphs()[entry.2]
                     .style()
@@ -2716,6 +3026,14 @@ impl Typesetting {
         let mut numbered_column = vec![false; columns.len()];
         for &(_, fragment, index, _) in &entries {
             let units = &mut prepared[index].units;
+            let (text, offsets) = unit_text_offsets(units);
+            let mut link = 0..0;
+            for label in LINK_LABEL.find_iter(&text) {
+                let start = offsets.partition_point(|&offset| offset <= label.start()) - 1;
+                if start >= link.end { link.start = start; }
+                link.end = offsets.partition_point(|&offset| offset < label.end());
+                for unit in &mut units[link.clone()] { unit.keep_together_end = Some(link.end); }
+            }
             if fragment == 0 && let Some(end) = reference_marker_end(units) {
                 let mut width = 0.;
                 for unit in &mut units[..end] { width += unit.layout_width()?; }
@@ -2738,7 +3056,8 @@ impl Typesetting {
         // room, reserve each source slot so an oversized translation cannot
         // displace the next entry. A failed slot can then replay in place.
         let mut slot_bottoms = HashMap::new();
-        if clip.is_some() {
+        let reserve_source_slots = clip.is_some() || !preserved.is_empty();
+        if reserve_source_slots {
             let mut next_top = vec![None; columns.len()];
             for &(_, _, index, source) in entries.iter().rev() {
                 let column = column_by_index[&index];
@@ -2748,16 +3067,25 @@ impl Typesetting {
                 next_top[column] = Some(source.y2);
             }
         }
-        let slot_scale = clip.and_then(|_| scales.last().copied());
-        let trials = scales.into_iter().map(|s| (s, false))
-            .chain(slot_scale.map(|s| (s, true)));
-        for (scale, reserve_slots) in trials {
+        let slot_scale = scales.last().copied().filter(|_| reserve_source_slots);
+        let trials = scales.into_iter().flat_map(|s| [(s, false, false), (s, true, false)])
+            .chain(slot_scale.map(|s| (s, true, true)));
+        for (scale, compact, reserve_slots) in trials {
             let mut tops = columns.iter().map(|column| column.top).collect::<Vec<_>>();
+            let mut has_marker = numbered_column.clone();
             let mut current_column = 0;
             let mut placements = Vec::with_capacity(entries.len());
             for &(_, fragment, index, source) in &entries {
                 let original_column = column_by_index[&index];
                 current_column = if reserve_slots { original_column } else { current_column.max(original_column) };
+                if preserved.contains(&index) {
+                    if !reserve_slots && (current_column != original_column || tops[original_column] + ENTRY_GAP < source.y2) {
+                        break;
+                    }
+                    placements.push((index, source, None));
+                    tops[original_column] = source.y;
+                    continue;
+                }
                 // Source fonts have no target-font ink metrics. Keep their original
                 // baselines inside a crop, retrying if earlier entries used the slot.
                 if clip.is_some() && prepared[index].fallback.is_some() {
@@ -2765,17 +3093,22 @@ impl Typesetting {
                         break;
                     }
                     placements.push((index, source, None));
-                    tops[original_column] = source.y - 2.;
+                    tops[original_column] = source.y - ENTRY_GAP;
                     continue;
                 }
                 let units = &mut prepared[index].units;
                 let mut placement = None;
                 while let Some(column) = columns.get(current_column) {
                     let in_original_column = current_column == original_column;
-                    let top = if in_original_column {
-                        tops[current_column].min(source.y2)
-                    } else {
+                    let top = if !in_original_column || tops[current_column] <= source.y2 {
                         tops[current_column]
+                    } else if compact {
+                        obstacles.iter()
+                            .filter(|b| b.y >= source.y2 && b.x < column.right && b.x2 > column.left)
+                            .map(|b| b.y - ENTRY_GAP)
+                            .fold(tops[current_column], f64::min).max(source.y2)
+                    } else {
+                        source.y2
                     };
                     let body_start = body_starts.get(&index).copied().or_else(|| {
                         (fragment > 0 && marker_width > 0.).then_some(0)
@@ -2783,9 +3116,9 @@ impl Typesetting {
                     let (left, indent) = match body_start {
                         Some(body_start) => {
                             // A column containing only a continued fragment already starts at the body margin.
-                            let left = if numbered_column[current_column] { column.left }
-                                else { column.left - hanging_width * scale };
-                            (left, LineIndent::Hanging { body_start, width: hanging_width })
+                            if body_start > 0 { has_marker[current_column] = true; }
+                            let width = if has_marker[current_column] { hanging_width } else { 0. };
+                            (column.left, LineIndent::Hanging { body_start, width })
                         }
                         None => (column.left + (source.x - columns[original_column].left), LineIndent::None),
                     };
@@ -2836,13 +3169,13 @@ impl Typesetting {
                         if fits && !placed.is_empty() {
                             let mut bottom = top;
                             for unit in &mut placed {
-                                bottom = bottom.min(unit.box_value()?.y);
+                                bottom = bottom.min(unit.visible_box()?.y);
                             }
                             if bottom >= bounds.y {
                                 let mut placed_bounds = bounds;
                                 placed_bounds.y = bottom;
                                 placement = Some((index, placed_bounds, Some(placed)));
-                                tops[current_column] = bottom - 2.0;
+                                tops[current_column] = bottom - ENTRY_GAP;
                                 break;
                             }
                         }
@@ -2854,7 +3187,7 @@ impl Typesetting {
                     placements.push(placement);
                 } else if reserve_slots {
                     placements.push((index, source, None));
-                    tops[original_column] = source.y - 2.;
+                    tops[original_column] = source.y - ENTRY_GAP;
                 } else if current_column >= columns.len() {
                     break;
                 }
@@ -2867,7 +3200,7 @@ impl Typesetting {
                 return Ok(scale);
             }
 
-            for (index, mut bounds, placed) in placements {
+            for (index, bounds, placed) in placements {
                 let Some(placed) = placed else {
                     if matches!(page.paragraphs()[index].translation_outcome(), ParagraphTranslationOutcome::Translated { .. }) {
                         Self::restore_source_content(page, index, &prepared[index]);
@@ -2881,9 +3214,7 @@ impl Typesetting {
                     continue;
                 };
                 let mut content = Vec::new();
-                let mut bottom = bounds.y2;
                 for mut unit in placed {
-                    bottom = bottom.min(unit.box_value()?.y);
                     let (characters, curves, forms) = unit.render(page.styles_mut())?;
                     content.extend(characters.into_iter().map(|value| {
                         TypesettingParagraphContent::RenderedCharacter { value }
@@ -2893,7 +3224,6 @@ impl Typesetting {
                     page.forms_mut()
                         .extend(forms.into_iter().map(into_typesetting_form));
                 }
-                bounds.y = bottom;
                 page.paragraphs_mut()[index].set_bounding_box(Some(bounds));
                 page.paragraphs_mut()[index].set_optimal_scale(Some(scale));
                 page.paragraphs_mut()[index].set_content(content);
@@ -3159,7 +3489,30 @@ impl Typesetting {
             }
         }
 
-        for index in 0..paragraph_len {
+        let translated = |i: usize| !fixed_source(page.paragraphs()[i].translation_outcome());
+        let contains_formula = |i: usize| prepared_paragraphs[i].units.iter().any(|unit| unit.formula.is_some());
+        let lower_formula = |i: usize| contains_formula(i) || prepared_paragraphs[i].fallback_source_content.iter()
+            .any(|part| matches!(part, AddDebugInformationParagraphContent::Formula { .. }));
+        let mut render_order = Vec::with_capacity(paragraph_len);
+        let mut pending_rows = Vec::new();
+        let mut row = 0..1;
+        while row.start < paragraph_len {
+            if let Some(lower) = self.following_algorithm_row(page, row.start) {
+                row.end = lower.start;
+                if (row.clone().any(contains_formula) && lower.clone().any(translated))
+                    || (row.clone().any(translated) && lower.clone().any(lower_formula))
+                {
+                    pending_rows.push(row);
+                    row = lower;
+                    continue;
+                }
+            }
+            let end = row.end;
+            render_order.extend(row);
+            render_order.extend(pending_rows.drain(..).rev().flatten());
+            row = end..end + 1;
+        }
+        for index in render_order {
             if is_reference(&page.paragraphs()[index]) { continue; }
             self.render_paragraph(
                 page,
@@ -3618,6 +3971,278 @@ mod tests {
     use super::{Role, body_scale_is_comparable, clamp_comparable_body_scale};
 
     #[test]
+    fn reference_accent_source_and_target_correspondence() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{AddDebugInformationStyledSourceText, AddDebugInformationStyledUnicodeText,
+            AddDebugInformationCharacter, AddDebugInformationCharacterPayload as Payload, DebugId,
+            Formula, FormulaReport, LayoutId, ParagraphLayoutRole, ParagraphOcrState,
+            SourceRenderMode, TranslationPath, UnicodeDecodeStatus};
+        use AddDebugInformationParagraphContent as Part;
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face], ..Default::default() };
+        let stage = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let mut styles = StylePool::new();
+        let style = styles.push(CharacterStyle { graphic_state: GraphicStateId(0),
+            font_key: Some("Test".into()), font_size: Some(10.) });
+        let scope = RenderScope::PageMainStream;
+        let glyph = |text: &str, x: f64, order, mark: bool| {
+            let y = if mark { 12. } else { 10. };
+            let b = BoundingBox { x, y, x2: x + 5., y2: y + 10. };
+            let ink = if mark {
+                BoundingBox { x: x + 1., x2: x + 3., y: 16., y2: 17. }
+            } else {
+                BoundingBox { x, x2: x + 5., y, y2: y + 5. }
+            };
+            AddDebugInformationCharacter::new(Some(17), None, style, b, RenderOrder::Original { order, sub: 0 },
+                5., false, None, false, Payload::SourceGlyph {
+                    cid: if mark { 411 } else { 301 }, decode: UnicodeDecodeStatus::Decoded { text: text.into() },
+                    visual_bbox: ink, scope: scope.clone(), render_mode: SourceRenderMode::Fill, visibility: Default::default(),
+                })
+        };
+        let area = BoundingBox { x: 0., y: 0., x2: 200., y2: 60. };
+        let source = |chars| Part::StyledSourceText {
+            value: AddDebugInformationStyledSourceText::new(false, area, style, chars),
+        };
+        let target = |text: &str| Part::TranslatedText {
+            value: AddDebugInformationStyledUnicodeText::new(Some(17), Some(style), text.into()),
+        };
+        let mut failures = Vec::new();
+        for (mark, inline, before, gap, order, changed, expected) in [
+            ("`", false, true, "none", 2, false, true),
+            ("´", false, false, "synthetic", 2, false, true),
+            ("¨", false, true, "synthetic", 2, false, true),
+            ("ˇ", true, false, "none", 2, false, true),
+            ("ˇ", true, true, "none", 2, false, true),
+            ("ˇ", true, false, "kept", 2, false, true),
+            ("ˇ", true, true, "kept", 2, false, true),
+            ("ˇ", true, false, "repeated", 2, false, false),
+            ("ˇ", true, false, "renamed", 2, false, false),
+            ("ˇ", true, false, "suffix", 2, false, false),
+            ("ˇ", true, false, "lost_suffix", 2, false, false),
+            ("ˇ", true, false, "spans", 2, false, true),
+            ("ˇ", true, false, "combined", 2, false, false),
+            ("ˇ", true, false, "link", 2, false, false),
+            ("¨", false, false, "leading", 2, false, true),
+            ("¨", false, false, "outside", 2, false, false),
+            ("¨", false, false, "real", 2, false, false),
+            ("¨", false, false, "new_space", 2, false, false),
+            ("¨", false, false, "renamed", 2, false, false),
+            ("¨", false, false, "longer_end", 2, false, false),
+            ("¨", false, true, "longer_start", 2, false, false),
+            ("´", false, true, "same_word", 2, false, true),
+            ("ʰ", false, true, "none", 2, false, false),
+            ("¯", false, false, "variable", 2, false, false),
+            ("¨", false, false, "synthetic", 8, false, false),
+            ("ˇ", true, false, "none", 2, true, false),
+            ("´", false, false, "synthetic", 2, true, false),
+            ("^", false, false, "none", 2, false, false),
+            ("'", false, true, "none", 2, false, false),
+            ("\u{301}", false, false, "none", 2, false, false),
+        ] {
+            let base = glyph("c", 10., if before { 3 } else { 1 }, false);
+            let accent = glyph(mark, 10.25, order, true);
+            let mut pool = FormulaPool::new();
+            let target_letter = if changed { "A" } else { "c" };
+            let (original, translated) = if inline {
+                let mut chars = vec![glyph("B", 5., 0, false), base, accent, glyph("m", 15., 4, false)];
+                if before { chars.swap(1, 2); }
+                let pair = if before { format!("{mark}{target_letter}") } else { format!("{target_letter}{mark}") };
+                let text = match gap {
+                    "renamed" => format!("B{pair}A"),
+                    "suffix" => format!("B{pair}mA"),
+                    "combined" => format!("B{pair}m\u{301}"),
+                    "repeated" => format!("B{pair}m B{pair}m"),
+                    _ => format!("B{pair}m"),
+                };
+                let result = match gap {
+                    "kept" => source(chars.clone()),
+                    "link" => Part::TranslatedText {
+                        value: AddDebugInformationStyledUnicodeText::new(Some(23), Some(style), text),
+                    },
+                    _ => target(&text),
+                };
+                let tail = match gap {
+                    "spans" => Some(chars.split_off(3)),
+                    "lost_suffix" => Some(vec![glyph("A", 20., 5, false)]),
+                    _ => None,
+                };
+                let mut original = vec![source(chars)];
+                if let Some(extra) = tail { original.push(source(extra)); }
+                (original, vec![result])
+            } else {
+                let mut characters = vec![to_sf_from_add_debug_char(&accent)];
+                let space = BoundingBox { x: 13., x2: if gap == "outside" { 17. } else { 15. }, y: 10., y2: 20. };
+                if matches!(gap, "synthetic" | "leading" | "outside") {
+                    characters.push(StylesAndFormulasCharacter::new(None, None, style, space,
+                        RenderOrder::OcrForeground { sub: 0 }, 2., false, None, false, None,
+                        StylesAndFormulasCharacterPayload::SyntheticSpace { visual_bbox: space }));
+                    if gap == "leading" { characters.reverse(); }
+                } else if gap == "real" {
+                    characters.push(to_sf_from_add_debug_char(&glyph(" ", 15., 4, false)));
+                }
+                let id = pool.push(Formula { expression: Some(mark.into()), continues_previous: false, bounding_box: area,
+                    characters, curves: vec![], forms: vec![], x_offset: 0., y_offset: 0., x_advance: 0., protection_reasons: vec![] });
+                let mut left = vec![glyph("B", 5., 0, false)];
+                let mut right = vec![glyph("m", 15., 4, false)];
+                if gap == "variable" {
+                    left = vec![glyph("(", 5., 0, false)];
+                    right = vec![glyph(")", 15., 4, false)];
+                }
+                if matches!(gap, "longer_end" | "longer_start" | "same_word") {
+                    left.insert(0, glyph(" ", 0., 0, false));
+                    right.push(glyph(" ", 20., 5, false));
+                }
+                if before { right.insert(0, base); } else { left.push(base); }
+                let mut prefix = if before { "B".to_owned() } else { format!("B{target_letter}") };
+                if gap == "longer_start" { prefix.insert(0, 'A'); }
+                if gap == "leading" { prefix.push(' '); }
+                let suffix = match (before, gap) {
+                    (true, "synthetic") => format!(" {target_letter}m"),
+                    (true, _) => format!("{target_letter}m"),
+                    (false, "none" | "leading") => "m".into(),
+                    (false, "longer_end") => "mA".into(),
+                    (false, "renamed") => "A".into(),
+                    _ => " m".into(),
+                };
+                (vec![source(left), Part::Formula { id }, source(right)],
+                    vec![target(&prefix), Part::Formula { id }, target(&suffix)])
+            };
+            let p = AddDebugInformationParagraph::new(vec![], ParagraphId(1),
+                ParagraphOrigin::DocumentText { debug_id: DebugId("ref".into()), layout_id: LayoutId(1),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "reference_entry:1:0".into() },
+                Some(area), Some(style), translated, original, scope.clone(), None, false, false, None,
+                ParagraphOcrState::VisibleVector, None,
+                ParagraphTranslationOutcome::Translated { path: TranslationPath::LlmOnly, formulas: FormulaReport::empty() });
+            let units = stage.prepare_paragraph_units(&p, &pool, &styles, &FontTable::default(),
+                ParagraphPlan::default()).unwrap().units;
+            let pair = units.iter().filter_map(|u| u.formula.as_ref()).find(|f| f.x_advance > 0.);
+            if pair.is_some() != expected {
+                failures.push((mark, inline, before, gap, order, changed));
+            } else if let Some(formula) = pair {
+                assert_eq!(units.len(), 3);
+                assert_eq!(formula.x_advance, 5.);
+                assert_eq!(formula.pdf_character.len(), 2);
+                let a = &formula.pdf_character[usize::from(!before)];
+                let b = &formula.pdf_character[usize::from(before)];
+                assert_eq!((a.r#box.x - b.r#box.x, a.r#box.y - b.r#box.y), (0.25, 2.));
+                assert_eq!((a.link_anchor_id, b.link_anchor_id), (Some(17), Some(17)));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn reference_accent_requires_one_overlapping_letter_in_the_same_scope() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{AddDebugInformationStyledSourceText, AddDebugInformationStyledUnicodeText, DebugId,
+            Formula, FormulaProtectionReason, FormulaReport, LayoutId, ParagraphLayoutRole, ParagraphOcrState,
+            SourceRenderMode, TranslationPath, UnicodeDecodeStatus, XobjId};
+        use AddDebugInformationParagraphContent as Part;
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face], ..Default::default() };
+        let stage = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let mut styles = StylePool::new();
+        let mut style = |name: &str, size| styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0), font_key: Some(name.into()), font_size: Some(size),
+        });
+        let normal = style("Test", 10.);
+        let accent = style("OriginalAccent", 10.);
+        let small = style("OriginalScript", 6.);
+        let main = RenderScope::PageMainStream;
+        let area = BoundingBox { x: 0., x2: 100., y: 0., y2: 60. };
+        let mut run = |symbol: &str, x: f64, rise: f64, scope: RenderScope, left: f64, right: f64, target: &str| {
+            let mut pool = FormulaPool::new();
+            let script = matches!(symbol, "1" | "2");
+            let ink = BoundingBox { x: x + 1., x2: x + 3.5, y: 10. + rise, y2: 11. + rise };
+            let mark = StylesAndFormulasCharacter::new(Some(7), Some(1.02), if script { small } else { accent },
+                BoundingBox { x, x2: x + 5., y: 10., y2: 20. }, RenderOrder::Original { order: 2, sub: 0 },
+                5., false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                    cid: 127, decode: UnicodeDecodeStatus::Decoded { text: symbol.into() }, visual_bbox: ink,
+                    scope, render_mode: SourceRenderMode::Fill, visibility: Default::default(),
+                });
+            let id = pool.push(Formula {
+                expression: Some(symbol.into()), continues_previous: false, bounding_box: ink, characters: vec![mark],
+                curves: vec![], forms: vec![], x_offset: ink.x - left - 5., y_offset: rise,
+                x_advance: if symbol == "+" { 19. } else { 0. },
+                protection_reasons: if script { vec![FormulaProtectionReason::CornerMark] } else { vec![] },
+            });
+            let source = |letter: char, x: f64, order| {
+                let b = BoundingBox { x, x2: x + 5., y: 10., y2: 20. };
+                let glyph = babeldoc_ir::AddDebugInformationCharacter::new(Some(9), Some(0.98), normal, b,
+                    RenderOrder::Original { order, sub: 0 }, 5., false, None, false,
+                    babeldoc_ir::AddDebugInformationCharacterPayload::SourceGlyph {
+                        cid: letter as i64, decode: UnicodeDecodeStatus::Decoded { text: letter.to_string() },
+                        visual_bbox: BoundingBox { x: x + 0.3, x2: x + 4.8, y: 10., y2: 14.5 },
+                        scope: main.clone(), render_mode: SourceRenderMode::Fill, visibility: Default::default(),
+                    });
+                Part::StyledSourceText { value: AddDebugInformationStyledSourceText::new(false, b, normal, vec![glyph]) }
+            };
+            let translated = |s: &str| Part::TranslatedText {
+                value: AddDebugInformationStyledUnicodeText::new(Some(9), Some(normal), s.into()),
+            };
+            let p = AddDebugInformationParagraph::new(vec![], ParagraphId(1),
+                ParagraphOrigin::DocumentText { debug_id: DebugId("ref".into()), layout_id: LayoutId(1),
+                    layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: "reference_entry:27:0".into() },
+                Some(area), Some(normal), vec![translated("AB"), Part::Formula { id }, translated(target)],
+                vec![source('B', left, 1), Part::Formula { id }, source('c', right, 3)],
+                main.clone(), None, false, false, None, ParagraphOcrState::VisibleVector, None,
+                ParagraphTranslationOutcome::Translated { path: TranslationPath::LlmOnly, formulas: FormulaReport::empty() });
+            let mut units = stage.prepare_paragraph_units(&p, &pool, &styles, &FontTable::default(),
+                ParagraphPlan::default()).unwrap().units;
+            let (placed, fitted) = stage.layout(&mut units, &area, None, 0.9, 1.3,
+                LineIndent::Hanging { body_start: 0, width: 0. }, true, Alignment::Left, true, false).unwrap();
+            assert!(fitted);
+            let chars = placed.into_iter().flat_map(|mut u| u.render(&mut styles).unwrap().0).collect::<Vec<_>>();
+            assert_eq!(chars.len(), 5);
+            let mark_font = if script { "OriginalScript" } else { "OriginalAccent" };
+            assert_eq!(styles.get(*chars[2].style()).font_key.as_deref(), Some(mark_font));
+            assert_eq!(*chars[2].link_anchor_id(), Some(7));
+            assert_eq!(*chars[2].horizontal_aspect(), Some(1.02));
+            assert!(matches!(chars[2].payload(), TypesettingCharacterPayload::SourceGlyph { cid: 127, .. }));
+            chars
+        };
+        for (symbol, x, rise, scope, right, target) in [
+            ("¨", 11., 5.5, main.clone(), 16., "cA"),
+            ("¨", 10., 5.5, RenderScope::FormXobject { xobj_id: XobjId(3) }, 10., "cA"),
+            ("¨", 10., 5.5, main.clone(), 10., "BA"),
+            ("¨", 5., 5.5, main.clone(), 5., "cA"),
+            ("+", 10., 5.5, main.clone(), 10., "cA"),
+            ("´", 10., 0., main.clone(), 10., "cA"),
+            ("1", 10., 5.5, main.clone(), 10., "cA"),
+            ("2", 10., -2., main.clone(), 10., "cA"),
+        ] {
+            let chars = run(symbol, x, rise, scope, 5., right, target);
+            if symbol == "+" {
+                assert!((chars[3].bounding_box().x - chars[2].bounding_box().x - 3.15).abs() < 1e-6);
+            }
+            assert!(matches!(chars[1].payload(), TypesettingCharacterPayload::RenderedGlyph { .. }));
+            assert!(matches!(chars[3].payload(), TypesettingCharacterPayload::RenderedGlyph { .. }));
+        }
+        for (symbol, x, left, at, cid, delta) in [
+            ("¨", 9.898, 5., 3, 99, -0.0918),
+            ("´", 9.8236, 5., 3, 99, -0.15876),
+            ("¨", 5.06909, 5., 1, 66, 0.062181),
+        ] {
+            let chars = run(symbol, x, 5.5, main.clone(), left, 10., "cA");
+            let mark = chars[2].bounding_box();
+            let base = chars[at].bounding_box();
+            assert!((mark.x - base.x - delta).abs() < 1e-6, "{symbol} dx={}", mark.x - base.x);
+            assert_eq!(mark.y, base.y);
+            assert_eq!(*chars[at].horizontal_aspect(), Some(0.98));
+            assert_eq!(*chars[at].link_anchor_id(), Some(9));
+            assert!(matches!(chars[at].payload(), TypesettingCharacterPayload::SourceGlyph { cid: n, .. } if *n == cid));
+            assert!((chars[at.max(2) + 1].bounding_box().x - base.x - 4.5).abs() < 1e-6);
+        }
+    }
+
+
+    #[test]
     fn a_continuation_only_wraps_with_its_original_predecessor() {
         use super::*;
         use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
@@ -3908,6 +4533,70 @@ mod tests {
     }
 
     #[test]
+    fn short_heading_clears_paired_rules_without_following_unrelated_strokes() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{CtmId, CurveKind, DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId,
+            PageOcrSignals, ParagraphLayoutRole, ParagraphOcrState, TranslationPath, XobjId};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], ..Default::default() };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let crop = BoundingBox { x: 0., y: 0., x2: 120., y2: 120. };
+        let title = BoundingBox { x: 10., y: 88., x2: 45., y2: 100. };
+        let below = BoundingBox { x: 15., y: 77., x2: 60., y2: 87.9 };
+        let place = |top: f64, end: f64, scope: RenderScope, lower: bool| {
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
+                vec![], vec![], StylePool::default(), FormulaPool::default(), vec![], vec![], vec![], vec![],
+                vec![], vec![], vec![]);
+            for (i, area) in [title, below].into_iter().enumerate() {
+                page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(i as u32 + 1),
+                    ParagraphOrigin::DocumentText { debug_id: DebugId(i.to_string()), layout_id: LayoutId(i as u32),
+                        layout_role: ParagraphLayoutRole::Title, raw_layout_label: "title".into() }, Some(area), Some(area),
+                    None, vec![], RenderScope::PageMainStream, Some("中文".into()), None, false, false, None,
+                    ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
+                        path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
+                    ParagraphTypesettingOutcome::PassthroughPreserved));
+            }
+            let mut rule = |y, x2, scope| {
+                let area = BoundingBox { x: 10., y, x2, y2: y };
+                page.curves_mut().push(TypesettingCurve::new(area, GraphicStateId(0), None, scope,
+                    RenderOrder::Original { order: 1, sub: 0 }, CtmId(0), None,
+                    CurveKind::Path { fill_background: false, stroke_path: true, evenodd: false, primitive_rect: None,
+                        segments: vec![], render_in_normal_mode: true }));
+            };
+            rule(top, end, scope);
+            if lower { rule(85.6, 100., RenderScope::PageMainStream); }
+            let units = "中文".chars().map(|c| TypesettingUnit::from_unicode(c.to_string(), face.clone(), 10.,
+                LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                RenderScope::PageMainStream, false)).collect();
+            let plan = ParagraphPlan { role: Some(Role::Heading), preferred_scale: Some(1.15), ..Default::default() };
+            let mut prepared = PreparedParagraphUnits { units, ..Default::default() };
+            let (scale, fitted) = typesetter.measure_paragraph(&mut page, 0, &mut prepared, plan).unwrap();
+            assert!(fitted);
+            assert_eq!(*page.paragraphs()[0].bounding_box(), Some(title));
+            page.paragraphs_mut()[0].set_optimal_scale(Some(scale));
+            typesetter.render_paragraph(&mut page, 0, &mut prepared, GraphicStateId(0), plan).unwrap();
+            assert_eq!(*page.paragraphs()[1].bounding_box(), Some(below));
+            assert_eq!(page.paragraphs()[0].content().len(), 2);
+            let TypesettingParagraphContent::RenderedCharacter { value } = &page.paragraphs()[0].content()[0] else { panic!() };
+            let size = page.styles().get(*value.style()).font_size.unwrap();
+            assert_eq!(size, scale * 10.);
+            let [_, bottom, _, ink_top] = face.glyph_bounds('中', size).unwrap();
+            (scale, value.bounding_box().y + bottom, value.bounding_box().y + ink_top)
+        };
+        let plain = place(98.4, 100., RenderScope::PageMainStream, false);
+        assert_eq!(plain.0, 1.15);
+        assert_eq!(place(98.4, 100., RenderScope::FormXobject { xobj_id: XobjId(1) }, true), plain);
+        assert_eq!(place(98.4, 95., RenderScope::PageMainStream, true), plain);
+        assert_eq!(place(98.4, 30., RenderScope::PageMainStream, true), plain);
+        let (scale, bottom, top) = place(98.4, 100., RenderScope::PageMainStream, true);
+        assert!(top < 98.4 && bottom > 85.6, "scale={scale}, top gap={}, bottom gap={}", 98.4 - top, bottom - 85.6);
+        assert!((scale - 0.95).abs() < 0.001);
+    }
+
+    #[test]
     fn body_keeps_its_size_when_leading_or_free_space_suffices_and_respects_rules() {
         use super::*;
         use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
@@ -3978,6 +4667,183 @@ mod tests {
             }
             assert_eq!(scale == 1., full_size, "{label} at height {height}: scale={scale}");
             assert_eq!(*paragraph.typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { scale, expanded_box: expanded });
+        }
+    }
+
+    #[test]
+    fn nested_subscript_clears_only_overlapping_ink_in_the_next_algorithm_row() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{AddDebugInformationCharacter, AddDebugInformationCharacterPayload,
+            AddDebugInformationStyledSourceText, DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphLayoutRole, ParagraphOcrState, PassthroughReason, TranslationPath, XobjId};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], ..Default::default() };
+        let stage = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let main = RenderScope::PageMainStream;
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        let letter = TypesettingUnit::from_unicode("中".into(), face, 10., style.clone(), main.clone(), false);
+        let glyph = |text: &str, bounds: BoundingBox| LocalCharacter {
+            source: LocalCharSource::Source {
+                original_style: StyleId(0), cid: 1, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: text.into() },
+                visual_bbox: bounds, scope: main.clone(), render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                visibility: Default::default(),
+            },
+            link_anchor_id: None, horizontal_aspect: None, r#box: bounds, visual_bbox: Some(bounds), pdf_style: style.clone(),
+            char_unicode: Some(text.into()), scale: None, vertical: false, advance: bounds.x2 - bounds.x, is_debug_overlay: false,
+            is_passthrough_unit: false,
+        };
+        let crop = BoundingBox { x: 0., y: 0., x2: 120., y2: 100. };
+        let upper = BoundingBox { x: 10., y: 60., x2: 80., y2: 70. };
+        let lower = BoundingBox { x: 10., y: 48., x2: 80., y2: 58. };
+        for (case, expected) in [("collision", 0.95), ("short", 1.), ("space", 1.), ("gap", 1.),
+            ("other block", 1.), ("other scope", 1.), ("fixed", 1.), ("fixed ink", 0.95),
+            ("superscript", 0.95), ("short upper", 1.), ("plain", 1.), ("upper comment", 0.95),
+            ("lower comment", 0.95), ("other block comment", 1.), ("restored", 0.95), ("three rows", 0.95),
+            ("restored power", 0.95), ("restored gap", 1.)] {
+            let mut styles = StylePool::new();
+            let id = styles.push(CharacterStyle { font_key: None, font_size: Some(10.), graphic_state: GraphicStateId(0) });
+            let row = |number, layout_id, rect, scope, fixed: bool| TypesettingParagraph::new(
+                vec![], ParagraphId(number), ParagraphOrigin::DocumentText {
+                    debug_id: DebugId(number.to_string()), layout_id: LayoutId(layout_id),
+                    layout_role: ParagraphLayoutRole::OtherText { label: crate::shared::layout_helper::ALGORITHM_ROW.into() },
+                    raw_layout_label: "plain text".into(),
+                }, Some(rect), Some(rect), Some(id), vec![], scope, Some("中文".into()), Some(1.), false, false, None,
+                ParagraphOcrState::VisibleVector, None, if fixed {
+                    ParagraphTranslationOutcome::Passthrough { reason: PassthroughReason::ProtectedSource, formulas: FormulaReport::empty() }
+                } else {
+                    ParagraphTranslationOutcome::Translated { path: TranslationPath::Ordinary, formulas: FormulaReport::empty() }
+                }, ParagraphTypesettingOutcome::PassthroughPreserved);
+            let scope = if case == "other scope" { RenderScope::FormXobject { xobj_id: XobjId(1) } } else { main.clone() };
+            let first = match case {
+                "upper comment" => BoundingBox { x2: 40., ..upper },
+                "plain" => BoundingBox { y2: 64.5, ..upper },
+                _ => upper,
+            };
+            let peer = match case {
+                "gap" => BoundingBox { y: 46., y2: 56., ..lower },
+                "lower comment" | "other block comment" => BoundingBox { x2: 20., ..lower },
+                _ => lower,
+            };
+            let formula = TypesettingUnit::from_formula(LocalFormula {
+                r#box: BoundingBox { x: 0., y: -5.5, x2: 6., y2: 2. },
+                pdf_character: vec![glyph("L", BoundingBox { x: 0., y: -3., x2: 3., y2: 2. }),
+                    glyph(if case == "space" { " " } else { "2" }, BoundingBox { x: 3.5, y: -5.5, x2: 6., y2: -2.5 })],
+                pdf_curve: vec![], pdf_form: vec![], x_offset: 0., y_offset: -5.5, x_advance: 0.,
+            }, main.clone());
+            let letters = |count| PreparedParagraphUnits { units: vec![letter.clone(); count], ..Default::default() };
+            let mut rows = vec![
+                PreparedParagraphUnits { units: vec![letter.clone(), letter.clone(), formula.clone()], ..Default::default() },
+                letters(if case == "short" { 2 } else { 5 }),
+            ];
+            let mut formulas = FormulaPool::new();
+            if matches!(case, "restored power" | "restored gap") {
+                let power_x = if case == "restored gap" { 40. } else { 24. };
+                let base = BoundingBox { x: 18., y: 50., x2: 21., y2: 54. };
+                let power = BoundingBox { x: power_x, y: 57.4, x2: power_x + 2.5, y2: 60.4 };
+                let characters = [("A", base), ("2", power)].into_iter().map(|(text, ink)| {
+                    StylesAndFormulasCharacter::new(None, None, id, ink, RenderOrder::Original { order: 2, sub: 0 },
+                        ink.x2 - ink.x, false, None, false, None, StylesAndFormulasCharacterPayload::SourceGlyph {
+                            cid: 1, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: text.into() },
+                            visual_bbox: ink, scope: main.clone(), render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                            visibility: Default::default(),
+                        })
+                }).collect();
+                let formula_id = formulas.push(babeldoc_ir::Formula {
+                    expression: None, continues_previous: false, bounding_box: BoundingBox { x2: power.x2, y2: power.y2, ..base },
+                    characters, curves: vec![], forms: vec![], x_offset: 0., y_offset: 0., x_advance: 0., protection_reasons: vec![],
+                });
+                rows[0] = letters(5);
+                rows[1] = PreparedParagraphUnits {
+                    fallback: Some(SourceFallback::MissingStyle),
+                    fallback_source_content: vec![AddDebugInformationParagraphContent::Formula { id: formula_id }],
+                    ..Default::default()
+                };
+            }
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop, PageOcrSignals::default(),
+                vec![], vec![], styles, formulas, vec![], vec![], vec![], vec![
+                    row(1, 1, first, main.clone(), false),
+                    row(2, if case == "other block" { 2 } else { 1 }, peer, scope, matches!(case, "fixed" | "fixed ink")),
+                ], vec![], vec![], vec![]);
+            match case {
+                "superscript" | "short upper" => {
+                    rows[0] = letters(if case == "short upper" { 2 } else { 5 });
+                    rows[1] = letters(2);
+                    let raised = BoundingBox { x: 0., y: 9.4, x2: 2.5, y2: 12.4 };
+                    rows[1].units.push(TypesettingUnit::from_formula(LocalFormula {
+                        r#box: raised, pdf_character: vec![glyph("2", raised)], pdf_curve: vec![], pdf_form: vec![],
+                        x_offset: 0., y_offset: raised.y, x_advance: 0.,
+                    }, main.clone()));
+                }
+                "plain" => rows[0] = letters(5),
+                "upper comment" => {
+                    page.paragraphs_mut().insert(1, row(3, 1, BoundingBox { x: 45., ..upper }, main.clone(), false));
+                    rows.insert(1, letters(3));
+                }
+                "lower comment" | "other block comment" => {
+                    let layout = if case == "other block comment" { 2 } else { 1 };
+                    page.paragraphs_mut().push(row(3, layout, BoundingBox { x: 21., ..lower }, main.clone(), false));
+                    rows[1] = letters(2);
+                    rows.push(letters(3));
+                }
+                "fixed ink" | "restored" => {
+                    let ink = BoundingBox { x: 23., y: 48., x2: 27., y2: 55. };
+                    let character = AddDebugInformationCharacter::new(None, None, id, ink,
+                        RenderOrder::Original { order: 2, sub: 0 }, 4., false, None, false,
+                        AddDebugInformationCharacterPayload::SourceGlyph {
+                            cid: 1, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: "A".into() },
+                            visual_bbox: ink, scope: main.clone(), render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                            visibility: Default::default(),
+                        });
+                    let source = vec![AddDebugInformationParagraphContent::StyledSourceText {
+                        value: AddDebugInformationStyledSourceText::new(false, ink, id, vec![character]),
+                    }];
+                    if case == "restored" {
+                        rows[1] = letters(20);
+                        rows[1].is_non_retryable = true;
+                        rows[1].fallback_source_content = source;
+                    } else {
+                        page.paragraphs_mut()[1].set_content(adi_content_to_ts_content(&source));
+                    }
+                }
+                "three rows" => {
+                    page.paragraphs_mut().push(row(3, 1, BoundingBox { y: 36., y2: 46., ..lower }, main.clone(), false));
+                    rows[1].units.push(formula);
+                    rows.push(letters(7));
+                }
+                _ => {}
+            }
+            let plans = page_plans(&page, crop, 0, &HashMap::new());
+            stage.render_page(&mut page, &mut rows, &FontTable::default(), GraphicStateId(0), &plans).unwrap();
+            assert_eq!(*page.paragraphs()[0].optimal_scale(), Some(expected), "{case}");
+            assert!(matches!(page.paragraphs()[0].typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { .. }), "{case}");
+            for (index, paragraph) in page.paragraphs().iter().enumerate().skip(1) {
+                let scale = if case == "three rows" && index == 1 { 0.95 } else { 1. };
+                assert_eq!(*paragraph.optimal_scale(), Some(scale), "{case} {index}");
+            }
+            if case == "restored" {
+                assert!(matches!(page.paragraphs()[1].typesetting_outcome(), ParagraphTypesettingOutcome::ExhaustedNoFit { .. }));
+                assert_eq!(page.paragraphs()[1].content().len(), 1);
+            }
+            if matches!(case, "restored power" | "restored gap") {
+                assert_eq!(*page.paragraphs()[1].typesetting_outcome(), ParagraphTypesettingOutcome::MissingStyleSkipped);
+                assert!(matches!(page.paragraphs()[1].content().as_slice(), [TypesettingParagraphContent::Formula { .. }]));
+            }
+            if case == "superscript" {
+                let TypesettingParagraphContent::RenderedCharacter { value: top } = &page.paragraphs()[0].content()[2] else { panic!() };
+                let TypesettingParagraphContent::RenderedCharacter { value: power } = &page.paragraphs()[1].content()[2] else { panic!() };
+                assert!(top.bounding_box().x < power.bounding_box().x2 && top.bounding_box().x2 > power.bounding_box().x);
+                assert!(top.bounding_box().y > power.bounding_box().y2);
+            }
+            if case == "collision" {
+                let TypesettingParagraphContent::RenderedCharacter { value: base } = &page.paragraphs()[0].content()[2] else { panic!() };
+                let TypesettingParagraphContent::RenderedCharacter { value: digit } = &page.paragraphs()[0].content()[3] else { panic!() };
+                assert!(digit.bounding_box().y > 55.);
+                assert!((base.bounding_box().y - digit.bounding_box().y - 2.5 * expected).abs() < 1e-8);
+                assert!((digit.bounding_box().x - base.bounding_box().x - 3.5 * expected).abs() < 1e-8);
+            }
         }
     }
 
@@ -4284,6 +5150,167 @@ mod tests {
         assert!(!is_reference(&paragraphs[1]));
         assert_eq!(*paragraphs[1].bounding_box(), Some(reference));
         assert_eq!(*paragraphs[1].typesetting_outcome(), ParagraphTypesettingOutcome::PassthroughPreserved);
+    }
+
+    #[test]
+    fn preserved_references_bound_column_flow_and_keep_their_source_slots() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId,
+            PageOcrSignals, ParagraphLayoutRole, ParagraphOcrState, PassthroughReason, TranslationPath};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()],
+            script: vec![], fallback: vec![] };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let crop = BoundingBox { x: 0., y: 0., x2: 260., y2: 150. };
+        for (length, second_top, fixed_top, expected_scale) in [
+            (2, 120., 109., 0.95), (120, 120., 109., 0.85),
+            (2, 60., 50., 1.), (60, 60., 50., 1.),
+        ] {
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop,
+                PageOcrSignals::default(), vec![], vec![], StylePool::default(), FormulaPool::default(),
+                vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let mut prepared = Vec::new();
+            for (left, top, bottom, count) in [(10., 130., second_top, 2), (10., second_top, fixed_top, length),
+                (10., fixed_top, fixed_top - 20., 0), (10., fixed_top - 20., fixed_top - 30., 2),
+                (10., fixed_top - 30., fixed_top - 49., 0), (150., 130., 110., 2)] {
+                let id = prepared.len() as u32;
+                let label = format!("reference_entry:{}:0", id + 1);
+                let bounds = BoundingBox { x: left, y: bottom, x2: left + 90., y2: top };
+                let outcome = if count == 0 {
+                    ParagraphTranslationOutcome::Passthrough {
+                        reason: PassthroughReason::ProtectedSource, formulas: FormulaReport::empty() }
+                } else {
+                    ParagraphTranslationOutcome::Translated { path: TranslationPath::Ordinary, formulas: FormulaReport::empty() }
+                };
+                page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(id),
+                    ParagraphOrigin::DocumentText { debug_id: DebugId(label.clone()), layout_id: LayoutId(id),
+                        layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label }, Some(bounds), Some(bounds),
+                    None, vec![], RenderScope::PageMainStream, None, None, false, false, None,
+                    ParagraphOcrState::VisibleVector, None, outcome, ParagraphTypesettingOutcome::PassthroughPreserved));
+                let units = (0..count).map(|_| TypesettingUnit::from_unicode("中".into(), face.clone(), 10.,
+                    LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) },
+                    RenderScope::PageMainStream, false)).collect();
+                prepared.push(PreparedParagraphUnits { units, ..Default::default() });
+            }
+            let scale = typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., false).unwrap();
+            assert_eq!(scale, expected_scale);
+            typesetter.render_references(&mut page, &mut prepared, Some(10.), scale, true).unwrap();
+            let rows = page.paragraphs();
+            for pair in rows[..5].windows(2) {
+                assert!(pair[0].bounding_box().unwrap().y >= pair[1].bounding_box().unwrap().y2);
+            }
+            for index in [2, 4] {
+                assert_eq!(rows[index].bounding_box(), rows[index].source_bounding_box());
+                assert_eq!(*rows[index].typesetting_outcome(), ParagraphTypesettingOutcome::PassthroughPreserved);
+            }
+            for index in [0, 3, 5] {
+                assert!(matches!(rows[index].typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { .. }));
+            }
+            assert_eq!(rows[1].bounding_box().unwrap().x, 10.);
+            if length == 120 {
+                assert_eq!(*rows[1].typesetting_outcome(), ParagraphTypesettingOutcome::ExhaustedNoFit { fallback_scale: 0.85 });
+            } else {
+                assert!(matches!(rows[1].typesetting_outcome(), ParagraphTypesettingOutcome::Fitted { .. }));
+                assert_eq!(rows[1].content().len(), length);
+                if second_top == 60. {
+                    assert_eq!(rows[1].bounding_box().unwrap().y2, if length == 60 { 118. } else { second_top });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reference_overflow_keeps_numbers_in_the_destination_column_and_link_brackets_on_one_line() {
+        use super::*;
+        use babeldoc_font_core::{FontFamily, PrimaryFontFamily};
+        use babeldoc_ir::{DebugId, FormulaReport, LayoutId, PageNumber, PageObjectId, PageOcrSignals,
+            ParagraphLayoutRole, ParagraphOcrState, TranslationPath};
+        let face = FontFace::load("Test", std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/typography-metrics.ttf")).unwrap();
+        let family = FontFamily { normal: vec![face.clone()], base: vec![face.clone()], ..Default::default() };
+        let typesetter = Typesetting::new("zh", Arc::new(FontMapper::new(family, PrimaryFontFamily::None).unwrap()),
+            false, HashMap::new());
+        let style = LocalStyle { font_key: Some("Test".into()), font_size: Some(10.), graphic_state: GraphicStateId(0) };
+        let text = |s: &str| s.chars().map(|c| TypesettingUnit::from_unicode(c.to_string(), face.clone(), 10.,
+            style.clone(), RenderScope::PageMainStream, false)).collect::<Vec<_>>();
+        let render = |entries: Vec<(u32, u32, BoundingBox, Vec<TypesettingUnit>)>| {
+            let crop = BoundingBox { x: 0., y: 0., x2: 260., y2: 150. };
+            let mut page = TypesettingIrPage::new(PageNumber(0), PageObjectId(1), crop,
+                PageOcrSignals::default(), vec![], vec![], StylePool::default(), FormulaPool::default(),
+                vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+            let mut prepared = Vec::new();
+            for (entry, fragment, bounds, units) in entries {
+                let label = format!("reference_entry:{entry}:{fragment}");
+                let id = prepared.len() as u32;
+                page.paragraphs_mut().push(TypesettingParagraph::new(vec![], ParagraphId(id),
+                    ParagraphOrigin::DocumentText { debug_id: DebugId(label.clone()), layout_id: LayoutId(id),
+                        layout_role: ParagraphLayoutRole::LlmBody, raw_layout_label: label }, Some(bounds), Some(bounds),
+                    None, vec![], RenderScope::PageMainStream, None, None, false, false, None,
+                    ParagraphOcrState::VisibleVector, None, ParagraphTranslationOutcome::Translated {
+                        path: TranslationPath::Ordinary, formulas: FormulaReport::empty() },
+                    ParagraphTypesettingOutcome::PassthroughPreserved));
+                prepared.push(PreparedParagraphUnits { units, ..Default::default() });
+            }
+            typesetter.render_references(&mut page, &mut prepared, Some(10.), 1., true).unwrap();
+            page.paragraphs().iter().map(|p| p.content().iter().map(|c| {
+                let TypesettingParagraphContent::RenderedCharacter { value } = c else { panic!() };
+                *value.bounding_box()
+            }).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let left = BoundingBox { x: 10., y: 120., x2: 100., y2: 130. };
+        let right = BoundingBox { x: 150., y: 110., x2: 240., y2: 130. };
+        for (count, marker_x, continuation_x) in [(2, 10., 150.), (30, 150., 168.5)] {
+            let rows = render(vec![
+                (1, 0, left, text(&format!("[1]{}", "中".repeat(25)))),
+                (2, 0, BoundingBox { x: 10., y: 10., x2: 161., y2: 20. }, text(&format!("[2]{}", "中".repeat(count)))),
+                (2, 1, right, text("中文")),
+            ]);
+            assert!(rows[0].iter().all(|b| b.x2 < right.x));
+            assert_eq!(rows[1][0].x, marker_x);
+            assert_eq!(rows[2][0].x, continuation_x);
+            if count == 30 {
+                assert_eq!(rows[1][3].x, continuation_x);
+                assert!(rows[1].last().unwrap().y > rows[2][0].y2);
+            }
+        }
+
+        let glyph = |c: char, x: f64, anchor| {
+            let b = BoundingBox { x, y: 0., x2: x + 5., y2: 10. };
+            LocalCharacter {
+                source: LocalCharSource::Source {
+                    original_style: StyleId(0), cid: 1, decode: babeldoc_ir::UnicodeDecodeStatus::Decoded { text: c.to_string() },
+                    visual_bbox: b, scope: RenderScope::PageMainStream, render_mode: babeldoc_ir::SourceRenderMode::Fill,
+                    visibility: babeldoc_ir::SourceVisibilitySignals { ca_zero: false, white_text: false, clipped: false, occluded_by_bg: false },
+                },
+                link_anchor_id: anchor, horizontal_aspect: None, r#box: b, visual_bbox: Some(b), pdf_style: style.clone(),
+                char_unicode: Some(c.to_string()), scale: None, vertical: false, advance: 5., is_debug_overlay: false,
+                is_passthrough_unit: false,
+            }
+        };
+        let brackets = |s: &str| TypesettingUnit::from_formula(LocalFormula {
+            r#box: BoundingBox { x: 0., y: 0., x2: 5. * s.len() as f64, y2: 10. },
+            pdf_character: s.chars().enumerate().map(|(i, c)| glyph(c, 5. * i as f64, None)).collect(),
+            pdf_curve: vec![], pdf_form: vec![], x_offset: 0., y_offset: 0., x_advance: 0.,
+        }, RenderScope::PageMainStream);
+        let link = |c, id| TypesettingUnit::from_character(glyph(c, 0., Some(id)), RenderScope::PageMainStream, false);
+        for (prefix, paired, wrap) in [(20, true, false), (38, false, true), (46, false, true), (30, true, true)] {
+            let mut units = text(&"中".repeat(prefix));
+            units.push(brackets("["));
+            units.extend("CrossRef".chars().map(|c| link(c, 1)));
+            if paired {
+                units.push(brackets("] ["));
+                units.extend("PubMed".chars().map(|c| link(c, 2)));
+            }
+            units.push(brackets("]"));
+            let rows = render(vec![(31, 0, left, units)]);
+            let row = &rows[0];
+            assert_eq!(row.len(), prefix + if paired { 19 } else { 10 });
+            assert_eq!(row[prefix].y < row[prefix - 1].y, wrap);
+            assert!(row[prefix..].iter().all(|b| b.y == row[prefix].y));
+        }
     }
 
     #[test]

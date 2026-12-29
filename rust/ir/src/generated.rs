@@ -384,6 +384,7 @@ pub enum FormulaProtectionReason {
     ListMarker,
     SpacedDecimal,
     LinkedCitation,
+    NumberedPrefix,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ParagraphLayoutRole {
@@ -442,6 +443,8 @@ pub enum PassthroughReason {
     ReturnedUnchanged,
     NoTranslatedText,
     Failed { failure: TranslationFailureKind },
+    UnreadableInlineFormula,
+    UnresolvedReferenceTitle,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ParserIrDocument {

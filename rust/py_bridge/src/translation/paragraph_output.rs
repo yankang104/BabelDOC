@@ -9,6 +9,138 @@ use babeldoc_pipeline_stages::translation::ordinary::{
     build_translated_outcome, classify_passthrough_reason,
 };
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}};
+use babeldoc_pipeline_stages::translation::glossary::Glossary;
+use super::ordinary::Job;
+
+type Position = (usize, usize);
+
+pub(super) struct ReadingReview {
+    preceding: HashMap<Position, Position>,
+    translations: RefCell<HashMap<Position, Vec<(String, String)>>>,
+}
+
+impl ReadingReview {
+    pub(super) fn new(enabled: bool, jobs: &[Job]) -> Self {
+        let mut preceding = HashMap::new();
+        let mut previous = None;
+        if enabled {
+            for job in jobs.iter().filter(|j| j.eligible && j.preserved.is_none() && j.reading_text()) {
+                let position = (job.page, job.paragraph);
+                if let Some(prior) = previous.replace(position) {
+                    preceding.insert(position, prior);
+                }
+            }
+        }
+        Self { preceding, translations: RefCell::new(HashMap::new()) }
+    }
+
+    pub(super) fn issue(
+        &self,
+        job: &Job,
+        input: &ordinary_stage::TranslateInput,
+        reply: &str,
+        glossaries: &[Glossary],
+    ) -> Option<OutputError> {
+        let source = input.prose_with_boundaries(&input.text);
+        let output = input.prose_with_boundaries(reply);
+        if ordinary_stage::generated_loop(&source, &output) {
+            return Some(OutputError::RepetitiveOutput);
+        }
+        if ordinary_stage::copied_prose(&source, &output, glossaries) {
+            return Some(OutputError::UntranslatedProse);
+        }
+        if ordinary_stage::missing_member(&source, &output, glossaries) {
+            return Some(OutputError::MissingMember);
+        }
+        if !ordinary_stage::english_prose(&source) {
+            return None;
+        }
+        if ordinary_stage::incomplete_relation(&source, &output) {
+            return Some(OutputError::IncompleteRelation);
+        }
+        if output.chars().filter(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')).take(10).count() < 10 {
+            return None;
+        }
+        let key = (job.page, job.paragraph);
+        let source = source.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        let target = output.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let mut translations = self.translations.borrow_mut();
+        let duplicate = self.preceding.get(&key).and_then(|pos| translations.get(pos)).is_some_and(|prior| {
+            prior.iter().any(|(_, translated)| target == *translated)
+                && !prior.iter().any(|(original, _)| source == *original)
+        });
+        translations.entry(key).or_default().push((source, target));
+        duplicate.then_some(OutputError::RepeatedTranslation)
+    }
+}
+
+pub(super) struct ReplyOrder<T>(BTreeMap<(usize, usize, usize), Option<T>>);
+
+impl<T> ReplyOrder<T> {
+    pub(super) fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub(super) fn expect(&mut self, index: usize, job: &Job) {
+        self.0.insert((job.page, job.paragraph, index), None);
+    }
+
+    pub(super) fn receive(&mut self, index: usize, position: Position, value: T) {
+        self.0.insert((position.0, position.1, index), Some(value));
+    }
+
+    pub(super) fn waiting_before(&self, job: &Job, index: usize) -> bool {
+        self.0.first_key_value().is_some_and(|(key, reply)| {
+            reply.is_none() && *key < (job.page, job.paragraph, index)
+        })
+    }
+
+    pub(super) fn next(&mut self, draining: bool) -> Option<T> {
+        while let Some(entry) = self.0.first_entry() {
+            if entry.get().is_some() {
+                return entry.remove();
+            }
+            if !draining {
+                break;
+            }
+            entry.remove();
+        }
+        None
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[test]
+fn reading_parallel_late_first_sentence_holds_its_neighbours_until_review() {
+    use super::ordinary::tests::reading_job;
+    let first = reading_job(0, "plain text", "The signal is stable. The response is weak.");
+    let mut next = reading_job(0, "plain text", "The second sample reacts.");
+    next.paragraph += 1;
+    let last = reading_job(1, "plain text", "The test is complete.");
+    let mut replies = ReplyOrder::new();
+    replies.expect(0, &first);
+    replies.expect(1, &first);
+    replies.expect(0, &next);
+    replies.expect(0, &last);
+    replies.receive(0, (last.page, last.paragraph), "last page");
+    replies.receive(0, (next.page, next.paragraph), "next paragraph");
+    replies.receive(1, (first.page, first.paragraph), "second");
+    assert_eq!(replies.next(false), None);
+    replies.receive(0, (first.page, first.paragraph), "first");
+    assert_eq!(replies.next(false), Some("first"));
+    assert_eq!(replies.next(false), Some("second"));
+    replies.expect(1, &first);
+    assert_eq!(replies.next(false), None);
+    replies.receive(1, (first.page, first.paragraph), "corrected");
+    assert_eq!(replies.next(false), Some("corrected"));
+    assert_eq!(replies.next(false), Some("next paragraph"));
+    assert_eq!(replies.next(false), Some("last page"));
+    assert_eq!(replies.len(), 0);
+}
 
 pub(super) enum AppliedParagraph {
     Translated {
@@ -63,6 +195,8 @@ impl AppliedParagraph {
 
 type ParseFailure = (OutputError, Option<ordinary_stage::MeasurementDifference>);
 
+pub(super) type ParsedOutput<'a> = Result<(std::borrow::Cow<'a, str>, Vec<ParsedPart>), ParseFailure>;
+
 pub(super) fn apply_output(
     src_para: &StylesAndFormulasParagraph,
     input: &ordinary_stage::TranslateInput,
@@ -73,6 +207,16 @@ pub(super) fn apply_output(
     let parsed = text
         .ok_or((OutputError::InvalidReference, None))
         .and_then(|text| ordinary_stage::try_parse_output_detailed(input, text));
+    apply_parsed_output(src_para, input, parsed, path, slot)
+}
+
+pub(super) fn apply_parsed_output(
+    src_para: &StylesAndFormulasParagraph,
+    input: &ordinary_stage::TranslateInput,
+    parsed: ParsedOutput<'_>,
+    path: TranslationPath,
+    slot: &mut ordinary_stage::ParagraphTracking,
+) -> PyResult<(AppliedParagraph, Option<ParseFailure>)> {
     let (text, parsed) = match parsed {
         Ok(value) => value,
         Err(failure) => {

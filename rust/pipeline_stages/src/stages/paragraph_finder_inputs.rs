@@ -27,6 +27,7 @@ pub struct ParagraphFinderConfig {
     pub page_offset: u64,
     /// Original PDF clipping bounds by local page number, before box normalization.
     pub original_crops: HashMap<u32, [f64; 4]>,
+    pub outline_titles: HashMap<u32, BTreeSet<String>>,
     pub split_byline: bool,
     pub preserve_table_text: bool,
     pub formula_matcher:

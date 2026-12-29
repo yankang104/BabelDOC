@@ -107,6 +107,92 @@ def test_linked_duplicate_label_keeps_both_displays_local():
     assert 'Q=kR(7)' in ''.join(output[1].split())
 
 
+@pytest.mark.parametrize('code', ['E001', 'FFFD'])
+def test_mixed_inline_glyphs_replay_without_sending_private_codes(tmp_path, code):
+    source = tmp_path / 'mixed.pdf'
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=340, height=180)
+        page.insert_text((25, 40), 'Measure ', fontsize=10)
+        page.insert_text((67, 40), 'm=0', fontname='tiit', fontsize=10)
+        page.insert_text((88, 40), 'before the experiment.', fontsize=10)
+        page.insert_text((110, 90), 'Y = X', fontsize=10)
+        page.insert_text((280, 90), '(1)', fontsize=10)
+        font = next(f[0] for f in page.get_fonts() if f[4] == 'tiit')
+        cmap = pdf.get_new_xref()
+        pdf.update_object(cmap, '<<>>')
+        pdf.update_stream(cmap, (
+            'begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n'
+            f'3 beginbfchar\n<6D> <006D>\n<3D> <{code}>\n<30> <0030>\nendbfchar\nendcmap'
+        ).encode())
+        pdf.xref_set_key(font, 'ToUnicode', f'{cmap} 0 R')
+        pdf.save(source)
+
+    def translate_sentence(row, _):
+        return row['input'].replace('Measure', '测量').replace('before the experiment.', '后进行实验。')
+
+    translator = PassageTranslator(translate_sentence)
+    result = translate(TranslationConfig(
+        translator, source, 'en', 'zh-CN', EquationLayout(), no_dual=True,
+        output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+    ))
+    with pymupdf.open(source) as original, pymupdf.open(result.mono_pdf_path) as output:
+        def formula(page):
+            return [ch for span in page.get_texttrace() if span['font'] == 'Times-Italic' for ch in span['chars']]
+
+        before, after = formula(original[0]), formula(output[0])
+        assert len(after) == 3
+        assert [ch[:2] for ch in after] == [ch[:2] for ch in before]
+        if code == 'E001':
+            (row,), = translator.requests
+            assert re.fullmatch(r'Measure\s*<f id="[1-9][0-9]*">\ufffc</f>\s*before the experiment\.', row['input'])
+            assert result.quality == {'outcome': 'complete', 'translated': 1, 'unresolved': 0, 'pages': []}
+            assert output[0].search_for('测量')[0].x1 <= after[0][3][0] < before[0][3][0]
+            assert after[-1][3][2] <= output[0].search_for('后进行实验')[0].x0
+        else:
+            assert not translator.requests
+            assert result.quality['unresolved'] == 1 and result.quality['pages'] == [1]
+            assert output[0].search_for('before the experiment.')
+
+
+@pytest.mark.parametrize('offset, affected', [(0.25, True), (18, False)])
+def test_missing_relation_overlay_preserves_only_the_affected_paragraph(tmp_path, offset, affected):
+    from test_translation_layout import FixedLayout
+
+    source = tmp_path / 'missing-overlay.pdf'
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=340, height=180)
+        page.insert_text((25, 40), 'Measure m', fontsize=10)
+        page.insert_text((80 - offset, 40), 'X', fontname='cour', fontsize=10)
+        mark = page.get_contents()[-1]
+        pdf.update_stream(mark, pdf.xref_stream(mark).replace(b'<58>', b'<01>'))
+        font = next(f[0] for f in page.get_fonts() if f[4] == 'cour')
+        pdf.update_object(font, '<< /Type /Font /Subtype /Type1 /BaseFont /TestSymbols '
+                          '/FirstChar 1 /LastChar 1 /Widths [0] /Encoding << /Differences [1 /missingOverlay] >> >>')
+        page.insert_text((80, 40), '= 0 before the experiment.', fontsize=10)
+        page.insert_text((25, 90), 'Record the result.', fontsize=10)
+        pdf.save(source)
+
+    def translate_sentence(row, _):
+        return (row['input'].replace('Measure', '测量').replace('before the experiment.', '后进行实验。')
+                .replace('Record the result.', '记录结果。'))
+
+    translator = PassageTranslator(translate_sentence)
+    result = translate(TranslationConfig(
+        translator, source, 'en', 'zh-CN', FixedLayout(), no_dual=True,
+        output_dir=tmp_path, working_dir=tmp_path / 'work', pool_max_workers=1,
+        auto_extract_glossary=False, use_rich_pbar=False, skip_scanned_detection=True,
+    ))
+    assert result.quality == {
+        'outcome': 'partial' if affected else 'complete', 'translated': 1 if affected else 2,
+        'unresolved': int(affected), 'pages': [1] if affected else [],
+    }
+    assert any('Measure' in row['input'] for batch in translator.requests for row in batch) != affected
+    with pymupdf.open(result.mono_pdf_path) as pdf:
+        assert pdf[0].search_for('记录结果')
+        assert pdf[0].search_for('before the experiment.' if affected else '测量')
+
+
 def test_inline_stencils_reflow_as_one_formula_and_display_stays_in_place(tmp_path):
     source = tmp_path / 'stencils.pdf'
     with pymupdf.open() as pdf:
@@ -373,9 +459,11 @@ def test_cross_page_condition_can_move_ahead_of_its_main_clause():
         ('First check the sensor. The signal increases',),
         ('when the temperature rises. Turn off the laser.',),
     ], page_separator='\f')
-    rows, = translator.requests
-    assert [row['input'] for row in rows] == list(replies)
-    assert rows[1]['layout_label'] == 'cross_page_sentence'
+    assert [len(batch) for batch in translator.requests] == [1, 1, 1]
+    rows = {row['input']: row for (row,) in translator.requests}
+    assert rows.keys() == replies.keys()
+    assert rows['The signal increases when the temperature rises.']['layout_label'] == 'cross_page_sentence'
+    assert all(row['id'] == 0 for row in rows.values())
     assert result.quality['outcome'] == 'complete'
     first, second = (''.join(page.split()) for page in text.split('\f'))
     assert first + second == ''.join(replies.values())
@@ -678,9 +766,10 @@ def test_unrelated_trial_number_or_excluded_prefix_has_no_equation_context(split
         'Introduction. We calculate using', tail, split_strategy=strategy,
         expected_pdf=['引言。我们根据', '(7)次试验得到结果。结束。' + display],
     )
-    introduction, joined, stop = rows
-    assert introduction['input'] == 'Introduction.' and stop['input'] == 'We stop.'
-    assert joined['layout_label'] == 'cross_page_sentence'
+    assert sorted(row['input'] for row in rows if row['layout_label'] != 'cross_page_sentence') == [
+        'Introduction.', 'We stop.',
+    ]
+    joined, = [row for row in rows if row['layout_label'] == 'cross_page_sentence']
     assert re.fullmatch('We calculate using ' + trials, joined['input'])
 
     # The omitted page ends with the unfinished reference “Eq.”.
@@ -694,14 +783,16 @@ def test_unrelated_trial_number_or_excluded_prefix_has_no_equation_context(split
     assert row['input'] == 'We stop.'
 
     # The intervening page ends a sentence. Page 3 starts independently of page 1.
-    row, = translate_wrapped_reference(
+    rows = translate_wrapped_reference(
         'We calculate using Equation', tail, pages='1,3', between=[('Introduction.',)],
         split_strategy=strategy, excluded=('We calculate using', 'Introduction.'),
         expected_quality={'outcome': 'partial', 'translated': 1, 'unresolved': 1, 'pages': [1]},
         expected_pdf=['WecalculateusingEquation', 'Introduction.', '(7)次试验得到结果。结束。' + display],
     )
-    assert row['layout_label'] == 'plain text'
-    assert re.fullmatch(trials + r' We stop\.', row['input'])
+    assert len(rows) == 2
+    assert all(row['layout_label'] == 'plain text' and row['id'] == 0 for row in rows)
+    assert sum(bool(re.fullmatch(trials, row['input'])) for row in rows) == 1
+    assert sum(row['input'] == 'We stop.' for row in rows) == 1
 
 
 def test_separate_paragraph_keeps_equation_number_without_sending_the_display():

@@ -6,7 +6,8 @@ use super::{
     BodyRequest, BodyResponse,
     ordinary::{self, RegexService},
     paragraph_output::{
-        AppliedParagraph, apply_output, materialize_applied_paragraph, sf_char_to_tr_char,
+        AppliedParagraph, ParsedOutput, ReadingReview, ReplyOrder, apply_output, apply_parsed_output,
+        materialize_applied_paragraph, sf_char_to_tr_char,
         sf_content_to_tr_content,
     },
 };
@@ -32,6 +33,7 @@ use babeldoc_pipeline_stages::{
             self as ordinary_stage, OutputError, build_passthrough_outcome, build_skipped_translation_outcome,
         },
         pagination::PaginationError,
+        reference::title,
         paragraph_helpers::caption_heading,
     },
 };
@@ -48,7 +50,7 @@ use std::{
 const MEASUREMENT_REPAIR: &str = "The previous translation changed numeric data. Copy each literal number, sign, unit and chemical formula exactly as written, with the same number of occurrences. Keep the original formula even if the glossary translates its name. Keep journal volume numbers inside their original style tags. Copy each complete protected tag unchanged and never repeat its value outside it.";
 
 enum PassageFlow {
-    Separate,
+    Separate(Option<Box<PreparedParagraph>>),
     Planned(passage::PassageBatch),
 }
 
@@ -61,8 +63,171 @@ struct Work {
     input_count: usize,
     tracker_group: usize,
     skipped_count: usize,
-    allow_resend: bool,
     flow: PassageFlow,
+}
+
+struct BatchSlot {
+    batch: usize,
+    item: usize,
+    tokens: usize,
+    allow_resend: bool,
+}
+
+struct PreparedParagraph {
+    outputs: Vec<Option<String>>,
+    parsed: Result<ParsedOutput<'static>, BatchFailure>,
+}
+
+impl Work {
+    fn independent_repair(&mut self, slot: &BatchSlot, response: &BodyResponse) -> bool {
+        let [job] = self.jobs.as_slice() else { return false };
+        if self.batch.joined || !job.reading_text() || !slot.allow_resend || response.hit || response.raw.is_none() {
+            return false;
+        }
+        match &mut self.flow {
+            PassageFlow::Planned(plan) => plan.prepare_repair(&self.jobs, slot.item, response),
+            PassageFlow::Separate(prepared) => {
+                let input = job.input.as_ref().unwrap();
+                if input.placeholders.is_empty() { return false; }
+                let outputs = response.batch_outputs(1);
+                let read_only = ReadOnlyMath::from_contexts(job.math_context.as_ref());
+                let parsed = response.checked_reply(&read_only, input, outputs[0].as_deref()).map(|text| {
+                    ordinary_stage::try_parse_output_detailed(input, text)
+                        .map(|(text, parts)| (std::borrow::Cow::Owned(text.into_owned()), parts))
+                });
+                let missing = matches!(parsed, Ok(Err((OutputError::MissingFormula, _))));
+                *prepared = Some(Box::new(PreparedParagraph { outputs, parsed }));
+                missing
+            }
+        }
+    }
+}
+
+enum Dispatch {
+    Unsubmitted(Work),
+    Request(BatchSlot, String),
+}
+
+struct BatchQueue {
+    pending: VecDeque<Work>,
+    active: HashMap<usize, Work>,
+    sentence: Option<(usize, usize)>,
+    retry: Option<(BatchSlot, String)>,
+    replies: ReplyOrder<Completed>,
+    ordered: bool,
+    in_flight: usize,
+    window: usize,
+    review_limit: usize,
+}
+
+impl BatchQueue {
+    fn new(works: Vec<Work>, workers: usize, ordered: bool) -> Self {
+        Self {
+            pending: works.into(),
+            active: HashMap::new(),
+            sentence: None,
+            retry: None,
+            replies: ReplyOrder::new(),
+            ordered,
+            in_flight: 0,
+            window: workers.saturating_mul(2),
+            review_limit: if workers == 1 { 1 } else { workers.saturating_mul(16) },
+        }
+    }
+
+    fn can_send(&self, tasks: usize) -> bool {
+        self.retry.is_some() || (self.in_flight < self.window
+            && tasks < self.window.saturating_mul(2)
+            && self.replies.len() < self.review_limit)
+    }
+
+    fn dispatch(&mut self, slot: BatchSlot, prompt: String) -> Dispatch {
+        self.in_flight += 1;
+        if self.ordered {
+            self.replies.expect(slot.item, &self.active[&slot.batch].jobs[0]);
+        }
+        Dispatch::Request(slot, prompt)
+    }
+
+    fn next(&mut self, roles: &str, lang: &str, glossaries: &[Glossary]) -> Option<Dispatch> {
+        if let Some((slot, prompt)) = self.retry.take() {
+            return Some(self.dispatch(slot, prompt));
+        }
+        let (batch, item, tokens, prompt) = if let Some((batch, item)) = self.sentence {
+            let work = &self.active[&batch];
+            let PassageFlow::Planned(plan) = &work.flow else { unreachable!() };
+            let (row, tokens) = plan.independent_row(item, &work.jobs);
+            let prompt = batch_prompt(
+                std::slice::from_ref(&row), roles, lang, &row.input,
+                work.title_context.as_ref(), work.local_title_context.as_ref(), glossaries,
+            );
+            self.sentence = plan.next_independent(item).map(|id| (batch, id));
+            (batch, item, tokens, prompt)
+        } else {
+            let mut work = self.pending.pop_front()?;
+            if work.input_count == 0 {
+                return Some(Dispatch::Unsubmitted(work));
+            }
+            let batch = work.batch.id;
+            let item = match &work.flow {
+                PassageFlow::Separate(_) => 0,
+                PassageFlow::Planned(plan) => {
+                    let item = plan.review_index();
+                    self.sentence = plan.next_independent(item).map(|id| (batch, id));
+                    item
+                }
+            };
+            let tokens = work.batch.token_count;
+            let prompt = std::mem::take(&mut work.prompt);
+            self.active.insert(batch, work);
+            (batch, item, tokens, prompt)
+        };
+        Some(self.dispatch(BatchSlot { batch, item, tokens, allow_resend: true }, prompt))
+    }
+
+    fn retry(&mut self, work: Work, mut slot: BatchSlot, prompt: String) {
+        if let PassageFlow::Planned(plan) = &work.flow {
+            slot.item = plan.review_index();
+            slot.tokens = plan.pending_tokens();
+        }
+        self.active.insert(slot.batch, work);
+        self.retry = Some((BatchSlot { allow_resend: false, ..slot }, prompt));
+    }
+
+    fn receive(&mut self, completed: Completed, stopped: bool) -> Option<Completed> {
+        let (index, job) = match &completed {
+            Completed::Batch(slot, response) => {
+                self.in_flight -= 1;
+                if !self.ordered { return Some(completed); }
+                let work = self.active.get_mut(&slot.batch).unwrap();
+                if !stopped && self.replies.waiting_before(&work.jobs[0], slot.item) && work.independent_repair(slot, response) {
+                    return Some(completed);
+                }
+                (slot.item, &work.jobs[0])
+            }
+            Completed::Done(repair, _) if self.ordered && repair.job.reading_text() => (0, &repair.job),
+            _ => return Some(completed),
+        };
+        self.replies.receive(index, (job.page, job.paragraph), completed);
+        None
+    }
+}
+
+fn batch_prompt(
+    rows: &[stage::RequestRow],
+    roles: &str,
+    lang: &str,
+    matching_text: &str,
+    title: Option<&(String, String)>,
+    local_title: Option<&(String, String)>,
+    glossaries: &[Glossary],
+) -> String {
+    stage::render_batch_prompt(
+        roles, lang, &stage::batch_json(rows), matching_text,
+        title.map(|(id, text)| (id.as_str(), text.as_str())),
+        local_title.map(|(id, text)| (id.as_str(), text.as_str())),
+        glossaries, rows.iter().any(|item| is_list_item(item.layout_label.as_deref())),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +255,7 @@ struct Repair {
     batch: usize,
     pos: usize,
     previous: AppliedJob,
+    conflict: Option<title::Conflict>,
     request: MathRequest,
 }
 
@@ -111,10 +277,323 @@ impl PendingBatch {
 }
 
 enum Completed {
-    Batch(Work, BodyResponse),
+    Batch(BatchSlot, BodyResponse),
     Done(Repair, BodyResponse),
     Authors(Vec<String>),
     Stopped,
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use ordinary::tests::reading_job;
+
+    #[test]
+    fn fixed_panel_caption_requires_adjacent_math_in_the_same_figure() {
+        use babeldoc_ir::{DebugId, FormulaId, LayoutId, ParagraphId, ParagraphLayoutRole, ParagraphOcrState,
+            ParagraphOrigin, RenderScope, StylesAndFormulasParagraph, StylesAndFormulasParagraphContent::Formula, XobjId};
+        let paragraph = |layout, label: &str, text: &str, scope, count| StylesAndFormulasParagraph::new(
+            vec![], ParagraphId(layout), ParagraphOrigin::DocumentText {
+                debug_id: DebugId(layout.to_string()), layout_id: LayoutId(layout),
+                layout_role: ParagraphLayoutRole::OtherText { label: label.into() }, raw_layout_label: label.into(),
+            }, None, None, (0..count).map(|id| Formula { id: FormulaId(id) }).collect(),
+            scope, Some(text.into()), false, false, None, ParagraphOcrState::VisibleVector, None, None,
+        );
+        let main = RenderScope::PageMainStream;
+        let lead = "Measured response at";
+        let panels = "(a) (cid:0) (cid:0) and x, (b)(cid:0)(cid:1).";
+        for (text, tail, layout, role, scope, count, expected) in [
+            (lead, panels, 2, "source_note", main.clone(), 2, true),
+            ("Seasonal estimates of salinity grouped according to", "(k)(cid:6)(cid:42),\n(l)(cid:12)(cid:8)",
+                2, "source_note", main.clone(), 2, true),
+            ("Response is stable.", panels, 2, "source_note", main.clone(), 2, false),
+            ("The axes show a complete cycle.”", panels, 2, "source_note", main.clone(), 2, false),
+            (lead, "(a) (cid:1)(cid:2) and x.", 2, "source_note", main.clone(), 2, false),
+            (lead, "(a) measured and (b) calculated.", 2, "source_note", main.clone(), 2, false),
+            (lead, panels, 2, "page_footnote", main.clone(), 2, false),
+            (lead, panels, 2, "caption_prose", main.clone(), 2, false),
+            (lead, panels, 3, "source_note", main.clone(), 2, false),
+            (lead, panels, 2, "source_note", RenderScope::FormXobject { xobj_id: XobjId(1) }, 2, false),
+            (lead, panels, 2, "source_note", main.clone(), 0, false),
+            (lead, "(a)(cid:0)(cid:1), (c)(cid:2)(cid:3)", 2, "source_note", main.clone(), 2, false),
+            (lead, "(a)(cid:0)(cid:1), (b) plain, (b)(cid:2)(cid:3)", 2, "source_note", main.clone(), 2, false),
+            (lead, "(a)(cid:0)(cid:1) f(b)(cid:2)(cid:3)", 2, "source_note", main.clone(), 2, false),
+            (lead, "(a)(cid:0)(cid:1), (b)(cid:2) only", 2, "source_note", main.clone(), 2, false),
+        ] {
+            let head = paragraph(2, "caption_prose", text, main.clone(), 0);
+            let next = paragraph(layout, role, tail, scope, count);
+            let mut job = reading_job(0, "caption_prose", text);
+            job.paragraph = 0;
+            assert_eq!(caption_with_fixed_panels(&job, &[head, next]), expected, "{text} {tail} {role}");
+        }
+        let scope = RenderScope::FormXobject { xobj_id: XobjId(4) };
+        let text = "Light transmission varies across";
+        let head = paragraph(5, "caption_prose", text, scope.clone(), 0);
+        let note = paragraph(5, "source_note", "(P)(cid:6)(cid:18), (Q) (cid:1) (cid:5)", scope, 2);
+        let mut job = reading_job(0, "caption_prose", text);
+        job.paragraph = 0;
+        assert!(caption_with_fixed_panels(&job, &[head, note]));
+        for label in ["footnote_text", "figure_caption"] {
+            let mut job = reading_job(0, label, lead);
+            job.paragraph = 0;
+            let head = paragraph(2, label, lead, main.clone(), 0);
+            let next = paragraph(2, "source_note", panels, main.clone(), 2);
+            assert!(!caption_with_fixed_panels(&job, &[head, next]));
+        }
+    }
+
+    pub(super) fn work(texts: &[&str]) -> Work {
+        let jobs = texts.iter().enumerate().map(|(page, text)| reading_job(page, "plain text", text))
+            .collect::<Vec<_>>();
+        let joined = jobs.len() > 1;
+        let plan = passage::PassageBatch::plan(&jobs, &vec![(false, false); jobs.len()], joined, 1, true).unwrap();
+        let title = ("first".into(), "Optical measurements".into());
+        let local = ("local".into(), "Experiment details".into());
+        let prompt = batch_prompt(&plan.rows(&jobs), "role", "zh", &texts.join(" "), Some(&title), Some(&local), &[]);
+        Work {
+            batch: stage::BatchPlan {
+                joined, id: 5, token_count: plan.pending_tokens(),
+                kind: if joined { stage::GroupKind::CrossPage } else { stage::GroupKind::Page },
+                paragraphs: jobs.iter().map(|job| stage::ParagraphId { page: job.page, index: job.paragraph }).collect(),
+            },
+            jobs, prompt, title_context: Some(title), local_title_context: Some(local),
+            input_count: 1, tracker_group: 0, skipped_count: 0, flow: PassageFlow::Planned(plan),
+        }
+    }
+
+    pub(super) fn request(queue: &mut BatchQueue) -> Completed {
+        let Some(Dispatch::Request(slot, prompt)) = queue.next("role", "zh", &[]) else { panic!() };
+        let rows: Vec<serde_json::Value> = serde_json::from_str(prompt.rsplit_once("## Here is the input:").unwrap().1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], 0);
+        assert!(prompt.contains("Optical measurements") && prompt.contains("Experiment details"));
+        Completed::Batch(slot, BodyResponse {
+            request: BodyRequest { kind: "batch", text: prompt },
+            raw: Some(rows[0]["input"].as_str().unwrap().to_owned()), hit: false, can_resend: false,
+        })
+    }
+
+    fn marked_reply(output: &str) -> (BatchQueue, Completed) {
+        let marker = ordinary_stage::inline_placeholder("", 1690, 0, "Qian Wang", "Qian Wang");
+        let source = format!("{} received the degree.", marker.token);
+        let mut job = reading_job(1, "plain text", &source);
+        let row = stage::RequestRow { input: source.clone(), layout_label: job.layout_label.clone(), math_context: None };
+        let prompt = batch_prompt(&[row], "role", "zh", &source, None, None, &[]);
+        job.input = Some(ordinary_stage::prepare_translated_text(
+            &[source], vec![ordinary_stage::InputPlaceholder::Formula(marker)], vec![],
+        ));
+        let later = Work {
+            batch: stage::BatchPlan {
+                joined: false, id: 5, token_count: job.token_count, kind: stage::GroupKind::Page,
+                paragraphs: vec![stage::ParagraphId { page: job.page, index: job.paragraph }],
+            },
+            jobs: vec![job], prompt, title_context: None, local_title_context: None,
+            input_count: 1, tracker_group: 1, skipped_count: 0, flow: PassageFlow::Separate(None),
+        };
+        let mut queue = BatchQueue::new(vec![later], 4, true);
+        let earlier = reading_job(0, "plain text", "The camera remains stable.");
+        queue.replies.expect(0, &earlier);
+        let Some(Dispatch::Request(slot, prompt)) = queue.next("role", "zh", &[]) else { panic!() };
+        let response = BodyResponse {
+            request: BodyRequest { kind: "batch", text: prompt },
+            raw: Some(serde_json::json!([{"id": 0, "output": output}]).to_string()),
+            hit: false, can_resend: false,
+        };
+        (queue, Completed::Batch(slot, response))
+    }
+
+    fn split_reply(selection_edge: bool, output: &str) -> (BatchQueue, Completed) {
+        let first = ordinary_stage::inline_placeholder("", 11, 0, "23 cm", "23 cm");
+        let second = ordinary_stage::inline_placeholder("", 42, 1, "65 K", "65 K");
+        let text = format!("The rod measured {}. We cooled the cell to {}.", first.token, second.token);
+        let mut later = work(&[&text]);
+        let job = &mut later.jobs[0];
+        job.page = 1;
+        job.input = Some(ordinary_stage::prepare_translated_text(
+            &[text.clone()], vec![ordinary_stage::InputPlaceholder::Formula(first),
+                ordinary_stage::InputPlaceholder::Formula(second)], vec![],
+        ));
+        let plan = passage::PassageBatch::plan(&later.jobs, &[(selection_edge, false)], false, 1, true).unwrap();
+        assert_eq!(plan.review_index(), usize::from(selection_edge));
+        later.prompt = batch_prompt(&plan.rows(&later.jobs), "role", "zh", &text, None, None, &[]);
+        later.flow = PassageFlow::Planned(plan);
+        let mut queue = BatchQueue::new(vec![later], 4, true);
+        let earlier = reading_job(0, "plain text", "The coil is dry.");
+        queue.replies.expect(0, &earlier);
+        let Some(Dispatch::Request(slot, prompt)) = queue.next("role", "zh", &[]) else { panic!() };
+        let response = BodyResponse {
+            request: BodyRequest { kind: "batch", text: prompt },
+            raw: Some(serde_json::json!([{"id": 0, "output": output}]).to_string()),
+            hit: false, can_resend: false,
+        };
+        (queue, Completed::Batch(slot, response))
+    }
+
+    #[test]
+    fn omitted_selection_edge_does_not_hide_a_missing_marker_in_the_current_sentence() {
+        let (mut queue, reply) = split_reply(true, "冷却了电池。");
+        assert!(matches!(queue.receive(reply, false), Some(Completed::Batch(_, _))));
+        let (mut queue, reply) = split_reply(true, r#"电池被冷却至<f id="42">65 K</f>。"#);
+        assert!(queue.receive(reply, false).is_none());
+    }
+
+    #[test]
+    fn foreign_marker_is_not_a_missing_marker_in_the_current_sentence() {
+        let (mut queue, reply) = split_reply(false, r#"该杆长度为<f id="42">65 K</f>。"#);
+        assert!(queue.receive(reply, false).is_none());
+    }
+
+    #[test]
+    fn missing_inline_can_start_its_one_repair_before_an_unrelated_reply() {
+        let (mut queue, completed) = marked_reply("获得了学位。");
+        let Some(Completed::Batch(slot, response)) = queue.receive(completed, false) else {
+            panic!("Missing inline object remained behind an unrelated page");
+        };
+        let work = queue.active.remove(&slot.batch).unwrap();
+        queue.retry(work, slot, response.request.text);
+        let Some(Dispatch::Request(slot, prompt)) = queue.next("role", "zh", &[]) else { panic!() };
+        assert!(!slot.allow_resend);
+        let reply = BodyResponse {
+            request: BodyRequest { kind: "batch", text: prompt },
+            raw: Some("[]".into()), hit: false, can_resend: false,
+        };
+        assert!(queue.receive(Completed::Batch(slot, reply), false).is_none());
+        assert!(queue.replies.next(false).is_none());
+        assert_eq!(queue.replies.len(), 2);
+        let earlier = reading_job(0, "plain text", "The camera remains stable.");
+        queue.replies.receive(0, (earlier.page, earlier.paragraph), Completed::Stopped);
+        assert!(matches!(queue.replies.next(false), Some(Completed::Stopped)));
+        assert!(matches!(queue.replies.next(false), Some(Completed::Batch(_, _))));
+        assert_eq!(queue.replies.len(), 0);
+    }
+
+    #[test]
+    fn changed_name_is_independent_but_equivalent_spacing_keeps_its_review_position() {
+        let (mut queue, changed) = marked_reply(r#"<f id="1690">王倩</f>获得了学位。"#);
+        assert!(matches!(queue.receive(changed, false), Some(Completed::Batch(_, _))));
+        for name in ["Qian Wang", "Qian   Wang"] {
+            let (mut queue, reply) = marked_reply(&format!(r#"<f id="1690">{name}</f>获得了学位。"#));
+            assert!(queue.receive(reply, false).is_none());
+            assert!(queue.replies.next(false).is_none());
+        }
+    }
+
+    #[test]
+    fn stopped_cached_and_joined_replies_keep_their_review_positions() {
+        let (mut queue, completed) = marked_reply("获得了学位。");
+        queue.active.get_mut(&5).unwrap().batch.joined = true;
+        assert!(queue.receive(completed, false).is_none());
+        assert!(queue.replies.next(false).is_none());
+        let (mut queue, completed) = marked_reply("获得了学位。");
+        assert!(queue.receive(completed, true).is_none());
+        assert!(queue.replies.next(false).is_none());
+        let (mut queue, Completed::Batch(slot, mut response)) = marked_reply("获得了学位。") else { panic!() };
+        response.hit = true;
+        assert!(queue.receive(Completed::Batch(slot, response), false).is_none());
+        assert!(queue.replies.next(false).is_none());
+    }
+
+    #[test]
+    fn reading_parallel_six_workers_refill_before_slow_head_and_bound_buffered_replies() {
+        let text = (0..120).map(|n| format!("The sensor records sample {n}.")).collect::<Vec<_>>().join(" ");
+        let mut queue = BatchQueue::new(vec![work(&[&text])], 6, true);
+        let mut sent = Vec::new();
+        while queue.can_send(sent.len()) {
+            sent.push(request(&mut queue));
+        }
+        assert_eq!(sent.len(), 12);
+        let first = sent.remove(0);
+        for completed in sent.into_iter().rev() {
+            assert!(queue.receive(completed, false).is_none());
+        }
+        assert_eq!(queue.in_flight, 1);
+        while queue.can_send(1) {
+            let completed = request(&mut queue);
+            assert!(queue.receive(completed, false).is_none());
+        }
+        assert_eq!(queue.replies.len(), 96);
+        assert!(queue.replies.next(false).is_none());
+        assert!(queue.receive(first, false).is_none());
+        for index in 0..96 {
+            let Some(Completed::Batch(slot, response)) = queue.replies.next(false) else { panic!() };
+            assert_eq!(slot.item, index);
+            assert_eq!(response.raw.unwrap(), format!("The sensor records sample {index}."));
+        }
+        assert!(queue.can_send(0));
+        let Completed::Batch(slot, _) = request(&mut queue) else { panic!() };
+        assert_eq!(slot.item, 96);
+    }
+
+    #[test]
+    fn reading_parallel_cross_page_retry_reuses_one_position_and_preserves_following_prompt() {
+        let mut queue = BatchQueue::new(vec![work(&[
+            "We collect samples. The result depends on", "the applied pressure. The experiment continues.",
+        ])], 6, true);
+        let mut sent = (0..3).map(|_| request(&mut queue)).collect::<Vec<_>>();
+        assert!(queue.next("role", "zh", &[]).is_none());
+        while let Some(completed) = sent.pop() {
+            assert!(queue.receive(completed, false).is_none());
+        }
+        let Some(Completed::Batch(first, _)) = queue.replies.next(false) else { panic!() };
+        let work = queue.active.get_mut(&first.batch).unwrap();
+        let PassageFlow::Planned(plan) = &mut work.flow else { panic!() };
+        plan.advance_item();
+        let Some(Completed::Batch(middle, reply)) = queue.replies.next(false) else { panic!() };
+        assert_eq!(middle.item, plan.review_index());
+        assert_eq!(middle.tokens, plan.pending_tokens());
+        assert!(reply.request.text.contains("cross_page_sentence"));
+        assert_eq!(reply.raw.as_deref(), Some("The result depends on the applied pressure."));
+        let original = reply.request.text;
+        let work = queue.active.remove(&middle.batch).unwrap();
+        queue.retry(work, middle, original.clone());
+        let resend = request(&mut queue);
+        assert!(queue.replies.next(false).is_none());
+        assert!(queue.receive(resend, false).is_none());
+        let Some(Completed::Batch(retry, reply)) = queue.replies.next(false) else { panic!() };
+        assert_eq!((retry.item, retry.allow_resend, reply.request.text), (1, false, original));
+        let Some(Completed::Batch(last, reply)) = queue.replies.next(false) else { panic!() };
+        assert_eq!(last.item, 2);
+        assert_eq!(reply.raw.as_deref(), Some("The experiment continues."));
+        assert_eq!(queue.in_flight, 0);
+    }
+
+    #[test]
+    fn reading_late_repair_uses_the_pending_sentence_instead_of_the_tail_slot() {
+        let mut queue = BatchQueue::new(vec![work(&[
+            "We collect the samples and measure", "the total pressure. The cell is dry.",
+        ])], 6, true);
+        let first = request(&mut queue);
+        let tail = request(&mut queue);
+        assert!(queue.receive(tail, false).is_none());
+        assert!(queue.receive(first, false).is_none());
+        let Some(Completed::Batch(crossing, original)) = queue.replies.next(false) else { panic!() };
+        let Some(Completed::Batch(last, _)) = queue.replies.next(false) else { panic!() };
+        let work = queue.active.remove(&last.batch).unwrap();
+        queue.retry(work, last, original.request.text);
+        let Completed::Batch(retry, response) = request(&mut queue) else { panic!() };
+        assert_eq!((retry.item, retry.tokens, retry.allow_resend), (crossing.item, crossing.tokens, false));
+        assert!(response.request.text.contains("cross_page_sentence"));
+    }
+
+    #[test]
+    fn reading_parallel_one_worker_retries_before_the_next_sentence() {
+        let mut queue = BatchQueue::new(vec![work(&["We collect samples. The experiment continues."])], 1, true);
+        let first = request(&mut queue);
+        assert!(!queue.can_send(1));
+        assert!(queue.receive(first, false).is_none());
+        assert!(!queue.can_send(0));
+        let Some(Completed::Batch(slot, reply)) = queue.replies.next(false) else { panic!() };
+        let work = queue.active.remove(&slot.batch).unwrap();
+        queue.retry(work, slot, reply.request.text);
+        let retry = request(&mut queue);
+        assert!(queue.receive(retry, false).is_none());
+        let Some(Completed::Batch(slot, _)) = queue.replies.next(false) else { panic!() };
+        assert_eq!((slot.item, slot.allow_resend), (0, false));
+        let PassageFlow::Planned(plan) = &mut queue.active.get_mut(&slot.batch).unwrap().flow else { panic!() };
+        plan.advance_item();
+        let Completed::Batch(last, _) = request(&mut queue) else { panic!() };
+        assert_eq!((last.item, last.allow_resend), (1, true));
+    }
 }
 
 fn py_error(error: impl std::fmt::Display) -> PyErr {
@@ -177,6 +656,12 @@ impl BatchFailure {
 
     fn repair_instruction(&self) -> Option<String> {
         match self {
+            Self::Reply(OutputError::InvalidReference) => Some("Translate only this entry's title. Keep its own subject and the direction of the action. Do not borrow wording from other entries. Keep the original fields and values.".into()),
+            Self::Reply(OutputError::UntranslatedProse) => Some("Translate all prose in the supplied sentence. Do not repeat its English wording in the translation.".into()),
+            Self::Reply(OutputError::IncompleteRelation) => Some("Translate the complete sentence, including its main conclusion, the scope of negation, both sides of comparisons, and any conditions or exceptions. Keep the original direction of every relationship.".into()),
+            Self::Reply(OutputError::MissingMember) => Some("Preserve each defined abbreviation alongside its full form and include all members of the enumeration. Keep the supplied terminology.".into()),
+            Self::Reply(OutputError::RepeatedTranslation) => Some("Translate this source independently. Preserve its distinct subject and meaning without copying a neighboring translation.".into()),
+            Self::Reply(OutputError::RepetitiveOutput) => Some("Translate the source once. Do not generate repeated sequences absent from the source.".into()),
             Self::Reply(OutputError::MissingFormula) => Some("The previous reply omitted a protected value. Copy each complete protected span from this item exactly once, preserving its ID and contents. Keep every occurrence even when values match.".into()),
             Self::Reply(OutputError::DuplicateMarker | OutputError::InvalidStyle) => Some("The previous reply repeated or damaged a marker. Use each source ID exactly once. Keep each styled phrase in one complete pair of tags. Leave unstyled text outside those tags.".into()),
             Self::Reply(OutputError::DuplicateInlineValue) => Some("The previous reply repeated a protected value outside its tags. Use only the complete protected span for that occurrence.".into()),
@@ -227,6 +712,20 @@ impl BodyResponse {
         }
     }
 
+    fn checked_reply<'a>(
+        &self,
+        read_only: &ReadOnlyMath,
+        input: &ordinary_stage::TranslateInput,
+        text: Option<&'a str>,
+    ) -> Result<&'a str, BatchFailure> {
+        let output = match &self.raw {
+            None => return Err(BatchFailure::RequestRejected),
+            Some(_) => text.ok_or(BatchFailure::Reply(OutputError::Unassigned))?,
+        };
+        read_only.check(input, output).map_err(BatchFailure::Reply)?;
+        Ok(output)
+    }
+
     fn tracking(&self) -> ordinary_stage::LlmTracking {
         ordinary_stage::LlmTracking {
             input: self.request.text.clone(),
@@ -239,9 +738,15 @@ impl BodyResponse {
 struct TermCheck<'terms> {
     glossaries: &'terms [Glossary],
     auto_name: &'terms str,
+    review: Option<ReadingReview>,
 }
 
 impl TermCheck<'_> {
+    fn prose_issue(&self, job: &ordinary::Job, input: &ordinary_stage::TranslateInput, output: &str) -> Option<OutputError> {
+        if !job.reading_text() { return None; }
+        self.review.as_ref()?.issue(job, input, output, self.glossaries)
+    }
+
     fn applies_to(&self, job: &ordinary::Job) -> bool {
         let use_automatic = stage::is_caption(job.layout_label.as_deref()) || job.tracker_unicode.contains(['(', '（']);
         !job.is_reference() && self.glossaries.iter().any(|glossary| use_automatic || glossary.name != self.auto_name)
@@ -282,6 +787,18 @@ impl AppliedJob {
         slot: &mut ordinary_stage::ParagraphTracking,
         terms: Option<&TermCheck<'_>>,
     ) -> PyResult<Self> {
+        Self::apply(job, input, reply, None, document, slot, terms)
+    }
+
+    fn apply(
+        job: &ordinary::Job,
+        input: &ordinary_stage::TranslateInput,
+        reply: Result<&str, BatchFailure>,
+        mut parsed: Option<ParsedOutput<'static>>,
+        document: &StylesAndFormulasIrDocument,
+        slot: &mut ordinary_stage::ParagraphTracking,
+        terms: Option<&TermCheck<'_>>,
+    ) -> PyResult<Self> {
         let mut parts = Vec::new();
         let (output, mut error) = match reply {
             Ok(text) => (Some(text), None),
@@ -294,12 +811,19 @@ impl AppliedJob {
                 continue;
             }
             let src = &document.pages()[page].paragraphs()[paragraph];
-            let (mut applied, failure) = apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?;
+            let (mut applied, failure) = match parsed.take() {
+                Some(parsed) => apply_parsed_output(src, input, parsed, TranslationPath::LlmOnly, slot)?,
+                None => apply_output(src, input, text.as_deref(), TranslationPath::LlmOnly, slot)?,
+            };
             if let AppliedParagraph::Translated { text: accepted, .. } = &applied {
                 if !job.is_reference() && text.as_deref() != Some(accepted) {
                     corrected = Some(accepted.clone());
                 }
-                if let Some(entry) = terms.and_then(|terms| terms.missing(job, input, accepted)) {
+                if let Some(issue) = terms.and_then(|t| t.prose_issue(job, input, accepted)) {
+                    error = Some(BatchFailure::Reply(issue));
+                    applied = AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText);
+                    slot.output = None;
+                } else if let Some(entry) = terms.and_then(|terms| terms.missing(job, input, accepted)) {
                     error = Some(BatchFailure::MissingGlossaryTerm(entry.clone()));
                     applied = AppliedParagraph::Passthrough(PassthroughReason::NoTranslatedText);
                     slot.output = None;
@@ -356,6 +880,7 @@ fn pages_and_jobs(
     allow_rich: bool,
     min_text_length: usize,
     translate_references: bool,
+    preserve_cover_authors: bool,
 ) -> PyResult<(
     Vec<Vec<stage::ParagraphFacts>>,
     Vec<ordinary::Job>,
@@ -377,6 +902,7 @@ fn pages_and_jobs(
         min_text_length,
         true,
         translate_references,
+        preserve_cover_authors,
     )?;
     let mut pages = page_lengths
         .iter()
@@ -508,6 +1034,43 @@ async fn translate_byline(
     })
 }
 
+fn caption_with_fixed_panels(job: &ordinary::Job, paragraphs: &[babeldoc_ir::StylesAndFormulasParagraph]) -> bool {
+    use babeldoc_ir::{ParagraphOrigin::DocumentText, StylesAndFormulasParagraphContent::Formula};
+    use babeldoc_pipeline_stages::translation::paragraph_helpers::is_cid_text;
+
+    if job.layout_label.as_deref() != Some("caption_prose") {
+        return false;
+    }
+    let head = &paragraphs[job.paragraph];
+    let Some(tail) = paragraphs.get(job.paragraph + 1) else { return false };
+    let (DocumentText { layout_id, .. }, DocumentText { layout_id: next, raw_layout_label, .. }) =
+        (head.origin(), tail.origin()) else { return false };
+    if layout_id != next || head.scope() != tail.scope() || raw_layout_label != "source_note" {
+        return false;
+    }
+    let Some((lead, suffix)) = head.unicode().as_deref().zip(tail.unicode().as_deref()) else {
+        return false;
+    };
+    if !lead.trim_end().ends_with(char::is_alphabetic) {
+        return false;
+    }
+    let panels = suffix.trim_start();
+    let mut markers = panels.match_indices('(').filter_map(|(offset, _)| {
+        let [_, letter, b')', ..] = panels.as_bytes()[offset..] else { return None };
+        (letter.is_ascii_alphabetic() && (offset == 0 || panels[..offset].ends_with(char::is_whitespace)))
+            .then_some((offset, letter.to_ascii_lowercase()))
+    });
+    let (Some((0, first)), Some((second_at, second))) = (markers.next(), markers.next()) else {
+        return false;
+    };
+    let starts_with_cids = |offset| {
+        let mut values = panels[offset + 3..].split_inclusive(')');
+        (0..2).all(|_| values.next().is_some_and(|s| is_cid_text(s.trim_start())))
+    };
+    second == first + 1 && starts_with_cids(0) && starts_with_cids(second_at)
+        && tail.content().iter().filter(|part| matches!(part, Formula { .. })).nth(1).is_some()
+}
+
 /// Run a complete LLM-only stage on `StylesAndFormulasIrDocument -> TranslationIrDocument`.
 #[allow(clippy::too_many_arguments)]
 pub fn process(
@@ -560,6 +1123,14 @@ pub fn process(
         .getattr("disable_rich_text_translate")?
         .extract::<bool>()?;
     let min_length = config.getattr("min_text_length")?.extract::<usize>()?;
+    let lang = config.getattr("lang_out")?.extract::<String>()?;
+    let check_prose = ordinary::english_to_chinese(config, &lang)?;
+    let translate_authors = author_names::chinese(&lang)
+        && config
+            .getattr("translate_author_names")
+            .and_then(|value| value.extract::<bool>())
+            .unwrap_or(false);
+    let first_part = config.getattr("_capture_part_index")?.extract::<usize>()? == 0;
     let (mut facts, mut jobs, page_lengths) = pages_and_jobs(
         &document,
         &root,
@@ -571,6 +1142,7 @@ pub fn process(
             .getattr("translate_references")
             .and_then(|value| value.extract::<bool>())
             .unwrap_or(false),
+        first_part && !translate_authors,
     )?;
     let edges = config.getattr("source_selection_edges")?.extract::<stage::SelectionEdges>()?;
     for (page_index, page) in document.pages().iter().enumerate() {
@@ -585,15 +1157,8 @@ pub fn process(
     });
     let cross_title = initial_first.or_else(|| first_title.clone());
     let cross_recent = initial_recent.or(first_title);
-    let lang = config.getattr("lang_out")?.extract::<String>()?;
     let retry_unchanged = author_names::chinese(&lang)
         && !config.getattr("disable_same_text_fallback")?.extract::<bool>()?;
-    let translate_authors = author_names::chinese(&lang)
-        && config
-            .getattr("translate_author_names")
-            .and_then(|value| value.extract::<bool>())
-            .unwrap_or(false);
-    let first_part = config.getattr("_capture_part_index")?.extract::<usize>()? == 0;
     let byline = if first_part
         && document
             .pages()
@@ -621,7 +1186,6 @@ pub fn process(
             jobs[*index].preserved = Some(PassthroughReason::AuthorLine);
         }
     }
-    let plans = stage::plan_body_batches(&facts, min_length, byline.as_ref());
     let workers = config
         .getattr("pool_max_workers")?
         .extract::<usize>()?
@@ -660,10 +1224,14 @@ pub fn process(
         0
     };
     let roles = ordinary_stage::role_block(custom.as_deref(), &lang);
+    let review = check_prose.then(|| ReadingReview::new(true, &jobs));
     let mut by_id = HashMap::new();
     for job in jobs {
         by_id.insert((job.page, job.paragraph), job);
     }
+    let plans = stage::plan_body_requests(&facts, min_length, byline.as_ref(), |id| {
+        check_prose && by_id[&(id.page, id.index)].reading_text()
+    });
     let mut works = Vec::new();
     let mut tracking = stage::DocumentTracking::new(&page_lengths);
     let mut kind_offsets = HashMap::<stage::GroupKind, usize>::new();
@@ -686,7 +1254,11 @@ pub fn process(
                 skipped_count += 1;
                 continue;
             }
-            let label = job.layout_label.clone();
+            let label = if caption_with_fixed_panels(job, document.pages()[job.page].paragraphs()) {
+                Some("caption_prose:fixed_math_panels".into())
+            } else {
+                job.layout_label.clone()
+            };
             glossary_sources.push(job.glossary_text(input));
             json_items.push(stage::RequestRow {
                 input: input.text.clone(), layout_label: label, math_context: job.math_context.clone(),
@@ -705,6 +1277,7 @@ pub fn process(
             &selection_edges,
             joined,
             min_length,
+            check_prose,
         ) {
             Some(mut plan) => {
                 plan.prepare_formulas(&mut document, &work_jobs);
@@ -718,11 +1291,9 @@ pub fn process(
                 batch.token_count = work_jobs.iter().filter(|job| {
                     job.input.as_ref().is_some_and(|input| job.meets_min_length(&input.text, min_length))
                 }).map(|job| job.token_count).sum();
-                PassageFlow::Separate
+                PassageFlow::Separate(None)
             }
         };
-        let has_list_items = json_items.iter().any(|item| is_list_item(item.layout_label.as_deref()));
-        let serialized = stage::batch_json(&json_items);
         let first = work_jobs.first();
         let last = work_jobs.last();
         let (title_value, local_title_value) = if batch.kind == stage::GroupKind::Page {
@@ -740,17 +1311,14 @@ pub fn process(
         });
         let title_value = title_value.filter(outside_batch);
         let local_title_value = local_title_value.filter(outside_batch);
-        let title = title_value.map(|(id, text)| (id.as_str(), text.as_str()));
-        let local_title = local_title_value.map(|(id, text)| (id.as_str(), text.as_str()));
-        let prompt = stage::render_batch_prompt(
+        let prompt = batch_prompt(
+            &json_items,
             &ordinary::prompt_roles(&roles, work_jobs.iter().any(|job| job.algorithm_row)),
             &lang,
-            &serialized,
             &matching_text,
-            title,
-            local_title,
+            title_value,
+            local_title_value,
             &glossaries,
-            has_list_items,
         );
         let title_context = title_value.cloned();
         let local_title_context = local_title_value.cloned();
@@ -774,7 +1342,6 @@ pub fn process(
             input_count: json_items.len(),
             tracker_group: group,
             skipped_count,
-            allow_resend: true,
             flow,
         });
     }
@@ -782,6 +1349,9 @@ pub fn process(
         .iter()
         .flat_map(|work| work.batch.paragraphs.iter().copied())
         .collect::<HashSet<_>>();
+    if check_prose {
+        works.sort_by_key(|work| (work.jobs[0].page, work.jobs[0].paragraph));
+    }
     let pre_skipped = facts
         .iter()
         .enumerate()
@@ -821,14 +1391,9 @@ pub fn process(
         a_service,
         stage::STAGE_NAME,
         workers,
-        root.clone(),
-    ));
-    let pool_b = Arc::new(TranslatorPoolPair::new(
-        b_service,
-        stage::STAGE_NAME,
-        workers,
         root,
     ));
+    let pool_b = Arc::new(pool_a.repair_pool(b_service));
     let source_doc = &document;
     // The legacy return tuple records accepted batches, dispatched single
     // fallbacks and total dispatched batches. Cache hits do not make requests.
@@ -866,12 +1431,10 @@ pub fn process(
                 // to overlap model latency without enqueuing every page or cloning the plan.
                 let mut tasks = tokio::task::JoinSet::new();
                 let requests = BodyRequests::default();
-                let terms = TermCheck { glossaries: &glossaries, auto_name: &auto_name };
-                let mut pending = VecDeque::from(works);
+                let terms = TermCheck { glossaries: &glossaries, auto_name: &auto_name, review };
+                let mut queue = BatchQueue::new(works, workers, check_prose);
                 let mut repairing = HashMap::<usize, PendingBatch>::new();
                 let page_number = |index: usize| page_offset + u64::from(source_doc.pages()[index].page_number().0) + 1;
-                let window = workers.saturating_mul(2);
-                let mut batches_in_flight = 0;
                 if let Some(args) = author_request {
                     let pool = Arc::clone(&pool_b);
                     let flag = flag.clone();
@@ -884,53 +1447,42 @@ pub fn process(
                 loop {
                     flag.checkpoint()?;
                     // Reserve a second window for repairs so that new batches keep moving.
-                    while !requests.stopped() && batches_in_flight < window && tasks.len() < window.saturating_mul(2) {
-                        let Some(mut work) = pending.pop_front() else { break };
+                    while !requests.stopped() && queue.can_send(tasks.len()) {
                         flag.checkpoint()?;
-                        if work.input_count == 0 {
-                            if let PassageFlow::Planned(plan) = &mut work.flow {
-                                let context = passage::PassageContext {
-                                    jobs: &work.jobs,
-                                    document: source_doc,
-                                    batch: &work.batch,
-                                    tracker_group: work.tracker_group,
-                                    terms: &terms,
-                                    write_tracking,
-                                    mapper: native_mapper,
-                                    lang: &lang,
-                                    page_offset,
-                                    retry_unchanged,
-                                };
-                                for result in plan.preserve_unsubmitted(
-                                    &context,
-                                    &mut result_tracking,
-                                )? {
-                                    result.publish(source_doc, &mut applied, drafts.as_ref())?;
+                        let (slot, prompt) = match queue.next(&roles, &lang, &glossaries) {
+                            None => break,
+                            Some(Dispatch::Request(slot, prompt)) => (slot, prompt),
+                            Some(Dispatch::Unsubmitted(mut work)) => {
+                                if let PassageFlow::Planned(plan) = &mut work.flow {
+                                    let context = passage::PassageContext {
+                                        jobs: &work.jobs, document: source_doc, batch: &work.batch,
+                                        tracker_group: work.tracker_group, terms: &terms, write_tracking,
+                                        mapper: native_mapper, lang: &lang, page_offset, retry_unchanged,
+                                    };
+                                    for result in plan.preserve_unsubmitted(&context, &mut result_tracking)? {
+                                        result.publish(source_doc, &mut applied, drafts.as_ref())?;
+                                    }
                                 }
+                                if work.skipped_count > 0 {
+                                    progress
+                                        .report(work.skipped_count as u64, None)
+                                        .map_err(|e| e.into_python())?;
+                                }
+                                continue;
                             }
-                            if work.skipped_count > 0 {
-                                progress
-                                    .report(work.skipped_count as u64, None)
-                                    .map_err(|e| e.into_python())?;
-                            }
-                            continue;
-                        }
-                        let req_flag = flag.clone();
-                        let request = BodyRequest {
-                            kind: "batch",
-                            text: work.prompt.clone(),
                         };
-                        let args = request.args(work.batch.token_count)?;
+                        let req_flag = flag.clone();
+                        let request = BodyRequest { kind: "batch", text: prompt };
+                        let args = request.args(slot.tokens)?;
                         let pool = Arc::clone(&pool_a);
                         let requests = requests.clone();
-                        batches_in_flight += 1;
                         tasks.spawn(async move {
                             let response = requests
                                 .request(
                                     &pool,
-                                    format!("llm-only:{}", work.batch.id),
+                                    format!("llm-only:{}", slot.batch),
                                     args,
-                                    1_048_576 - work.batch.token_count as i64,
+                                    1_048_576 - slot.tokens as i64,
                                     move || !req_flag.is_cancelled(),
                                     false,
                                 )
@@ -943,17 +1495,22 @@ pub fn process(
                                     return Err(py_error(error));
                                 }
                             };
-                            Ok(Completed::Batch(work, response))
+                            Ok(Completed::Batch(slot, response))
                         });
                     }
-                    let Some(joined) = tasks.join_next().await else {
-                        break;
+                    let completion = if let Some(ready) = queue.replies.next(tasks.is_empty()) {
+                        ready
+                    } else {
+                        let Some(joined) = tasks.join_next().await else { break };
+                        flag.checkpoint()?;
+                        let Some(completed) = queue.receive(joined.map_err(py_error)??, requests.stopped()) else { continue };
+                        completed
                     };
-                    let (mut work, response) = match joined.map_err(py_error)?? {
+                    let (mut work, slot, response) = match completion {
                         Completed::Stopped => continue,
-                        Completed::Batch(work, response) => {
-                            batches_in_flight -= 1;
-                            (work, response)
+                        Completed::Batch(slot, response) => {
+                            let work = queue.active.remove(&slot.batch).unwrap();
+                            (work, slot, response)
                         }
                         Completed::Authors(names) => {
                             *author_result = names;
@@ -963,7 +1520,7 @@ pub fn process(
                             continue;
                         }
                         Completed::Done(repair, mut response) => {
-                            let Repair { job, input, tracker, batch, pos, previous, request } = repair;
+                            let Repair { job, input, tracker, batch, pos, previous, conflict, request } = repair;
                             let slot = tracker.slot(&mut result_tracking);
                             if write_tracking {
                                 slot.llm_translate_trackers.push(response.tracking());
@@ -971,6 +1528,15 @@ pub fn process(
                             let read_only = ReadOnlyMath::from_contexts(request.context.as_ref());
                             let reply = response.raw.as_deref().ok_or(BatchFailure::RequestRejected)
                                 .and_then(|text| read_only.check(&input, text).map(|()| text).map_err(BatchFailure::Reply));
+                            let reply = reply.and_then(|text| {
+                                if let Some(conflict) = conflict
+                                    && let Some(revised) = job.title_text(text)
+                                    && conflict.still_misplaced(&revised)
+                                {
+                                    return Err(BatchFailure::Reply(OutputError::InvalidReference));
+                                }
+                                Ok(text)
+                            });
                             let mut result = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
                             let accepted = result.error.is_none();
                             log::warn!(target: "babeldoc.translation",
@@ -1010,43 +1576,69 @@ pub fn process(
                     if !response.hit {
                         counters_out.2.fetch_add(1, Ordering::Relaxed);
                     }
-                    if response.can_resend && work.allow_resend && !requests.stopped() {
+                    if response.can_resend && slot.allow_resend && !requests.stopped() {
                         log::warn!(target: "babeldoc.translation",
                             "batch={} stage=batch reason=http_400 resend=true module=transport", work.batch.id);
-                        work.allow_resend = false;
-                        pending.push_front(work);
+                        queue.retry(work, slot, response.request.text);
                         continue;
                     }
-                    if let PassageFlow::Planned(plan) = &mut work.flow {
-                        let context = passage::PassageContext {
-                            jobs: &work.jobs, document: source_doc, batch: &work.batch,
-                            tracker_group: work.tracker_group, terms: &terms, write_tracking,
-                            mapper: native_mapper, lang: &lang, page_offset, retry_unchanged,
-                        };
-                        match plan.receive(&context, &mut result_tracking, &response, requests.stopped())? {
-                            passage::Decision::Retry(prompt) => {
-                                work.prompt = prompt;
-                                work.batch.token_count = plan.pending_tokens();
-                                work.allow_resend = false;
-                                pending.push_front(work);
+                    let prepared = match &mut work.flow {
+                        PassageFlow::Separate(prepared) => prepared.take(),
+                        PassageFlow::Planned(plan) => {
+                            if requests.stopped() && !plan.resume_review(slot.item) {
+                                queue.active.insert(slot.batch, work);
                                 continue;
                             }
-                            passage::Decision::Publish { results, accepted } => {
-                                let passage_drafts = drafts.as_ref().filter(|_| !plan.moved_formulas());
-                                for result in results {
-                                    result.publish(source_doc, &mut applied, passage_drafts)?;
+                            let context = passage::PassageContext {
+                                jobs: &work.jobs, document: source_doc, batch: &work.batch,
+                                tracker_group: work.tracker_group, terms: &terms, write_tracking,
+                                mapper: native_mapper, lang: &lang, page_offset, retry_unchanged,
+                            };
+                            match plan.receive(&context, &mut result_tracking, response, requests.stopped())? {
+                                passage::Decision::NextItem => {
+                                    plan.advance_item();
+                                    queue.active.insert(slot.batch, work);
+                                    continue;
                                 }
-                                if accepted && (!response.hit || plan.repaired()) {
-                                    if !response.hit { counters_out.0.fetch_add(1, Ordering::Relaxed); }
-                                    plan.cache(response).finish(&translator_service)?;
+                                passage::Decision::Retry(prompt) => {
+                                    queue.retry(work, slot, prompt);
+                                    continue;
+                                }
+                                passage::Decision::Publish { results, cacheable } => {
+                                    let passage_drafts = drafts.as_ref().filter(|_| !plan.moved_formulas());
+                                    for result in results {
+                                        result.publish(source_doc, &mut applied, passage_drafts)?;
+                                    }
+                                    if cacheable {
+                                        for complete in plan.cache() {
+                                            if !complete.response.hit { counters_out.0.fetch_add(1, Ordering::Relaxed); }
+                                            complete.finish(&translator_service)?;
+                                        }
+                                    }
                                 }
                             }
+                            progress.report(work.jobs.len() as u64, None).map_err(|error| error.into_python())?;
+                            continue;
                         }
-                        progress.report(work.jobs.len() as u64, None).map_err(|error| error.into_python())?;
-                        continue;
-                    }
-                    let mut outputs = response.batch_outputs(work.input_count);
-                    let read_only = ReadOnlyMath::from_contexts(work.jobs.iter().filter_map(|job| job.math_context.as_ref()));
+                    };
+                    let (mut outputs, mut prepared, read_only) = match prepared {
+                        Some(prepared) => (prepared.outputs, Some(prepared.parsed), None),
+                        None => {
+                            let read_only = ReadOnlyMath::from_contexts(work.jobs.iter().filter_map(|job| job.math_context.as_ref()));
+                            (response.batch_outputs(work.input_count), None, Some(read_only))
+                        }
+                    };
+                    let mut conflicts = if check_prose && work.jobs.iter().any(ordinary::Job::is_reference) {
+                        let inputs = work.jobs.iter().filter_map(|job| {
+                            let input = job.input.as_ref()?;
+                            job.meets_min_length(&input.text, min_length).then_some((job, &input.text))
+                        });
+                        title::misplaced(inputs.zip(&outputs).enumerate().filter_map(|(pos, ((job, source), reply))| {
+                            Some((pos, job.title_text(source)?, job.title_text(reply.as_deref()?)?))
+                        }))
+                    } else {
+                        HashMap::new()
+                    };
                     let mut submitted = outputs.iter_mut().enumerate();
                     let mut cacheable = true;
                     let batch = work.batch.id;
@@ -1075,14 +1667,14 @@ pub fn process(
                         if write_tracking {
                             slot.llm_translate_trackers.push(response.tracking());
                         }
-                        let reply = match &response.raw {
-                            None => Err(BatchFailure::RequestRejected),
-                            Some(_) => text.as_deref().ok_or(BatchFailure::Reply(OutputError::Unassigned)),
-                        }.and_then(|output| {
-                            read_only.check(&input, output).map_err(BatchFailure::Reply)?;
-                            Ok(output)
-                        });
-                        let mut previous = AppliedJob::parse(&job, &input, reply, source_doc, slot, Some(&terms))?;
+                        let conflict = conflicts.remove(&pos);
+                        let (reply, parsed) = match prepared.take() {
+                            _ if conflict.is_some() => (Err(BatchFailure::Reply(OutputError::InvalidReference)), None),
+                            Some(Ok(parsed)) => (Ok(text.as_deref().unwrap()), Some(parsed)),
+                            Some(Err(issue)) => (Err(issue), None),
+                            None => (response.checked_reply(read_only.as_ref().unwrap(), &input, text.as_deref()), None),
+                        };
+                        let mut previous = AppliedJob::apply(&job, &input, reply, parsed, source_doc, slot, Some(&terms))?;
                         let Some(issue) = &previous.error else {
                             if let Some(corrected) = previous.corrected.take() {
                                 *text = Some(corrected);
@@ -1147,6 +1739,7 @@ pub fn process(
                         let flag = flag.clone();
                         let fallback_calls = Arc::clone(&counters_out.1);
                         let token_count = request.tokens();
+                        if check_prose && job.reading_text() { queue.replies.expect(0, &job); }
                         tasks.spawn(async move {
                             let value = match requests
                                 .request(
@@ -1170,7 +1763,7 @@ pub fn process(
                             if !response.hit {
                                 fallback_calls.fetch_add(1, Ordering::Relaxed);
                             }
-                            Ok(Completed::Done(Repair { job, input, tracker, batch, pos, previous, request }, response))
+                            Ok(Completed::Done(Repair { job, input, tracker, batch, pos, previous, conflict, request }, response))
                         });
                     }
                     if cacheable {

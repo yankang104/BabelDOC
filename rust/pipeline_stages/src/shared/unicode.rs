@@ -131,6 +131,10 @@ fn compose(codepoints: Vec<u32>) -> Vec<u32> {
     output
 }
 
+pub(crate) fn negated_symbol(base: char) -> Option<char> {
+    char::from_u32(compose_pair(base as u32, 0x338)?)
+}
+
 fn compose_pair(first: u32, second: u32) -> Option<u32> {
     // Unicode 15.1 algorithmic Hangul composition.
     const L_BASE: u32 = 0x1100;

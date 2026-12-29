@@ -615,6 +615,7 @@ struct ScopeFonts {
 }
 struct Parser {
     pdf: Pdf,
+    soft_hyphens: HashSet<(u32, i64)>,
     config: Config,
     graphic_states: ir::GraphicStatePool,
     doc_fonts: ir::FontPool,
@@ -677,6 +678,10 @@ pub struct Parsed {
 }
 /// Serial page lifecycle shared by the harness and product adapter.
 pub trait ParseObserver {
+    fn structure_warning(&mut self, message: &str) {
+        log::warn!(target: "babeldoc.parser", "{message}");
+    }
+
     fn resource_limits_disabled(&mut self) -> Result<()> {
         log::warn!(target: "babeldoc.parser", "{}", lopdf::resource::DISABLED_WARNING);
         Ok(())
@@ -698,6 +703,18 @@ pub trait ParseObserver {
 struct NoObserver;
 impl ParseObserver for NoObserver {}
 
+fn report_structure_error(
+    observer: &mut impl ParseObserver,
+    location: std::fmt::Arguments<'_>,
+    error: lopdf::Error,
+) -> lopdf::Result<()> {
+    if error.is_decode_limit() || matches!(error, lopdf::Error::IO(_)) {
+        return Err(error);
+    }
+    observer.structure_warning(&format!("{location}: {error}. Keeping original characters."));
+    Ok(())
+}
+
 pub fn parse(path: impl AsRef<Path>, config: Config) -> Result<Parsed> {
     parse_observed(path, config, &mut NoObserver)
 }
@@ -711,6 +728,7 @@ pub fn parse_observed(
         observer.resource_limits_disabled()?;
     }
     let policy = if config.disable_parser_resource_limits { Policy::disabled() } else { Policy::default() };
+    let mut soft_hyphens = HashSet::new();
     let pdf = Pdf::load_with_object_loader(
         path,
         lopdf::LoadOptions {
@@ -718,21 +736,22 @@ pub fn parse_observed(
             parser_policy: Some(policy),
             ..Default::default()
         },
-        |reader| page_access::load_selected(reader, config.pages.as_deref()),
+        |reader| page_access::load_selected(reader, config.pages.as_deref(), &mut soft_hyphens, observer),
     )
     .map_err(|e| if e.is_resource_limit() { e.into() } else { Error::new("FileDataError", e.to_string()) })?;
     let diagnostics = pdf.parser_diagnostics;
-    parse_loaded_with_diagnostics(pdf, config, observer, diagnostics)
+    parse_loaded_with_diagnostics(pdf, config, observer, diagnostics, soft_hyphens)
 }
 #[cfg(test)]
 fn parse_loaded(pdf: Pdf, config: Config, observer: &mut impl ParseObserver) -> Result<Parsed> {
-    parse_loaded_with_diagnostics(pdf, config, observer, ParserDiagnostics::default())
+    parse_loaded_with_diagnostics(pdf, config, observer, ParserDiagnostics::default(), HashSet::new())
 }
 fn parse_loaded_with_diagnostics(
     pdf: Pdf,
     config: Config,
     observer: &mut impl ParseObserver,
     diagnostics: ParserDiagnostics,
+    soft_hyphens: HashSet<(u32, i64)>,
 ) -> Result<Parsed> {
     #[cfg(feature = "memory-profile")]
     {
@@ -768,6 +787,7 @@ fn parse_loaded_with_diagnostics(
     }
     let mut p = Parser {
         pdf,
+        soft_hyphens,
         config,
         graphic_states: ir::GraphicStatePool::new(),
         doc_fonts: ir::FontPool::new(),
@@ -997,6 +1017,7 @@ impl Parser {
                 &mut expansion,
                 0,
                 None,
+                observer,
             ).map_err(|e| e.at_page(n))?;
             self.check_overprinted_equals();
             let ocr_signals = self.ocr_tracker.page_signals();
@@ -1379,6 +1400,41 @@ impl Parser {
         })
     }
 
+    fn marked_soft_hyphen(&self, property: &Token, resources: &Object, page_stream: bool) -> lopdf::Result<bool> {
+        let mcid = match property {
+            Token::Dict(entries) => {
+                let get = |name: &str| entries.iter().find(|(key, _)| key == name)
+                    .map(|(_, value)| value)
+                    .filter(|v| !matches!(v, Token::Word(word) if word == "null"));
+                match get("ActualText") {
+                    Some(Token::Str(bytes, _)) => return Ok(page_access::soft_hyphen_text(bytes)),
+                    None => {}
+                    _ => return Err(lopdf::Error::Syntax("/ActualText must be a string".into())),
+                }
+                match get("MCID") {
+                    Some(Token::Int(id)) => *id,
+                    None => return Ok(false),
+                    _ => return Err(lopdf::Error::Syntax("/MCID must be an integer".into())),
+                }
+            }
+            Token::Name(name) => {
+                let properties = self.pdf.dereference(resources)?.1.as_dict()?
+                    .get_deref(b"Properties", &self.pdf)?.as_dict()?
+                    .get_deref(&tokens::decode_name_bytes(name), &self.pdf)?.as_dict()?;
+                match properties.get_deref(b"ActualText", &self.pdf) {
+                    Err(lopdf::Error::DictKey(_)) | Ok(Object::Null) => {}
+                    actual => return Ok(page_access::soft_hyphen_text(actual?.as_str()?)),
+                }
+                match properties.get_deref(b"MCID", &self.pdf) {
+                    Err(lopdf::Error::DictKey(_)) | Ok(Object::Null) => return Ok(false),
+                    id => id?.as_i64()?,
+                }
+            }
+            _ => return Ok(false),
+        };
+        Ok(page_stream && self.soft_hyphens.contains(&(self.page_object_id.0, mcid)))
+    }
+
     fn scope(
         &mut self,
         data: &[u8],
@@ -1391,6 +1447,7 @@ impl Parser {
         expansion: &mut expansion::Expansion,
         depth: usize,
         source: Option<(usize, ObjectId)>,
+        observer: &mut impl ParseObserver,
     ) -> Result<()> {
         // Validate the complete stream before execution, preserving tokenizer
         // failure precedence, without keeping every operation beside the IR.
@@ -1411,6 +1468,7 @@ impl Parser {
         let mut primitive = None;
         let mut pending = None;
         let mut buffered = Vec::new();
+        let mut marked_content = Vec::new();
         let mut text_ops = Vec::new();
         let mut clip_text = false;
         let mut clip_ctm = ID;
@@ -1924,6 +1982,7 @@ impl Parser {
                                     expansion,
                                     depth + 1,
                                     Some((target, id)),
+                                    observer,
                                 )?;
                                 self.available_fonts = parent_available;
                                 let [a, b, c, d, e, f] = combined;
@@ -1980,10 +2039,41 @@ impl Parser {
                         );
                     }
                 }
-                "MP" | "DP" | "BMC" | "BDC" | "EMC" | "BX" | "EX" => {}
+                "BMC" => marked_content.push(None),
+                "BDC" => {
+                    let soft = if let Some(property) = args.get(1) {
+                        match self.marked_soft_hyphen(property, resources, depth == 0) {
+                            Ok(soft) => soft,
+                            Err(error) => {
+                                let property = match property {
+                                    Token::Name(name) => format!("/Properties /{name}"),
+                                    _ => "inline dictionary".into(),
+                                };
+                                let object = source.map_or(self.page_object_id.0, |(_, id)| id.0);
+                                report_structure_error(observer, format_args!(
+                                    "page {} object {object} BDC {property}", self.page_number.0 + 1
+                                ), error)?;
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    marked_content.push(soft.then_some(self.render + 1));
+                }
+                "EMC" => {
+                    if let Some(Some(expected)) = marked_content.pop()
+                        && expected == self.render
+                        && let Some(projection::Buffered::Char { order, decode: Some(text), .. }) = buffered.last_mut()
+                        && *order == expected && text == "-"
+                    {
+                        *text = "\u{ad}".into();
+                    }
+                }
+                "MP" | "DP" | "BX" | "EX" => {}
                 _ => return Err(Error::new("UnsupportedOperatorError", op)),
             }
-            if buffered.len() >= 2048 {
+            if buffered.len() >= 2048 && !marked_content.contains(&Some(self.render)) {
                 self.flush(&mut buffered, expansion)?
             }
         }

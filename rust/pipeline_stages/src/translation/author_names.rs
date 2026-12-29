@@ -140,7 +140,11 @@ fn parse_row(text: &str, view: &str) -> Option<Vec<Name>> {
 
 pub(crate) fn biography_name(text: &str) -> Option<Range<usize>> {
     static BIO: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"received (?:the |a |his |her )(?:[BMD]\.|Ph\.|degree|bachelor|master|doctor)|was born in ").unwrap()
+        Regex::new(concat!(
+            r"received (?:the |a |his |her )(?:[BMD]\.|Ph\.|degree|bachelor|master|doctor)|was born in ",
+            r"|graduated\s+(?:with|from)\s+",
+            r"|,\s*(?:photograph\s+and\s+)?biography\s+(?:(?:is|are|was|were)\s+)?not\s+available\b",
+        )).unwrap()
     });
     let prefix = text[..BIO.find(text)?.start()].trim_end();
     let name = PERSON.captures(prefix)?.name("name")?;
@@ -188,6 +192,40 @@ fn article_title(paragraph: &ParagraphFacts) -> bool {
                 && text.chars().any(char::is_alphabetic)
                 && !SECTION_NUMBER.is_match(text)
         })
+}
+
+pub fn matching_cover_rows(cover: &[ParagraphFacts], title_index: usize, article: &Byline) -> Vec<usize> {
+    let names = article.rows.iter().flat_map(|(_, row)| row.iter().map(|name| name.source.as_str()))
+        .collect::<Vec<_>>();
+    let matches_author = |source: &str| {
+        if names.contains(&source) { return true; }
+        let Some((initial, surname)) = source.split_once(' ') else { return false };
+        let initial = initial.trim_end_matches('.');
+        initial.chars().count() == 1 && names.iter().filter(|name| {
+            name.starts_with(initial) && name.split_once(' ').is_some_and(|(_, family)| family == surname)
+        }).count() == 1
+    };
+    let mut rows = Vec::new();
+    for (index, row) in cover.iter().enumerate().skip(title_index + 1) {
+        let Some(raw) = row.unicode.as_deref() else { break };
+        let label = row.layout_label.as_deref().unwrap_or_default();
+        if row.title || row.invisible_metadata || !(candidate_label(label) || label == "affiliation") { break; }
+        let text = raw.trim();
+        if biography_name(text).is_some() { break; }
+        if AFFILIATION.is_match(text) {
+            if let Some(first_word) = names.iter().find_map(|name| {
+                text.strip_prefix(name)?.strip_prefix(char::is_whitespace)?.split_whitespace().next()
+            }) {
+                if first_word.starts_with(char::is_lowercase) && !AFFILIATION.is_match(first_word) { break; }
+                rows.push(index);
+            }
+        } else if parse_row(text, text).is_some_and(|line| line.iter().all(|name| matches_author(&name.source))) {
+            rows.push(index);
+        } else {
+            break;
+        }
+    }
+    rows
 }
 
 pub fn reading_byline<'a>(
@@ -390,6 +428,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_cover_matches_only_confirmed_names_within_the_header() {
+        let facts = |lines: &[&str]| lines.iter().enumerate().map(|(i, text)| ParagraphFacts {
+            title: i == 0, unicode: Some(text.to_string()), debug_id: Some(i.to_string()),
+            layout_label: Some("plain text".into()), ..Default::default()
+        }).collect::<Vec<_>>();
+        let cover = facts(&["Light in optical fibers", "Qian Wang", "Gerald Farrell Coastal University",
+            "W. Yan", "Study Overview", "Qian Wang"]);
+        for (authors, expected) in [
+            ("Qian Wang, Gerald Farrell, and Wei Yan", vec![1, 2, 3]),
+            ("Qian Wang, Gerald Farrell, Wei Yan, and Wen Yan", vec![1, 2]),
+            ("Qian Wang, Gerald Farrell, and Ming Yan", vec![1, 2]),
+        ] {
+            let article = facts(&["Light in optical fibers", authors, "Abstract"]);
+            let byline = detect(&article, |_| None).unwrap();
+            assert_eq!(matching_cover_rows(&cover, 0, &byline), expected);
+        }
+        let article = facts(&["Tidal flow modelling", "Nora Bell and Iris Cole", "Abstract"]);
+        let byline = detect(&article, |_| None).unwrap();
+        for prose in [
+            "Iris Cole received a degree from Coastal University.",
+            "Iris Cole graduated with an honours degree from Coastal University.",
+            "Iris Cole, photograph and biography not available at the time of publication.",
+            "Iris Cole led a field study at Coastal University.",
+        ] {
+            let cover = facts(&["Tidal flow modelling", "Nora Bell Coastal University", prose, "Iris Cole"]);
+            assert_eq!(matching_cover_rows(&cover, 0, &byline), [1], "{prose}");
+        }
+    }
+
+    #[test]
     fn reading_scope_keeps_multicolumn_contacts_local_and_preserves_article_content() {
         let page = [
             "2D and 3D Reconstruction of Tidal Flow",
@@ -459,8 +527,15 @@ mod tests {
         assert_eq!(biography_name("J. Mohanrajreceived the B.Tech. degree"), Some(0..11));
         assert_eq!(biography_name("Sunny Chugh was born in India"), Some(0..11));
         assert_eq!(biography_name("The receiver received the signal"), None);
+        let graduation = "Inés Cruz graduated with an honours degree from Coastal University.";
+        let unavailable = "Alex Reed, photograph and biography not available at the time of publication.";
+        assert_eq!(biography_name(graduation), Some(0.."Inés Cruz".len()));
+        assert_eq!(biography_name(unavailable), Some(0.."Alex Reed".len()));
+        assert_eq!(biography_name("Alex Reedgraduated from Coastal University."), Some(0..9));
+        assert_eq!(biography_name("The students graduated with an honours degree."), None);
+        assert_eq!(biography_name("Alex Reed, photograph and biography are included below."), None);
         let page = ["A realistic article title", "S. Sridevi, and J. Mohanraj",
-            "S. Sridevi received a degree from Anna University, India."]
+            "S. Sridevi received a degree from Anna University, India.", graduation, unavailable]
             .into_iter().enumerate().map(|(index, text)| ParagraphFacts {
                 title: index == 0,
                 debug_id: Some(index.to_string()),
@@ -471,6 +546,9 @@ mod tests {
         let group = detect(&page, |_| None).unwrap();
         assert_eq!(group.rows.len(), 1);
         assert_eq!(group.rows[0].0, 1);
+        let batches = crate::translation::llm_only::plan_batches(&[page], 1);
+        let submitted = batches.iter().flat_map(|batch| batch.paragraphs.iter().map(|id| id.index));
+        assert_eq!(submitted.collect::<Vec<_>>(), [0, 2, 3, 4]);
     }
 
     #[test]

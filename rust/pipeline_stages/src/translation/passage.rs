@@ -1,4 +1,4 @@
-use super::paragraph_helpers::period_ends_sentence;
+use super::paragraph_helpers::{caption_body, period_ends_sentence};
 use super::ordinary::{
     InputPlaceholder, MarkerRanges, OutputError, TranslateInput, unchanged_output,
 };
@@ -178,7 +178,8 @@ impl PassageItem {
 
 fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
     let text = &input.text;
-    let mut visible = String::with_capacity(text.len());
+    let visible = visible_text(input);
+    let mut visible_start = 0;
     let mut cursor = 0;
     let mut start = 0;
     let mut ranges = Vec::new();
@@ -192,13 +193,12 @@ fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
             }
             None => text.len(),
         };
-        let visible_start = visible.len();
-        visible.push_str(&text[cursor..end]);
         for (offset, stop) in text[cursor..end].match_indices(['.', '!', '?', '。', '！', '？'])
         {
             let position = cursor + offset;
             let tail = &text[position + stop.len()..];
-            if position < start || (stop == "." && !period_ends_sentence(&visible[..visible_start + offset], tail)) {
+            let at = visible_start + offset;
+            if position < start || (stop == "." && !period_ends_sentence(&visible[..at], &visible[at + 1..])) {
                 continue;
             }
             let next = tail
@@ -212,15 +212,16 @@ fn sentence_ranges(input: &TranslateInput) -> Vec<Range<usize>> {
                 start = boundary;
             }
         }
+        visible_start += end - cursor;
         if let Some(marker) = marker {
             cursor = end + marker.opening().len();
             match marker {
                 InputPlaceholder::Rich(style) => {
                     let content = style.content_after_opening(&text[cursor..]).expect("paired input style");
-                    visible.push_str(content);
+                    visible_start += content.len();
                     cursor += content.len() + style.right.len();
                 }
-                InputPlaceholder::Formula(_) => visible.push('\u{fffc}'),
+                InputPlaceholder::Formula(_) => visible_start += '\u{fffc}'.len_utf8(),
             }
         }
     }
@@ -257,6 +258,21 @@ fn visible_text(input: &TranslateInput) -> String {
         }
     }
     visible
+}
+
+fn independent_sentence(input: &TranslateInput) -> bool {
+    let text = input.unmarked_text(&input.text);
+    if super::ordinary::english_prose(&text) {
+        return true;
+    }
+    let body = caption_body(&text).unwrap_or(&text).trim().trim_matches(['“', '”', '‘', '’', '"', '\'']);
+    let Some(clause) = body.strip_suffix(['.', '!', '?', '。', '！', '？']) else { return false };
+    let Some((subject, predicate)) = clause.split_once(char::is_whitespace) else { return false };
+    let predicate = predicate.trim_start();
+    !matches!(subject, "A" | "An" | "The")
+        && subject.starts_with(|c: char| c.is_ascii_uppercase())
+        && subject.bytes().all(|c| c.is_ascii_alphabetic())
+        && predicate.len() > 1 && predicate.bytes().all(|c| c.is_ascii_lowercase())
 }
 
 fn complete_end(input: &TranslateInput) -> bool {
@@ -313,6 +329,15 @@ pub fn plan_passage_at_selection_edges(
     unselected_page_before: bool,
     unselected_page_after: bool,
 ) -> Vec<PassageItem> {
+    plan_body_passage(inputs, unselected_page_before, unselected_page_after, false)
+}
+
+pub fn plan_body_passage(
+    inputs: &[&TranslateInput],
+    unselected_page_before: bool,
+    unselected_page_after: bool,
+    separate_sentences: bool,
+) -> Vec<PassageItem> {
     let mut items: Vec<PassageItem> = Vec::new();
     for (fragment, input) in inputs.iter().enumerate() {
         let sentences = sentence_ranges(input);
@@ -348,6 +373,9 @@ pub fn plan_passage_at_selection_edges(
                         && previous.sources[0].fragment == fragment
                         && previous.submitted == submitted
                         && previous.input.placeholders.len() + protected.len() <= MARKER_BUDGET
+                        && !(separate_sentences && submitted
+                            && independent_sentence(&previous.input)
+                            && independent_sentence(&source_input))
                 });
             if !continuation && !can_extend {
                 items.push(empty_item());
@@ -421,6 +449,18 @@ mod tests {
             placeholders: Vec::new(),
             original_tokens: Vec::new(),
         }
+    }
+
+    #[test]
+    fn independent_body_sentences_keep_physical_owners_and_abbreviations() {
+        let first = plain("The voltage appears in Fig. 3. The sensor remains stable. We used");
+        let last = plain("a calibrated detector. We report the final reading.");
+        let parts = plan_body_passage(&[&first, &last], false, false, true);
+        assert_eq!(parts.iter().map(|p| p.input.text.as_str()).collect::<Vec<_>>(), [
+            "The voltage appears in Fig. 3.", "The sensor remains stable.", "We used a calibrated detector.", "We report the final reading.",
+        ]);
+        assert_eq!(parts[2].sources.len(), 2);
+        assert_eq!(plan_body_passage(&[&first, &last], false, false, false).len(), 3);
     }
 
     #[test]

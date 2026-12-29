@@ -105,8 +105,14 @@ pub(crate) fn period_ends_sentence(before: &str, after: &str) -> bool {
         .rsplit(|character: char| !character.is_alphabetic() && character != '.')
         .next()
         .unwrap();
-    if is_dotted_initialism(word) {
+    if word.len() <= 3 && word.starts_with(|c: char| c.is_ascii_uppercase())
+        && after.split_once('.').is_some_and(|(part, _)| short_initial(part))
+    {
         return false;
+    }
+    if is_dotted_initialism(word) {
+        return word.split('.').any(|part| part.len() > 1)
+            && after.trim_start().starts_with(|c: char| c.is_ascii_uppercase());
     }
     if word.len() == 1 && word.starts_with(|character: char| character.is_ascii_uppercase()) {
         return false;
@@ -139,23 +145,25 @@ pub(crate) fn period_ends_sentence(before: &str, after: &str) -> bool {
     )
 }
 
+fn short_initial(part: &str) -> bool {
+    (1..=3).contains(&part.len()) && part.as_bytes()[0].is_ascii_uppercase()
+        && part.as_bytes()[1..].iter().all(u8::is_ascii_lowercase)
+}
+
 fn is_dotted_initialism(word: &str) -> bool {
-    let mut parts = word.split('.');
-    let mut count = 0;
-    for part in &mut parts {
-        if part.len() != 1 || !part.as_bytes()[0].is_ascii_alphabetic() {
-            return false;
-        }
-        count += 1;
-    }
-    count >= 2
+    word.contains('.') && word.split('.').any(|part| part.len() == 1)
+        && word.split('.').all(|part| short_initial(part) || part.len() == 1 && part.is_ascii())
 }
 
 pub fn caption_heading(text: &str) -> bool {
+    caption_body(text).is_some()
+}
+
+pub(super) fn caption_body(text: &str) -> Option<&str> {
     static CAPTION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)^\s*(?:fig(?:ure)?\.?|table|图|表)\s*(?:[0-9]+[a-z]?|[ivxlcdm]+)\s*[:.：。]").unwrap()
     });
-    CAPTION.is_match(text)
+    CAPTION.find(text).map(|heading| &text[heading.end()..])
 }
 
 /// A physical break is weak evidence. Require prose on both sides and a

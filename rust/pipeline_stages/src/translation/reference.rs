@@ -1,5 +1,7 @@
 //! Metadata, fragment markers, and link normalization for bibliography entries.
 
+pub mod title;
+
 use regex::Regex;
 use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
@@ -47,13 +49,16 @@ static REFERENCE_NUMBER: LazyLock<Regex> =
 
 fn author_prefix(entry: &str) -> Option<&str> {
     static AUTHORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        let name = r"\p{Lu}[\p{L}\p{M}’'–-]+";
-        let surname = format!(r"(?:\p{{Ll}}+[ ’'])*{name}");
+        let name = r"\p{Lu}[\p{L}\p{M}’'`´–-]+";
+        let particles = r"(?:\p{Ll}+[ ’'])*";
+        let surname = format!(r"{particles}{name}");
         let initials = r"(?:\p{Lu}\.(?:-\p{Lu}\.)?\s*)+";
-        let inverted = format!(r"{surname},\s*{initials}");
+        let accented = r"\p{Lu}[\p{L}]*\s*[\p{M}´`¨][\p{L}\p{M}’'–-]+";
+        let suffix = r"(?:,\s*(?:Jr\.|Sr\.|(?:II|III|IV)\b))?";
+        let inverted = format!(r"{particles}(?:{name}\s+)?(?:{name}|{accented}),\s*{initials}{suffix}");
         let first = format!(r"{initials}{surname}");
-        let compact = format!(r"{surname}\s+[A-Z]{{1,5}}");
-        let full = format!(r"(?:{name}\s+|\p{{Lu}}\.?\s+)+{name}");
+        let compact = format!(r"{surname}\s+[A-Z](?:[ -]?[A-Z]){{0,4}}");
+        let full = format!(r"(?:{name}\s+|\p{{Lu}}\.?\s+)+(?:de |van |von |da |der |del )*{name}");
         let join = r"(?:\s*[,;]\s*(?:(?:&|and)\s+)?|\s+(?:and|&)\s+)";
         let more = r"(?:,?\s*et\s+al)?";
         [
@@ -61,12 +66,125 @@ fn author_prefix(entry: &str) -> Option<&str> {
             format!(r"^{first}(?:{join}{first})*{more}[.,]"),
             // Parse full names first. In “Diederik P. Kingma and Jimmy Ba.”
             // the first period is a middle initial, not the author boundary.
-            format!(r"^{full}(?:{join}{full})+{more}[.,]"),
-            format!(r"^{compact}(?:{join}{compact})+{more}\."),
-            format!(r"^{compact},?\s*et\s+al\.|^{surname}\s+[A-Z]{{2,5}}\."),
+            format!(r"^{full}(?:{join}(?:,\s*)?{full})+(?:,\s*{name},?\s+et\s+al\.|{more}[.,])"),
+            format!(r"^{compact}(?:{join}{compact}(?:\s+\p{{Ll}}+)?)+{more}\."),
+            format!(r"^{full}{more}[.,]"),
+            format!(r"^{compact}{more}\."),
         ].iter().map(|pattern| Regex::new(pattern).unwrap()).collect()
     });
     AUTHORS.iter().find_map(|pattern| pattern.find(entry).map(|m| m.as_str()))
+}
+
+static REFERENCE_METADATA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)https?://|www\.|\b(?:doi\s*:|10\.\d{4,9}/|vol\.|pp?\.|no\.|isbn\b|arxiv\s*:)").unwrap()
+});
+
+fn after_authors(entry: &str) -> Option<(&str, bool, bool)> {
+    static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\((?:18|19|20)\d{2}[a-z]?\)\.\s*").unwrap());
+    let authors = author_prefix(entry)?;
+    let rest = entry[authors.len()..].trim_start();
+    let comma = authors.trim_end().ends_with(',') || rest.starts_with(',');
+    let colon = rest.starts_with(':');
+    let mut rest = rest.trim_start_matches([':', ',']).trim_start();
+    if let Some(year) = YEAR.find(rest) {
+        rest = &rest[year.end()..];
+    }
+    Some((rest, comma, colon))
+}
+
+fn publication_boundary(rest: &str, comma: bool, colon: bool) -> Option<usize> {
+    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+").unwrap());
+    static IN_VENUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+[Ii]n:\s+\p{L}").unwrap());
+    static COMMA_VENUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:in[:\s]|[^,]*\d|[^,]+,\s*(?:\(?\d|vol\.|no\.|pp?\.))").unwrap()
+    });
+    static DATED_CONFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:19|20)\d{2}\s+(?:\d{1,3}(?:st|nd|rd|th)\s+)?(?:[\p{L}-]+\s+){0,5}(?:conference|symposium|workshop|congress)\b").unwrap()
+    });
+    static PREPRINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i),\s*(?:19|20)\d{2}[a-z]?,\s*(?:arxiv\b|https?://(?:dx\.)?doi\.org/10\.|doi:\s*10\.)").unwrap()
+    });
+    static BOOK_VOLUME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i),?\s+vol\.\s*\d+[.,]\s+\p{L}[^;]*\b(?:18|19|20)\d{2}\b").unwrap()
+    });
+    static PUBLICATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i);\s*\p{L}[^,:;]+:\s*[^;]+,\s*\d{4}\b|,\s*pages?\s+\d+[-–—]\d+\.\s+\p{L}.*\b\d{4}\b|,\s*\d{4}\.\s+https?://").unwrap()
+    });
+    static TERMINAL_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r",?\s+\((?:18|19|20)\d{2}[a-z]?\)\.?$").unwrap()
+    });
+    static JOURNAL_OR_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\p{Ll}[\p{L}-]+\s+\d+\(\d+\),\s*\d|^(?:[\w-]+\.)+[a-z]{2,},\s*\d{4}\b").unwrap()
+    });
+    let delimiter = if comma { rest.find(',') } else { SENTENCE.find(rest).map(|m| m.start()) };
+    let before_delimiter = |end: usize| delimiter.is_none_or(|first| end <= first);
+    if comma {
+        let preprint = PREPRINT.find(rest);
+        if let Some(field) = preprint.or_else(|| BOOK_VOLUME.find(rest)) {
+            let title = &rest[..field.start()];
+            if (preprint.is_some() && before_delimiter(field.start()))
+                || (title.contains(':') && title.contains(", and "))
+            {
+                return Some(field.start());
+            }
+        }
+    } else {
+        let mut publication = PUBLICATION.find(rest);
+        if colon && publication.is_none() {
+            publication = BOOK_VOLUME.find(rest).or_else(|| TERMINAL_YEAR.find(rest));
+        }
+        if let Some(field) = publication.filter(|m| before_delimiter(m.start())) {
+            return Some(field.start());
+        }
+    }
+    let mut boundary = delimiter?;
+    if !comma && let Some(field) = IN_VENUE.find(rest) && field.start() > boundary {
+        let continuation = rest[boundary + 1..field.start()].trim();
+        if SENTENCE.split(continuation).all(|sentence| {
+            descriptive_title(sentence)
+                && !sentence.contains(char::is_numeric)
+                && sentence.split_whitespace().next_back().is_some_and(|word| word.starts_with(char::is_lowercase))
+        }) {
+            boundary = field.start();
+        }
+    }
+    let venue = rest[boundary + 1..].trim_start();
+    if colon && (venue.starts_with("https://") || venue.starts_with("http://")) && TERMINAL_YEAR.is_match(venue) {
+        return Some(boundary);
+    }
+    if !(venue.starts_with(char::is_uppercase) || venue.starts_with("in ")
+        || venue.starts_with("in:") || venue.starts_with("arXiv") || DATED_CONFERENCE.is_match(venue)
+        || JOURNAL_OR_DOMAIN.is_match(venue))
+        || !venue.contains(|ch: char| ch.is_ascii_digit())
+        || REFERENCE_METADATA.find(venue).is_some_and(|m| m.start() == 0)
+        || (comma && !COMMA_VENUE.is_match(venue))
+    {
+        return None;
+    }
+    Some(boundary + usize::from(rest[boundary..].starts_with(['?', '!'])))
+}
+
+fn descriptive_title(title: &str) -> bool {
+    static AUTHOR_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\p{Lu}\.\s|\bet al\b|;|^\s*(?:&|and\s)").unwrap()
+    });
+    static JOURNAL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:journal of|transactions on)\s|\s\d+(?:\s*\(\d+\))+\s*$|\s\d+,\s*\d+[-–—]\d+$").unwrap()
+    });
+    title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).take(2).count() == 2
+        && !AUTHOR_FRAGMENT.is_match(title) && !JOURNAL_FIELD.is_match(title)
+}
+
+pub fn unresolved_reference_title(text: &str) -> bool {
+    let entry = REFERENCE_NUMBER.replace(text, "");
+    let Some((rest, _, _)) = after_authors(&entry) else { return false };
+    let rest = rest.trim_start_matches(['“', '"']);
+    let Some((title, publication)) = rest.split_once([',', '.', '?', '!']) else { return false };
+    descriptive_title(title)
+        && !REFERENCE_METADATA.is_match(title)
+        && publication.contains(|ch: char| ch.is_ascii_digit())
+        && !(title.ends_with(char::is_numeric) && publication.trim_start().starts_with(char::is_numeric))
+        && !REFERENCE_METADATA.find(publication.trim_start()).is_some_and(|m| m.start() == 0)
 }
 
 /// Return just the title's UTF-8 byte range in one natural-text citation.
@@ -75,23 +193,9 @@ pub fn reference_title_range(text: &str) -> Option<Range<usize>> {
     static ANOTHER_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\s\[\s*\d+\s*\]\s*\p{Lu}|(?:\.|\[CrossRef\]|\[PubMed\])\s+\d+[.)]\s+\p{Lu}").unwrap()
     });
-    static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\((?:18|19|20)\d{2}[a-z]?\)\.\s*").unwrap());
-    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+").unwrap());
-    static AUTHOR_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b\p{Lu}\.\s|\bet al\b|^\s*(?:;|&|and\s)").unwrap()
-    });
-    static COMMA_VENUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:in[:\s]|[^,]*\d|[^,]+,\s*(?:\(?\d|vol\.|no\.|pp?\.))").unwrap()
-    });
-    static DATED_CONFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:19|20)\d{2}\s+(?:\d{1,3}(?:st|nd|rd|th)\s+)?(?:[\p{L}-]+\s+){0,5}(?:conference|symposium|workshop|congress)\b").unwrap()
-    });
-    static METADATA: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)https?://|www\.|\b(?:doi\s*:|10\.\d{4,9}/|vol\.|pp?\.|no\.|isbn\b)").unwrap()
-    });
     let number = REFERENCE_NUMBER.find(text);
     let entry = number.map_or_else(|| text.trim_start(), |m| &text[m.end()..]);
-    if ANOTHER_ENTRY.is_match(entry) {
+    if ANOTHER_ENTRY.find_iter(entry).any(|m| !entry[..m.start()].ends_with("vol")) {
         return None;
     }
     let mut quotes = entry.match_indices(['“', '”', '"']);
@@ -106,37 +210,18 @@ pub fn reference_title_range(text: &str) -> Option<Range<usize>> {
         }
         (opening + left.len(), closing)
     } else {
-        let authors = author_prefix(entry)?;
-        let mut rest = entry[authors.len()..].trim_start();
-        let comma = authors.trim_end().ends_with(',') || rest.starts_with(',');
-        rest = rest.trim_start_matches([':', ',']).trim_start();
-        if let Some(year) = YEAR.find(rest) {
-            rest = &rest[year.end()..];
-        }
+        let (rest, comma, colon) = after_authors(entry)?;
         let start = entry.len() - rest.len();
-        let boundary = if comma {
-            rest.find(',')?
-        } else {
-            SENTENCE.find(rest)?.start()
-        };
-        let venue = rest[boundary + 1..].trim_start();
-        if !(venue.starts_with(char::is_uppercase) || venue.starts_with("in ")
-            || venue.starts_with("in:") || venue.starts_with("arXiv") || DATED_CONFERENCE.is_match(venue))
-            || !venue.contains(|ch: char| ch.is_ascii_digit())
-            || METADATA.find(venue).is_some_and(|m| m.start() == 0)
-            || (comma && !COMMA_VENUE.is_match(venue))
-            || AUTHOR_FRAGMENT.is_match(&rest[..boundary])
-            || rest[..boundary].split_whitespace().count() < 2
-        {
+        let boundary = publication_boundary(rest, comma, colon)?;
+        if !descriptive_title(&rest[..boundary]) {
             return None;
         }
-        let question = rest[boundary..].starts_with(['?', '!']);
-        (start, start + boundary + usize::from(question))
+        (start, start + boundary)
     };
     let title = entry[start..end].trim_start();
     let start = text.len() - entry.len() + end - title.len();
     let title = title.trim_end().trim_end_matches([',', '.', '，', '。']).trim_end();
-    if !title.chars().any(char::is_alphabetic) || METADATA.is_match(title) {
+    if !title.chars().any(char::is_alphabetic) || REFERENCE_METADATA.is_match(title) {
         return None;
     }
     Some(start..start + title.len())

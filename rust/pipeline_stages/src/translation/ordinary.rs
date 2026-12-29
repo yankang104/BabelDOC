@@ -703,6 +703,10 @@ impl TranslateInput {
         self.remove_markers(text, |_| " ")
     }
 
+    pub fn prose_with_boundaries(&self, text: &str) -> String {
+        self.remove_markers(text, |_| "\u{fffc}")
+    }
+
     pub(super) fn visible_text(&self) -> String {
         self.remove_markers(&self.text, |formula| &formula.source_chars)
     }
@@ -864,6 +868,11 @@ pub enum OutputError {
     InvalidReference,
     Unassigned,
     Unchanged { has_words: bool },
+    UntranslatedProse,
+    IncompleteRelation,
+    MissingMember,
+    RepeatedTranslation,
+    RepetitiveOutput,
     NoTranslatedText,
 }
 
@@ -883,6 +892,11 @@ impl OutputError {
             Self::InvalidReference => "invalid_reference",
             Self::Unassigned => "unassigned_id",
             Self::Unchanged { .. } => "unchanged",
+            Self::UntranslatedProse => "untranslated_prose",
+            Self::IncompleteRelation => "incomplete_relation",
+            Self::MissingMember => "missing_member",
+            Self::RepeatedTranslation => "repeated_translation",
+            Self::RepetitiveOutput => "repetitive_output",
             Self::NoTranslatedText => "no_translated_text",
         }
     }
@@ -944,17 +958,29 @@ fn bind_inline_tokens<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a, st
 
 /// Only recover objects whose identity and position are both known. The
 /// result still goes through the full marker, quantity and echo checks.
-fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a, str> {
+fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Result<Cow<'a, str>, OutputFailure> {
     let mut text = bind_inline_tokens(input, output);
     if let Some(InputPlaceholder::Formula(marker)) = input.placeholders.first()
         && marker.is_list_marker
         && let Some((before, after)) = text.split_once(&marker.token)
-        && !before.trim().is_empty()
     {
         let (_, body) = input.text.split_once(&marker.token).unwrap();
-        let gap = &body[..body.len() - body.trim_start().len()];
-        let prose = format!("{before}{after}");
-        text = Cow::Owned(format!("{}{gap}{}", marker.token, prose.trim()));
+        let moved = !before.trim().is_empty();
+        if body.starts_with('.') && marker.source_chars.bytes().all(|c| c.is_ascii_digit()) {
+            if moved || !after.starts_with('.') || after.starts_with("..") {
+                return Err(OutputFailure::Marker { issue: OutputError::InvalidBreak, index: 0 });
+            }
+        } else if moved {
+            if let Some(number) = marker.source_chars.strip_suffix(['.', '．'])
+                && !number.is_empty()
+                && number.chars().all(|c| matches!(c, '0'..='9' | '０'..='９'))
+            {
+                return Err(OutputFailure::Marker { issue: OutputError::InvalidBreak, index: 0 });
+            }
+            let gap = &body[..body.len() - body.trim_start().len()];
+            let prose = format!("{before}{after}");
+            text = Cow::Owned(format!("{}{gap}{}", marker.token, prose.trim()));
+        }
     }
     for pair in input.placeholders.windows(2) {
         let InputPlaceholder::Rich(space) = &pair[1] else { continue };
@@ -992,7 +1018,7 @@ fn restore_output_markers<'a>(input: &TranslateInput, output: &'a str) -> Cow<'a
     {
         text = Cow::Owned(format!("{before}{}{after}", f.token));
     }
-    text
+    Ok(text)
 }
 
 pub fn parse_output(input: &TranslateInput, output: &str) -> Option<Vec<ParsedPart>> {
@@ -1069,7 +1095,7 @@ pub fn checked_output<'a>(
     if output.trim().is_empty() {
         return Err(OutputFailure::Reply(OutputError::Empty));
     }
-    let mut output = restore_output_markers(input, output);
+    let mut output = restore_output_markers(input, output)?;
     if output.contains("<r>") && !input.text.contains("<r>") {
         // Removing a spurious term wrapper must never repair a modified formula.
         marker_ranges(input, &output)?;
@@ -1337,7 +1363,25 @@ pub fn context_block(
 }
 
 pub const STAGE_NAME: &str = "Translate Paragraphs";
-pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> String {
+pub(super) fn translation_rules<'a>(
+    text: &str,
+    input: &str,
+    has_context: bool,
+    sources: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut has_title = false;
+    let mut ordered_title = false;
+    let mut has_prose = false;
+    for source in sources {
+        if let Some(parts) = super::reference::reference_parts(source) {
+            has_title |= !parts.is_empty();
+            ordered_title |= parts.iter().any(|part| {
+                part.matches("<f id=").count() + part.matches("<style id=").count() > 1
+            });
+        } else {
+            has_prose = true;
+        }
+    }
     let mut rules = vec![
         "Translate each complete sentence in context.",
         "In prose, translate relation symbols outside tags (<, >, =, ≤, ≥, etc.) into words, even beside a tagged number. Say the relation once and distinguish strict from inclusive comparisons. Preserve numeric signs, code, quoted literals and tag contents verbatim.",
@@ -1346,10 +1390,20 @@ pub(super) fn translation_rules(text: &str, input: &str, has_context: bool) -> S
         // Only real occurrences in the source should carry an id in the prompt.
         rules.push("Read each inline <f> block for meaning. Translate only the text outside it.");
         rules.push("Copy each complete formula block exactly once with its original id, text, spaces and entities. Equal values with different ids are separate occurrences. Never merge them or repeat their values outside the blocks.");
-        rules.push("Move complete formula blocks and styled phrases with their translated clauses within the same input item.");
+        if !ordered_title {
+            rules.push("Move complete formula blocks and styled phrases with their translated clauses within the same input item.");
+        } else if has_prose {
+            rules.push("Outside bibliography titles, move complete formula blocks and styled phrases with their translated clauses within the same input item.");
+        }
         if input.contains('\u{fffc}') || input.contains("\\ufffc") {
             rules.push("A block containing the object replacement character (U+FFFC) points to a formula stored in the PDF. Do not infer or spell out their contents.");
         }
+    }
+    if has_title {
+        rules.push("Translate each bibliography title from its own input only. Keep its subject, action and objects with the same entry ID and boundary fields.");
+    }
+    if ordered_title {
+        rules.push("Within each bibliography title fragment, keep protected values and style spans in source order. Rephrase the surrounding text so each value keeps its original role and modifies the same object. Never transfer text or markers between entries or fragments. Only two inline labels may change order together with their objects in a symmetric comparison or an explicit instrument-first translation. Never swap the instrument and the result.");
     }
     if has_context {
         rules.push("Use math_context for meaning only. Do not copy its contents.");
@@ -1612,7 +1666,9 @@ pub fn render_prompt(
     context_block: &str,
     text: &str,
 ) -> String {
-    let rules = translation_rules(text, text, context_block.contains("math_context = "));
+    let rules = translation_rules(
+        text, text, context_block.contains("math_context = "), std::iter::once(text),
+    );
     let values = [
         ("role_block", role_block),
         ("marker_rule", rules.as_str()),
@@ -1778,6 +1834,207 @@ pub fn unchanged_output(source: &str, output: &str) -> Option<OutputError> {
     }
     let has_words = has_translatable_words(source);
     (identical || has_words).then_some(OutputError::Unchanged { has_words })
+}
+
+pub fn english_prose(text: &str) -> bool {
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[A-Za-z]+(?:[-‐‑'][A-Za-z]+)*").unwrap()
+    });
+    let words = WORD.find_iter(text).map(|m| m.as_str()).filter(|w| w.len() > 1);
+    let mut count = 0;
+    let mut lower = 0;
+    for word in words {
+        count += 1;
+        lower += usize::from(!word.bytes().any(|c| c.is_ascii_uppercase()));
+        if count >= 3 && lower >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn copied_prose(source: &str, target: &str, glossaries: &[super::glossary::Glossary]) -> bool {
+    static PHRASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:https?://|www\.)[^\s\p{Han}]+|([A-Za-z]+(?:[\s\-‐‑']+[A-Za-z]+){2,})").unwrap()
+    });
+    let words = std::cell::OnceCell::new();
+    PHRASE.captures_iter(target).filter_map(|m| m.get(1)).any(|matched| {
+        let phrase = matched.as_str();
+        if !english_prose(phrase) || glossaries.iter().flat_map(|g| &g.entries)
+            .any(|entry| entry.target.eq_ignore_ascii_case(phrase))
+        {
+            return false;
+        }
+        let copied = prose_words(phrase).collect::<Vec<_>>();
+        words.get_or_init(|| prose_words(source).collect::<Vec<_>>()).windows(copied.len())
+            .any(|window| window.iter().zip(&copied).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    })
+}
+
+pub fn missing_member(source: &str, target: &str, glossaries: &[super::glossary::Glossary]) -> bool {
+    use std::sync::LazyLock;
+    use regex::Regex;
+
+    static TRIPLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b([A-Za-z]{2,})\s*,\s*([A-Za-z]{2,})\s*,?\s+(?:and|or)\s+([A-Za-z]{2,})[.!?]?\s*$"
+    ).unwrap());
+    static INTRODUCTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)^(?:as|in|on|by|for|to|if|when|with|after|before|without|given|during|at|from|although)\b"
+    ).unwrap());
+    let keeps_term = |term: &str| glossaries.iter().flat_map(|g| &g.entries).any(|entry| {
+        entry.source.eq_ignore_ascii_case(term) && !entry.target.is_empty() && target.contains(&entry.target)
+    });
+    let retains = |name: &str| target.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(name)) || keeps_term(name);
+    for found in super::glossary::abbreviations(source) {
+        let name = found.word.as_str();
+        let mut before = &source[..found.parentheses.start()];
+        if name.bytes().all(|c| c.is_ascii_uppercase()) && name.bytes().rev().all(|initial| {
+            let end = before.trim_end_matches(|c: char| c.is_whitespace() || c == '-');
+            before = end.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            end.as_bytes().get(before.len()).is_some_and(|c| c.to_ascii_uppercase() == initial)
+        }) && !retains(name) && !keeps_term(&source[before.len()..found.parentheses.end()]) {
+            return true;
+        }
+    }
+    let Some(list) = TRIPLE.captures(source) else { return false };
+    let members = [&list[1], &list[2], &list[3]];
+    let pair = target.trim_end_matches(['。', '.', '!', '！', '?', '？']);
+    let separators = ['、', '和', '与', '及', '或'];
+    if pair.matches(separators).count() != 1 || pair.contains([',', '，', '；', ';', '等', '类', '项', '者', '种']) {
+        return false;
+    }
+    if members.iter().all(|word| word.bytes().all(|c| c.is_ascii_uppercase())) {
+        return members.iter().filter(|word| retains(word)).count() == 2;
+    }
+    let prefix = source[..list.get(0).unwrap().start()].trim();
+    members.iter().all(|word| word.bytes().all(|c| c.is_ascii_lowercase()))
+        && (prefix.is_empty() || (2..=4).contains(&prefix.split_whitespace().count())
+            && !INTRODUCTION.is_match(prefix) && !prefix.contains([',', ';']))
+        && !keeps_term(list.get(0).unwrap().as_str().trim_end_matches(['.', '!', '?']))
+        && pair.split_once(separators).is_some_and(|(first, last)| {
+            (2..=4).contains(&last.trim().chars().count())
+                && first.trim().chars().count() >= last.trim().chars().count()
+        })
+}
+
+pub fn incomplete_relation(source: &str, target: &str) -> bool {
+    use std::sync::LazyLock;
+    use regex::Regex;
+
+    static NEGATED_PREDICATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:not|never|cannot|[a-z]+n['’]t|fail(?:s|ed)? to) (?:[a-z]+ly )?(?:outperform|exceed|surpass|improve|increase|decrease|converge|hold|detect|observe|find|identify|distinguish|resolve|change|reach|exist|apply|work|satisfy|achieve|differ|support|perform better|be detected|be observed|be distinguished)\b"
+    ).unwrap());
+    static NEGATIVE_OR_EQUIVALENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"[不未无没非免难否零]|缺乏|失效|失败|相当|相同|相近|一致|持平|等效|逊于|较差|更差|以下|低于.*(?:检测|检出|阈值|下限)|保持稳定|维持原状|[≤≯≠]"
+    ).unwrap());
+    static POSITIVE_COMPARISON: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"更胜|优于|胜过|占优|更好|领先|更强|超过|更佳"
+    ).unwrap());
+    static REVERSAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:decreas\w*|increas\w*|becomes? (?:smaller|larger))\b[^.!?]*\bthen (?:gradually )?(?:decreas\w*|increas\w*|becomes? (?:smaller|larger))\b"
+    ).unwrap());
+    static COMPARISON: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:(?:more|less) [a-z -]+ than|(?:higher|lower|better|worse|larger|smaller) than|outperform\w*|compared (?:with|to))\b"
+    ).unwrap());
+    static CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:only if|unless|provided that|given that|except (?:when|that|for)|as long as)\b"
+    ).unwrap());
+    let original = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = original.to_ascii_lowercase();
+    let target = target.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if let Some(negative) = NEGATED_PREDICATE.find(&source)
+        && !NEGATIVE_OR_EQUIVALENT.is_match(&target)
+    {
+        let object = original[negative.end()..].trim_start();
+        let reversed = negative.as_str().ends_with("outperform")
+            && POSITIVE_COMPARISON.find(&target).is_some_and(|predicate| {
+                let subject = &target[..predicate.start()];
+                subject.ends_with("后者") || subject.ends_with("对方")
+                    || object.starts_with("the new ") && subject.contains('新')
+                    || object.split(|c: char| !c.is_ascii_alphanumeric()).take(3)
+                        .any(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && subject.ends_with(name))
+            });
+        if !reversed {
+            return true;
+        }
+    }
+    if REVERSAL.is_match(&source) && !target.contains([ '型', '形', '反', '转', '折', '复' ]) {
+        let rise = target.contains(['增', '升', '涨', '大', '高', '扩']);
+        let fall = target.contains(['减', '降', '跌', '小', '低', '缩']);
+        if rise != fall && target.contains(['先', '初', '始', '后']) {
+            return true;
+        }
+    }
+    let clipped = target.chars().filter(|c| c.is_alphanumeric()).count() * 3 <= source.split_whitespace().count() * 2;
+    if CONDITION.is_match(&source) && clipped
+        && !target.contains(['若', '如', '当', '则', '才', '需', '须', '除', '时', '下', '限', '只', '件'])
+        && !["方可", "方能", "前提", "取决于"].iter().any(|word| target.contains(word))
+    {
+        return true;
+    }
+    if COMPARISON.is_match(&source) && clipped
+        && !target.contains(['比', '较', '于', '更', '胜', '优', '高', '低', '升', '降', '增', '减', '强', '弱', '倍', '超', '逊', '差', '同', '持', '等', '不', '未', '相', '<', '>'])
+    {
+        return true;
+    }
+    target.ends_with([',', '，', '、']) && source.ends_with(['.', '!', '?'])
+        && [" since ", " because ", " although ", " which ", " whereas ", " while "].iter().any(|link| source.contains(link))
+}
+
+fn longest_repetition(text: &str, minimum_length: usize) -> usize {
+    let chars = text.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()).collect::<Vec<_>>();
+    let mut longest = 0;
+    for period in 1..=24.min(chars.len() / 8) {
+        let length = minimum_length.max(8 * period);
+        let mut run = period;
+        for end in period..chars.len() {
+            if chars[end] != chars[end - period] {
+                run = period;
+                continue;
+            }
+            run += 1;
+            if run >= length && run / period > longest
+                && chars[end + 1 - period..=end].iter().any(|c| c.is_alphabetic())
+            {
+                longest = run / period;
+            }
+        }
+    }
+    longest
+}
+
+pub fn generated_loop(source: &str, target: &str) -> bool {
+    let repeats = longest_repetition(target, 16);
+    repeats > 0 && repeats > longest_repetition(source, 0)
+}
+
+#[test]
+fn generated_loops_require_long_repetition_absent_from_the_source() {
+    let panels = "(c), ".repeat(20);
+    assert!(generated_loop("Compare the two groups.", &format!("对比两组。{panels}结束")));
+    assert!(generated_loop("The fibers remain stable.", &"毛细".repeat(30)));
+    assert!(!generated_loop(&panels, &format!("图示 {panels}")));
+    let source = format!("Many {}remain.", "strong words ".repeat(20));
+    assert!(!generated_loop(&source, &format!("文{}文。", "加粗文".repeat(20))));
+    assert!(generated_loop(&source, &"加粗文".repeat(200)));
+    assert!(!generated_loop("The matrix contains zeros.", &"0, ".repeat(120)));
+    assert!(!generated_loop("Short caption.", &"不同条件下的比较。".repeat(3)));
+}
+
+#[test]
+fn copied_prose_distinguishes_body_text_from_names_and_markers() {
+    let formula = inline_placeholder("", 14, 1, "x", "The signal remains stable after calibration");
+    let input = prepare_translated_text(&[format!("The sensors compare meshes and voxel grids. {}", formula.token)], vec![InputPlaceholder::Formula(formula.clone())], vec![]);
+    let source = input.unmarked_text(&input.text);
+    assert!(copied_prose(&source, "比较 meshes and voxel grids。", &[]));
+    assert!(copied_prose("The sensor failed.", "记录。The sensor failed.", &[]));
+    assert!(!copied_prose(&source, &input.unmarked_text(&format!("传感器比较网格和体素。{}", formula.token)), &[]));
+    assert!(!copied_prose(&source, "图中使用 ReLU CNN and MLP。", &[]));
+    assert!(!copied_prose("See https://example.org/this-is-a-long-link", "见 https://example.org/this-is-a-long-link", &[]));
+    assert!(!copied_prose("A result for \u{fffc} in \u{fffc} and \u{fffc} and \u{fffc}.", "结果 for \u{fffc} in \u{fffc} and \u{fffc} and \u{fffc}.", &[]));
+    assert!(!english_prose("Institute of Optical Engineering"));
+    assert!(!english_prose("NA step-index MMF"));
 }
 
 /// Classify whether a post-processed translation response must passthrough instead of replacing source content.
@@ -2335,6 +2592,48 @@ mod tests {
     }
 
     #[test]
+    fn protected_title_order_follows_the_source_on_single_requests() {
+        for source in [
+            r#"<ref-part-0><ref-14/>Estimating <f id="82">24 ms</f> echoes from <f id="3">8 ms</f> pulses<ref-15/></ref-part-0>"#,
+            r#"<ref-part-0><ref-8/>A method for<ref-9/></ref-part-0><ref-part-1><ref-10/><style id='15'>recording</style> <f id="17">α</f> waves<ref-11/></ref-part-1>"#,
+            r#"<ref-part-0><ref-4/><style id='17'>Solar</style> and <style id='2'>tidal</style> energy<ref-5/></ref-part-0>"#,
+        ] {
+            let prompt = render_prompt("", "zh", "", "Preserve every marker exactly once.", source);
+            let rules = prompt.strip_suffix(source).unwrap();
+            assert_eq!(rules.matches("keep protected values and style spans in source order").count(), 1);
+            assert!(rules.contains("each value keeps its original role and modifies the same object"));
+            assert!(rules.contains("Never transfer text or markers between entries"));
+            assert!(!rules.contains("Move complete formula blocks"));
+            assert!(!rules.contains("<f id="));
+        }
+    }
+
+    #[test]
+    fn title_ownership_is_scoped_to_reference_inputs() {
+        let rule = "Translate each bibliography title from its own input only";
+        for (source, title) in [("A new approach", false), ("", false),
+            ("<ref-part-0><ref-0/>Winter storms<ref-1/></ref-part-0>", true)] {
+            assert_eq!(render_prompt("", "zh", "", "", source).contains(rule), title);
+        }
+    }
+
+    #[test]
+    fn protected_title_order_leaves_unrelated_single_requests_unchanged() {
+        let body = r#"Compare <f id="9">a</f> and <f id="2">b</f>."#;
+        let title = "<ref-part-0><ref-0/>Acoustic imaging<ref-1/></ref-part-0>";
+        for source in [
+            body,
+            title,
+            r#"<ref-part-0><ref-2/>Measuring <f id="3">R</f><ref-3/></ref-part-0>"#,
+            r#"<ref-part-0><ref-4/>Measuring <f id="3">R</f><ref-5/></ref-part-0><ref-part-1><ref-6/>with <f id="5">S</f><ref-7/></ref-part-1>"#,
+        ] {
+            let prompt = render_prompt("", "zh", "", "", source);
+            assert!(!prompt.contains("keep protected values and style spans in source order"));
+            assert_eq!(prompt.contains("Move complete formula blocks"), source.contains("<f id="));
+        }
+    }
+
+    #[test]
     fn prompt_keeps_formula_marker_identity_and_value_unchanged() {
         let source = r#"Use <f id="7">2D</f>."#;
         let prompt = render_prompt("", "zh", "", "", source);
@@ -2377,7 +2676,7 @@ mod tests {
             placeholders: vec![InputPlaceholder::Formula(left), InputPlaceholder::Formula(right)],
             original_tokens: vec![],
         };
-        assert!(translation_rules(&row.text, &row.text, false).contains("U+FFFC"));
+        assert!(translation_rules(&row.text, &row.text, false, std::iter::once(row.text.as_str())).contains("U+FFFC"));
         assert_eq!(parse_output(&row, &format!("比较{a}与{b}。")), Some(vec![
             ParsedPart::Text("比较".into()),
             ParsedPart::Formula { composition_index: 2 },
@@ -2504,6 +2803,76 @@ mod tests {
         ] {
             let failure = checked_output(&input, reply, true).unwrap_err();
             assert!(matches!(failure, OutputFailure::Marker { issue, index } if (issue, index) == (expected, position)));
+        }
+    }
+
+    #[test]
+    fn dotted_list_marker_rejects_moved_or_damaged_number_without_rewriting_prose() {
+        let mut marker = inline_placeholder("", 3336, 0, "2.", "2.");
+        marker.is_list_marker = true;
+        let input = TranslateInput {
+            text: r#"<f id="3336">2.</f> We would like to control the bandwidth of the NTK."#.into(),
+            placeholders: vec![InputPlaceholder::Formula(marker)],
+            original_tokens: vec![],
+        };
+        for invalid in [
+            r#"我们希望控制<f id="3336">2.</f>中NTK的带宽。"#,
+            r#"<f id="3336">2</f> 我们希望控制NTK的带宽。"#,
+            r#"<f id="3336">3.</f> 我们希望控制NTK的带宽。"#,
+            r#"我们希望控制NTK的带宽。"#,
+            r#"<f id="3336">2.</f> 我们希望控制<f id="3336">2.</f>中NTK的带宽。"#,
+        ] {
+            assert!(checked_output(&input, invalid, false).is_err(), "{invalid}");
+        }
+        let valid = r#"  <f id="3336">2.</f> 我们希望控制NTK的带宽。"#;
+        assert_eq!(checked_output(&input, valid, false).unwrap().0, valid);
+    }
+
+    #[test]
+    fn numbered_prose_preserves_the_leading_number_and_external_period() {
+        let mut marker = inline_placeholder("", 5, 0, "23", "23");
+        marker.is_list_marker = true;
+        let token = marker.token.clone();
+        let input = TranslateInput {
+            text: format!("{token}. Check the pressure."),
+            placeholders: vec![InputPlaceholder::Formula(marker)],
+            original_tokens: vec![],
+        };
+        let valid = format!("{token}. 检查压力。");
+        assert_eq!(checked_output(&input, &valid, false).unwrap().0, valid);
+        for invalid in [format!("{token} 检查压力。"), format!("检查{token}.压力。"), format!("{token}.. 检查压力。")] {
+            assert!(checked_output(&input, &invalid, false).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn dotted_list_marker_respects_full_width_digits_and_periods() {
+        for value in ["３．", "12．", "３.", "12."] {
+            let mut marker = inline_placeholder("", 1, 0, value, value);
+            marker.is_list_marker = true;
+            let moved = format!("检查{}样品", marker.token);
+            let leading = format!("{} 检查样品", marker.token);
+            let input = TranslateInput {
+                text: format!("{} Inspect the sample", marker.token),
+                placeholders: vec![InputPlaceholder::Formula(marker)],
+                original_tokens: vec![],
+            };
+            assert!(checked_output(&input, &moved, false).is_err(), "{value}");
+            assert_eq!(checked_output(&input, &leading, false).unwrap().0, leading);
+        }
+    }
+
+    #[test]
+    fn dotted_list_marker_does_not_pin_ordinary_numbers_or_formulas() {
+        for value in ["2.", "2", "2.1", "x²"] {
+            let marker = inline_placeholder("", 1, 0, value, value);
+            let reply = format!("此处使用{}。", marker.token);
+            let input = TranslateInput {
+                text: format!("{} is used here.", marker.token),
+                placeholders: vec![InputPlaceholder::Formula(marker)],
+                original_tokens: vec![],
+            };
+            assert_eq!(checked_output(&input, &reply, false).unwrap().0, reply);
         }
     }
 
