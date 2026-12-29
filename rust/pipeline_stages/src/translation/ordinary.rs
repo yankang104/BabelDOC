@@ -1369,19 +1369,9 @@ pub(super) fn translation_rules<'a>(
     has_context: bool,
     sources: impl Iterator<Item = &'a str>,
 ) -> String {
-    let mut has_title = false;
-    let mut ordered_title = false;
-    let mut has_prose = false;
-    for source in sources {
-        if let Some(parts) = super::reference::reference_parts(source) {
-            has_title |= !parts.is_empty();
-            ordered_title |= parts.iter().any(|part| {
-                part.matches("<f id=").count() + part.matches("<style id=").count() > 1
-            });
-        } else {
-            has_prose = true;
-        }
-    }
+    let has_title = sources.into_iter().any(|source| {
+        super::reference::reference_parts(source).is_some_and(|parts| !parts.is_empty())
+    });
     let mut rules = vec![
         "Translate each complete sentence in context.",
         "In prose, translate relation symbols outside tags (<, >, =, ≤, ≥, etc.) into words, even beside a tagged number. Say the relation once and distinguish strict from inclusive comparisons. Preserve numeric signs, code, quoted literals and tag contents verbatim.",
@@ -1390,20 +1380,13 @@ pub(super) fn translation_rules<'a>(
         // Only real occurrences in the source should carry an id in the prompt.
         rules.push("Read each inline <f> block for meaning. Translate only the text outside it.");
         rules.push("Copy each complete formula block exactly once with its original id, text, spaces and entities. Equal values with different ids are separate occurrences. Never merge them or repeat their values outside the blocks.");
-        if !ordered_title {
-            rules.push("Move complete formula blocks and styled phrases with their translated clauses within the same input item.");
-        } else if has_prose {
-            rules.push("Outside bibliography titles, move complete formula blocks and styled phrases with their translated clauses within the same input item.");
-        }
+        rules.push("Move complete formula blocks and styled phrases with their translated clauses within the same input item.");
         if input.contains('\u{fffc}') || input.contains("\\ufffc") {
             rules.push("A block containing the object replacement character (U+FFFC) points to a formula stored in the PDF. Do not infer or spell out their contents.");
         }
     }
     if has_title {
-        rules.push("Translate each bibliography title from its own input only. Keep its subject, action and objects with the same entry ID and boundary fields.");
-    }
-    if ordered_title {
-        rules.push("Within each bibliography title fragment, keep protected values and style spans in source order. Rephrase the surrounding text so each value keeps its original role and modifies the same object. Never transfer text or markers between entries or fragments. Only two inline labels may change order together with their objects in a symmetric comparison or an explicit instrument-first translation. Never swap the instrument and the result.");
+        rules.push("Translate each bibliography title from its own input only. Keep its subject, action and objects with the same entry ID and boundary fields. Within each title fragment, move complete protected objects and styled phrases with their translated clauses. Never transfer text or markers between entries or fragments.");
     }
     if has_context {
         rules.push("Use math_context for meaning only. Do not copy its contents.");
@@ -2592,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_title_order_follows_the_source_on_single_requests() {
+    fn protected_title_objects_follow_translated_clauses_on_single_requests() {
         for source in [
             r#"<ref-part-0><ref-14/>Estimating <f id="82">24 ms</f> echoes from <f id="3">8 ms</f> pulses<ref-15/></ref-part-0>"#,
             r#"<ref-part-0><ref-8/>A method for<ref-9/></ref-part-0><ref-part-1><ref-10/><style id='15'>recording</style> <f id="17">α</f> waves<ref-11/></ref-part-1>"#,
@@ -2600,10 +2583,9 @@ mod tests {
         ] {
             let prompt = render_prompt("", "zh", "", "Preserve every marker exactly once.", source);
             let rules = prompt.strip_suffix(source).unwrap();
-            assert_eq!(rules.matches("keep protected values and style spans in source order").count(), 1);
-            assert!(rules.contains("each value keeps its original role and modifies the same object"));
+            assert_eq!(rules.matches("move complete protected objects and styled phrases with their translated clauses").count(), 1);
             assert!(rules.contains("Never transfer text or markers between entries"));
-            assert!(!rules.contains("Move complete formula blocks"));
+            assert_eq!(rules.contains("Move complete formula blocks"), source.contains("<f id="));
             assert!(!rules.contains("<f id="));
         }
     }
@@ -2618,7 +2600,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_title_order_leaves_unrelated_single_requests_unchanged() {
+    fn protected_title_objects_move_only_within_their_input_items() {
         let body = r#"Compare <f id="9">a</f> and <f id="2">b</f>."#;
         let title = "<ref-part-0><ref-0/>Acoustic imaging<ref-1/></ref-part-0>";
         for source in [
@@ -2628,8 +2610,11 @@ mod tests {
             r#"<ref-part-0><ref-4/>Measuring <f id="3">R</f><ref-5/></ref-part-0><ref-part-1><ref-6/>with <f id="5">S</f><ref-7/></ref-part-1>"#,
         ] {
             let prompt = render_prompt("", "zh", "", "", source);
-            assert!(!prompt.contains("keep protected values and style spans in source order"));
             assert_eq!(prompt.contains("Move complete formula blocks"), source.contains("<f id="));
+            assert_eq!(prompt.contains("move complete protected objects and styled phrases"), source.contains("<ref-part-"));
+            if source.contains("<ref-part-") {
+                assert!(prompt.contains("Never transfer text or markers between entries"));
+            }
         }
     }
 

@@ -1217,7 +1217,7 @@ mod cross_column_tests {
     }
 
     #[test]
-    fn protected_title_order_is_shared_with_repairs_and_scoped_in_mixed_batches() {
+    fn protected_title_objects_move_consistently_on_batch_single_and_repair_requests() {
         let title = r#"<ref-part-0><ref-6/>Signal <f id="4">A7</f> <style id='8'>from</style> <f id="2">B9</f> sensors<ref-7/></ref-part-0>"#;
         let items = [
             RequestRow { input: title.into(), layout_label: Some("reference_entry:32:0".into()), math_context: None },
@@ -1229,23 +1229,18 @@ mod cross_column_tests {
         let rules = prompt.strip_suffix(&rows).unwrap();
         let single = crate::translation::ordinary::render_prompt("", "zh", "", "", title);
         let retry = render_subset_prompt(&prompt, "", &batch_json(&items[..1]));
-        for clause in [
-            "keep protected values and style spans in source order",
-            "each value keeps its original role and modifies the same object",
-            "Never transfer text or markers between entries",
-        ] {
-            assert_eq!(rules.matches(clause).count(), 1);
-            assert!(single.contains(clause) && retry.contains(clause));
-        }
-        assert!(rules.contains("Outside bibliography titles"));
-        assert!(!rules.contains("Move complete formula blocks"));
+        assert_eq!(rules.matches("move complete protected objects and styled phrases with their translated clauses").count(), 1);
+        assert!(rules.contains("Never transfer text or markers between entries"));
+        assert!(single.contains("move complete protected objects and styled phrases with their translated clauses"));
+        assert!(retry.contains("move complete protected objects and styled phrases with their translated clauses"));
+        assert!(rules.contains("Move complete formula blocks and styled phrases with their translated clauses"));
         assert!(rules.contains("Preserve its leading marker in first position"));
         assert!(rules.contains("fixed in the PDF"));
         assert_eq!(prompt.matches("A7").count(), 1);
     }
 
     #[test]
-    fn protected_title_order_never_combines_unrelated_marker_counts() {
+    fn protected_title_objects_move_inside_their_item_in_mixed_batches() {
         let items = [
             RequestRow { input: r#"<ref-part-0><ref-0/>Seeing <f id="1">R</f><ref-1/></ref-part-0>"#.into(), layout_label: Some("reference_entry:17:0".into()), math_context: None },
             RequestRow { input: "<ref-part-0><ref-2/>A <style id='6'>field</style> guide<ref-3/></ref-part-0>".into(), layout_label: Some("reference_entry:18:0".into()), math_context: None },
@@ -1254,7 +1249,8 @@ mod cross_column_tests {
         let rows = batch_json(&items);
         let prompt = render_batch_prompt("", "zh", &rows, "", None, None, &[], false);
         assert!(prompt.contains("Move complete formula blocks and styled phrases with their translated clauses within the same input item."));
-        assert!(!prompt.contains("keep protected values and style spans in source order"));
+        assert!(prompt.contains("move complete protected objects and styled phrases with their translated clauses"));
+        assert!(prompt.contains("Never transfer text or markers between entries or fragments"));
         assert!(prompt.ends_with(&rows));
     }
 

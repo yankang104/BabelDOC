@@ -1007,8 +1007,8 @@ fn restore_fields(fragment: &ReferenceFragment, part: &str) -> Option<String> {
     {
         return None;
     }
-    let (checked, markers) = stage::checked_output(&fragment.title, title, fragment.title.has_measurements()).ok()?;
-    if checked != title || !reference::title::preserves_roles(&fragment.title, title, &markers) {
+    let (checked, _) = stage::checked_output(&fragment.title, title, fragment.title.has_measurements()).ok()?;
+    if checked != title {
         return None;
     }
     let translated = title.strip_prefix(&fragment.opening)?.strip_suffix(&fragment.closing)?;
@@ -2535,7 +2535,61 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bibliography_requires_source_order_when_title_roles_are_unmarked() {
+    fn bibliography_restores_source_first_translation_with_original_ids() {
+        let model = stage::inline_placeholder("", 62, 1, "7D", "7D");
+        let samples = stage::inline_placeholder("", 9, 3, "4D", "4D");
+        let mut row = input(&format!("[8] E. Vale, “Recovering {} fields from {} observations,” Imaging 12 (2024).",
+            model.token, samples.token));
+        row.placeholders = vec![stage::InputPlaceholder::Formula(model.clone()),
+            stage::InputPlaceholder::Formula(samples.clone())];
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        let reply = format!("<ref-part-0><ref-0/>从{}观测恢复{}场<ref-1/></ref-part-0>", samples.token, model.token);
+        let expected = format!("[8] E. Vale, “从{}观测恢复{}场,” Imaging 12 (2024).", samples.token, model.token);
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        assert_eq!(restored[0].3.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn bibliography_restores_three_reordered_objects_in_one_title() {
+        let source = stage::inline_placeholder("", 45, 1, "A7", "A7");
+        let target = stage::inline_placeholder("", 4, 3, "B9", "B9");
+        let condition = stage::inline_placeholder("", 28, 5, "C4", "C4");
+        let mut row = input(&format!("[6] T. Reed, “Converting {} signals into {} images under {} conditions,” Signal Science 5 (2023).",
+            source.token, target.token, condition.token));
+        row.placeholders = [source.clone(), target.clone(), condition.clone()].into_iter()
+            .map(stage::InputPlaceholder::Formula).collect();
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        let reply = format!("<ref-part-0><ref-0/>在{}条件下将{}信号转换为{}图像<ref-1/></ref-part-0>",
+            condition.token, source.token, target.token);
+        let expected = format!("[6] T. Reed, “在{}条件下将{}信号转换为{}图像,” Signal Science 5 (2023).",
+            condition.token, source.token, target.token);
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        assert_eq!(restored[0].3.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn bibliography_restores_reordered_measurements_without_changing_their_units() {
+        let echo = stage::measurement_placeholder("", 18, 1, "41.5 ms").unwrap();
+        let pulse = stage::measurement_placeholder("", 71, 3, "6.2 ms").unwrap();
+        let mut row = input(&format!("[45] R. Vega, “Estimating {} echoes from {} pulses,” Acoustics 9 (2020).",
+            echo.token, pulse.token));
+        row.placeholders = vec![stage::InputPlaceholder::Formula(echo.clone()),
+            stage::InputPlaceholder::Formula(pulse.clone())];
+        let mut jobs = [reference_job(0, row)];
+        combine_reference_jobs(&mut jobs);
+        let wire = jobs[0].input.as_ref().unwrap();
+        let reply = format!("<ref-part-0><ref-0/>从{}脉冲估计{}回波<ref-1/></ref-part-0>", pulse.token, echo.token);
+        let expected = format!("[45] R. Vega, “从{}脉冲估计{}回波,” Acoustics 9 (2020).", pulse.token, echo.token);
+        let restored = expanded_job_output(&jobs[0], wire, Some(&reply));
+        assert_eq!(restored[0].3.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn bibliography_restores_source_first_title_with_original_ids() {
         use stage::InputPlaceholder::Formula;
         let number = stage::inline_placeholder("", 3538, 0, "[17]", "[17]");
         let volume = stage::inline_placeholder("", 3539, 2, "3d", "3d");
@@ -2550,7 +2604,9 @@ pub(super) mod tests {
         let title = &fragments[0].title;
         assert_eq!(title.text, r#"Learning a neural <f id="3539">3d</f> texture space from <f id="3540">2d</f> exemplars"#);
         let reordered = r#"<ref-part-0><ref-32/>从<f id="3540">2d</f>样本中学习神经<f id="3539">3d</f>纹理空间<ref-33/></ref-part-0>"#;
-        assert!(reference_outputs(&fragments, Some(reordered))[0].3.is_none());
+        let reordered_expected = source.replace(&title.text,
+            &format!("从{}样本中学习神经{}纹理空间", plane.token, volume.token));
+        assert_eq!(reference_outputs(&fragments, Some(reordered))[0].3.as_deref(), Some(reordered_expected.as_str()));
         let reply = r#"<ref-part-0><ref-32/>神经<f id="3539">3d</f>纹理空间学习：以<f id="3540">2d</f>样本为基础<ref-33/></ref-part-0>"#;
         let expected = source.replace(&title.text, &format!("神经{}纹理空间学习：以{}样本为基础", volume.token, plane.token));
         assert_eq!(reference_outputs(&fragments, Some(reply))[0].3.as_deref(), Some(expected.as_str()));
@@ -2569,7 +2625,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bibliography_keeps_instruments_with_their_objects_in_both_orders() {
+    fn bibliography_keeps_original_ids_when_all_title_objects_change_order() {
         let a = stage::inline_placeholder("", 27, 1, "A4", "A4");
         let b = stage::inline_placeholder("", 31, 3, "B5", "B5");
         let mut row = input(&format!("[13] S. Fox, “Estimating {} temperature using {} sensors,” Optics 7 (2021).", a.token, b.token));
@@ -2578,19 +2634,23 @@ pub(super) mod tests {
         combine_reference_jobs(&mut jobs);
         let job = &jobs[0];
         let wire = job.input.as_ref().unwrap();
-        let accepts = |body: String| {
+        let accepts = |body: &str| {
             let reply = format!("<ref-part-0><ref-0/>{body}<ref-1/></ref-part-0>");
             expanded_job_output(job, wire, Some(&reply))[0].3.is_some()
         };
-        assert!(accepts(format!("利用{}传感器估计{}温度", b.token, a.token)));
-        assert!(!accepts(format!("利用{}温度估计{}传感器", a.token, b.token)));
-        assert!(!accepts(format!("利用{}温度估计{}传感器", b.token, a.token)));
-        assert!(!accepts(format!("{}传感器由{}温度估计", b.token, a.token)));
-        assert!(accepts(format!("{}温度由{}传感器估计", a.token, b.token)));
+        for body in [
+            format!("利用{}传感器估计{}温度", b.token, a.token),
+            format!("利用{}温度估计{}传感器", a.token, b.token),
+            format!("利用{}温度估计{}传感器", b.token, a.token),
+            format!("{}传感器由{}温度估计", b.token, a.token),
+            format!("{}温度由{}传感器估计", a.token, b.token),
+        ] {
+            assert!(accepts(&body), "{body}");
+        }
     }
 
     #[test]
-    fn bibliography_rejects_reversed_operands_without_restricting_prose() {
+    fn bibliography_restores_reordered_objects_without_reinterpreting_their_roles() {
         for (target, predictor) in [("α", "β"), ("5D", "8D"), ("A7", "B9")] {
             let a = stage::inline_placeholder("", 83, 1, target, target);
             let b = stage::inline_placeholder("", 12, 3, predictor, predictor);
@@ -2601,16 +2661,16 @@ pub(super) mod tests {
             let job = &jobs[0];
             let wire = job.input.as_ref().unwrap();
             let reply = |x: &str, y: &str| format!("<ref-part-0><ref-0/>{x}由{y}预测<ref-1/></ref-part-0>");
-            let valid = reply(&a.token, &b.token);
-            let expected = format!("[32] P. Kim, “{}由{}预测,” Applied Waves 6 (2021).", a.token, b.token);
-            assert_eq!(expanded_job_output(job, wire, Some(&valid))[0].3.as_deref(), Some(expected.as_str()));
-            let reversed = reply(&b.token, &a.token);
-            assert!(expanded_job_output(job, wire, Some(&reversed))[0].3.is_none(), "{reversed}");
+            for (target, predictor) in [(&a.token, &b.token), (&b.token, &a.token)] {
+                let reordered = reply(target, predictor);
+                let expected = format!("[32] P. Kim, “{}由{}预测,” Applied Waves 6 (2021).", target, predictor);
+                assert_eq!(expanded_job_output(job, wire, Some(&reordered))[0].3.as_deref(), Some(expected.as_str()));
+            }
         }
     }
 
     #[test]
-    fn bibliography_keeps_measurements_with_their_source_roles_across_fragments() {
+    fn bibliography_keeps_measurement_ids_inside_their_original_fragment() {
         use stage::InputPlaceholder::Formula;
         for (echo, pulse) in [("24ms", "8ms"), ("41.5 ms", "6.2 ms")] {
             let a = stage::measurement_placeholder("", 18, 1, echo).unwrap();
@@ -2623,19 +2683,18 @@ pub(super) mod tests {
             let wire = job.input.as_ref().unwrap();
             let reply = |x: &str, y: &str| format!(
                 "<ref-part-0><ref-0/>一种新方法<ref-1/></ref-part-0><ref-part-1><ref-2/>估计{x}回波所用的{y}脉冲<ref-3/></ref-part-1>");
-            let valid = reply(&a.token, &b.token);
-            let parts = expanded_job_output(job, wire, Some(&valid));
-            assert_eq!(parts[0].3.as_deref(), Some("[45] R. Vega, “一种新方法"));
-            let expected = format!("估计{}回波所用的{}脉冲,” Acoustics 9 (2020).", a.token, b.token);
-            assert_eq!(parts[1].3.as_deref(), Some(expected.as_str()));
-            let swapped = reply(&b.token, &a.token);
-            let parts = expanded_job_output(job, wire, Some(&swapped));
-            assert!(parts.iter().all(|part| part.3.is_none()), "{swapped}");
+            for (echo, pulse) in [(&a.token, &b.token), (&b.token, &a.token)] {
+                let output = reply(echo, pulse);
+                let parts = expanded_job_output(job, wire, Some(&output));
+                assert_eq!(parts[0].3.as_deref(), Some("[45] R. Vega, “一种新方法"));
+                let expected = format!("估计{}回波所用的{}脉冲,” Acoustics 9 (2020).", echo, pulse);
+                assert_eq!(parts[1].3.as_deref(), Some(expected.as_str()), "{output}");
+            }
         }
     }
 
     #[test]
-    fn bibliography_keeps_fixed_markers_between_their_original_neighbors() {
+    fn bibliography_restores_intact_title_markers_in_translated_order() {
         use stage::InputPlaceholder::{Formula, Rich};
         let left = stage::inline_placeholder("", 1, 0, "3d", "3d");
         let right = stage::inline_placeholder("", 3, 4, "2d", "2d");
@@ -2659,8 +2718,8 @@ pub(super) mod tests {
             let part = projection.fragment(&job, 0..projection.plain.len(), 0).unwrap();
             let render = |a: &str, b: &str, c: &str| format!("<ref-0/>学习{a}形状{b}{c}图像<ref-1/>");
             assert!(restore_fields(&part, &render(&left.token, &fixed, &right.token)).is_some(), "{fixed}");
-            assert!(restore_fields(&part, &render(&right.token, &fixed, &left.token)).is_none(), "{fixed}");
-            assert!(restore_fields(&part, &render(&fixed, &left.token, &right.token)).is_none(), "{fixed}");
+            assert!(restore_fields(&part, &render(&right.token, &fixed, &left.token)).is_some(), "{fixed}");
+            assert!(restore_fields(&part, &render(&fixed, &left.token, &right.token)).is_some(), "{fixed}");
         }
     }
 

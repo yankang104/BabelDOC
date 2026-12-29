@@ -923,6 +923,44 @@ class BodyQualityTest(unittest.TestCase):
                 self.assertEqual(''.join(continuation.split()), link)
                 self.assertEqual(result.quality, {'outcome': 'complete', 'translated': 1, 'unresolved': 0, 'pages': []})
 
+    def test_reordered_reference_objects_reach_the_pdf_and_cache_without_retry(self):
+        class ReorderedTitle(BodyTranslator):
+            def __init__(self, pattern, replacement):
+                super().__init__(2)
+                self.pattern = pattern
+                self.replacement = replacement
+
+            def translate(self, text, **kwargs):
+                return re.sub(self.pattern, self.replacement, super().translate(text, **kwargs))
+
+        block = r'(<f id="\d+">{}</f>)'
+        for title, pattern, replacement, expected in [
+            ("Recovering 3D fields from 2D views",
+             rf'Recovering {block.format("3D")} fields from {block.format("2D")} views',
+             r'从\2视图恢复\1场', '从2D视图恢复3D场'),
+            ("Mapping 1D to 2D under 3D constraints",
+             rf'Mapping {block.format("1D")} to {block.format("2D")} under {block.format("3D")} constraints',
+             r'在\3约束下将\1映射到\2', '在3D约束下将1D映射到2D'),
+        ]:
+            with self.subTest(title=title):
+                translator = ReorderedTitle(pattern, replacement)
+                cache = BodyCache()
+                sheets = [(ReferenceEntries.citation(title), ReferenceEntries.citation("Oceans are blue."))]
+                options = {"layout": ReferenceEntries(), "translate_references": True, "body_cache": cache}
+                result, text = self.run_pdf(translator, sheets, **options)
+                self.assertRegex(translator.batch_inputs[0][0], pattern)
+                self.assertEqual(result.quality, {"outcome": "complete", "translated": 2, "unresolved": 0, "pages": []})
+                self.assertIn(expected, "".join(text.split()))
+                self.assertIn("海洋是蓝色的。", text)
+                self.assertEqual(text.count("A. Li"), 2)
+                self.assertEqual(len(translator.batch_inputs), 1)
+                self.assertEqual(translator.single_inputs, [])
+                self.assertEqual(cache.writes, ["batch"])
+                restored, cached_text = self.run_pdf(translator, sheets, **options)
+                self.assertEqual(restored.quality, result.quality)
+                self.assertEqual(cached_text, text)
+                self.assertEqual(len(translator.requests), 1)
+
     def test_bibliography_metadata_is_excluded_from_coverage_and_cache_acceptance(self):
         class ReferenceLayout:
             def handle_document(self, pages, pdf, config, save_debug_image):

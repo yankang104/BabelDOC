@@ -97,3 +97,75 @@ H1 通过项目的 maturin 流程重新生成 Windows wheel 和源码包，并�
 - 真实在线整篇耗时、正式环境安装、Zotero 附件导入及配套版本交付尚未验收。离线测试耗时不能作为真实翻译性能承诺。
 
 新增证据仍位于 `build/math-replay-1228/parallel/round9/00-recovery/`，包括 `distH1/verified.json`、`package-H1-final-check.json`、`wheel-H1-full/run.log`、`freezeWheelH1.log`、`pairedWheelH1.log`、`pkgH1Final.log`、`bridgeH1Final.log`、`formatH1Final.log`、`legacyWheelH1Retry.log`、`legacy-H1-verified-inputs.json`、`titlesWheelH1/verified.json`、`server-H1-contract/run-checked.log`、`song-acceptance-wheel-H1/`、`reassess-Wang-WheelH1-full/` 及 `reassess-Tancik-WheelH1-full/`。构建、PDF 和模型账本均不纳入源码提交。
+
+## H2 题名合法调序的回填修复
+
+2026 年 12 月 29 日，用户批准开始修改。总负责人独立实施，没有启动主管、成员或子 Agent。本节记录后续状态，上一节关于 Tancik 题名尚未修改的结论限定于 H1 时点。
+
+### 根因与本次流程
+
+Tancik 第 10 页文献 17 的输入条目、保护对象和模型回包均保持对应。模型将来源前置，返回“从 2d 样本中学习神经 3d 纹理空间”。回填函数 `restore_fields` 在完成标记和数值还原后，又调用 `preserves_roles` 判断译文是否符合有限英文句式。该函数将不能识别的保护对象调序拒收，继而触发 `invalid_reference`、补译和保留英文。提示词同时要求题名内保护对象保持源顺序。
+
+本次执行用户确认的流程。
+
+**收到译文 → 按 ID 还原完整对象 → 回填题名与原元数据 → 排版。**
+
+完整对象可在原题名片段内随中文语序移动。条目、题名片段边界、对象 ID、标记完整性和数值处理沿用已有实现。没有为 `from` 增加句式白名单，没有加入论文名称、作者、页码或请求号判断。
+
+### 逐文件改动与删除记录
+
+|文件与具体位置|实际变化|影响与保留范围|
+|---|---|---|
+|`rust/py_bridge/src/translation/ordinary.rs` 的 `restore_fields`|撤去 `preserves_roles` 调用，继续使用 `checked_output` 及原字段回填。|合法调序不再因本地句式门禁留下英文。标记缺失、重复、改值和跨片段交换等负例保留。|
+|`rust/pipeline_stages/src/translation/reference/title.rs`|删除不再使用的 `label`、`object_match`、`action_match`、`preserves_roles`、专用导入和原句式门禁测试。|保留题名词表、同批跨条目错配识别及其两项测试。没有删除文件、词表或历史证据。|
+|`rust/pipeline_stages/src/translation/ordinary.rs` 的 `translation_rules`|撤去保护对象计数及源顺序、比较句式和工具前置例外的提示词分支，统一允许完整对象随译文移动。|仍要求保留原值、原 ID、所属条目和片段。更新两项原提示词测试。|
+|`rust/pipeline_stages/src/translation/llm_only.rs` 的题名提示词测试|更新两项旧提示词断言。|批译、单句补译使用一致约定，列表首编号、固定图注参数等原要求继续核对。|
+|`rust/py_bridge/src/translation/ordinary.rs` 的题名测试|新增来源前置、三个对象调序、带单位数值调序三项行为测试。调整五组旧题名顺序及语义关系断言。|按回包顺序核对原 ID 与原值的还原。原 Tancik 数据及其损坏标记负例继续保留。|
+|`tests/test_translation_layout.py` 的 `test_reordered_reference_objects_reach_the_pdf_and_cache_without_retry`|新增两个不同内容的完整 PDF 场景，核对两项、三项对象调序。|实际运行解析、题名请求、回填、排版和缓存。要求中文进入 PDF、相邻题名成功、作者保留、一次批译完成、没有补译、热缓存不新增请求。未改已有 Python 测试预期。|
+|本文件|追加本轮根因、改动、验收和边界。|保留此前各轮记录。|
+
+上述删除和调整均属于撤去题名句式门禁的批准范围，可从提交前基线 `b875eb1` 恢复对应片段。没有新增代码注释、生产接口、兼容层或回退分支，没有修改插件、服务端和正式缓存。
+
+### 旧测试预期为何调整
+
+五组旧桥接测试分别要求题名源顺序、工具与结果的本地语义判断、预测对象关系判断、度量对象关系判断、题名内标记相对顺序。它们包含本次用户明确允许的同片段完整对象移动，也包含本地句式规则曾拒收的语义关系反转。原输入和回包数据继续保留，预期改为按 ID 和原值还原，测试名称同步反映新职责。
+
+流水线中一项专门调用已撤去句式函数的测试随函数撤去。原 H1 记录及本轮修改前测试快照保留。四项提示词测试改为核对新约定，没有据此修改历史 119 项断言或独立 18 项验收规则。
+
+**能力边界随职责改变。若模型将同一题名内部的工具、结果或预测方向翻反，同时完整保留全部标记和值，这一层回填代码将接收它。** 本轮未实现新的语义审校器。现存同批跨条目错配处理继续保留，不能据此推论模型所有语义错误都能被识别。
+
+### 实际验收
+
+|范围|结果|
+|---|---|
+|新增 Rust 测试先失败|旧生产代码下，原 66 项通过，新增三项均因合法调序未被接收而失败。|
+|新增 PDF 测试先失败|最终两个夹具均确认请求含预期保护对象，旧 H1 包两次报告 `invalid_reference`，成品保留原文。最初不产生预期标签的探索夹具记录保留，未计作有效复现。|
+|修复后 Rust 全回归|流水线 485 项、桥接 69 项、格式 60 项通过，共 614 项。流水线比 H1 少一项已撤去门禁的专用测试，桥接新增三项。|
+|新 wheel 的 Python 全文件|`test_translation_layout.py` 和 `test_math_context.py` 共 162 项、262 子项通过。三个独立进程各跑 54 项，集合核对无遗漏、无重复。|
+|最终新增 PDF 测试|两子场景通过。批译一次完成，单句补译零次，再次运行全部从成功缓存恢复。静态检查后仅将新增测试的 `dict` 写法改为字典字面量，再定向重跑通过，生产代码和包均未变化。|
+|原规则独立验收|18/18 通过，无组间像素差异，原验收脚本和断言未改。|
+|原规则同源验收|36 场景通过，检查 567 份阶段记录、143 个原件及成品页，异常目录为 0。|
+|原历史 119 项断言|使用 H2 生产源码和原历史断言重新构建，118 项通过，`single_tasks_aligned` 一项失败，与 H1 相同。该项与 `single_tasks_current_rule` 的输入完全相同，前者要求普通段落，后者要求列表。两项原断言均未修改。|
+|Tancik 真实存档回包离线对照|相同输入条目及相同原 2113 号回包下，目标题名由两次拒收变为一次接收，无补译。目标第 10 页恢复中文，不再列为未完成页。两版整篇结果由 123 已译、3 未完成变为 124 已译、2 未完成。|
+|PDF 目视检查|重新渲染第 10 页，核对目标中文、2d、3d、作者、CVPR、年份及邻近条目。制作修复前后标注图，绿框仅圈本次恢复的题名。|
+|静态检查|`git diff --check` 通过。Ruff 对排版测试文件的 22 项、数学上下文测试文件的 10 项诊断均与提交基线一致，没有新增诊断。未清理无关旧问题。|
+
+原页离线复验前后都出现相同的七条 MuPDF 交叉引用对象诊断，进程均成功结束并生成完整 PDF。本轮没有修复这些既有解析诊断，也没有据此声称所有解析问题已解决。
+
+### 构建、证据与未验范围
+
+H2 通过源码的 maturin 流程生成隔离 Windows wheel 和源码包。候选版本仍为 `0.8.2+yk.18`，以单独目录和摘要区分。源码包文件集合与 H1 相同，包内生产文件与当前源码一致。九份 Cargo 清单经 maturin 规范化换行，内容一致。正式环境尚未安装。
+
+|对象|SHA-256|
+|---|---|
+|H2 Windows wheel|`ef01cff824cbcfb5213b916dcc2aa42fc55a78151f8cfb58b7bf96e4eca4129f`|
+|H2 wheel 内扩展|`11d5c1eff5b7adb890fae097fe97c49721dd5c51029044362d6f57c2aedd0cf1`|
+|H2 源码包|`bfe13c7bec7a8ff59e848c3695f883786a6003dd4480577a4f1afd7437248b95`|
+
+新增隔离证据仍在 `build/math-replay-1228/parallel/round9/00-recovery/`。主要包括 `H2src/`、`H2package/`、`bridgeH2RedRetry.log`、`bridgeH2Green.log`、`pkgH2Green.log`、`formatH2Green.log`、`distH2/verified.json`、`title-order-H2-red3/`、`title-order-H2-final/`、`wheel-H2-full-0/` 至 `wheel-H2-full-2/`、`static-H2.json`、`freezeWheelH2.log`、`pairedWheelH2.log`、`legacyH2Retry.log`、`reassess-Tancik-WheelH2-full/` 和 `render_H2_title_evidence.py`。图片及其证据清单在本会话可视化目录的 `tancik-reference17-fixed/`。
+
+第一次 Rust 构建的环境变量路径使用了正斜线，既有 Windows 链接器没有转换部分长路径，未进入测试。改用 PowerShell 当前目录返回的原生路径后，才取得前述有效的先失败结果。包检查最初错误要求包含 H1 同样未打包的根许可文件，随后按 H1 文件集合核对。历史断言首次编译缺少其专用环境变量，补齐隔离夹具目录后复跑。原夹具 JSON 和断言保持不变，编号分配辅助脚本只改到新的隔离读写路径。未因此修改生产文件或包配置，首次失败记录保留。
+
+本轮没有发出网络翻译请求，也没有修改原编号库、模型账本、正式缓存、Zotero 附件或已部署服务。原 Tancik 第 4 页两项仍缺匹配存档回包。新提示词的在线模型效果、真实整篇耗时、正式安装和 Zotero 导入仍未验收。目标少一次补译只证明本轮离线流程请求次数减少，不能作为线上耗时承诺。
+
+Song 形状术语误译、整篇精确回放的存档缺项及旧附件当次过程记录不足仍沿用 H1 的未关闭结论。本轮关闭的是已复现的题名合法调序误拒问题。
